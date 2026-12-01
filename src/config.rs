@@ -52,15 +52,19 @@ fn default_use_tor() -> bool {
     true
 }
 
+/// Public testnet lightwalletd (Cloudflare Tunnel in front of Mac Studio).
+pub const DEFAULT_TESTNET_LWD: &str = "https://testnet.lightwalletd.com";
+/// SHA-256 of the Cloudflare edge leaf certificate DER.
+pub const DEFAULT_TESTNET_TLS_PIN: &str =
+    "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+const RETIRED_NGROK_LWD: &str = "https://epidermis-sandbox-marshland.ngrok-free.dev";
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // Public testnet lightwalletd (Cloudflare Tunnel) with pinned edge cert.
-            server_url: "https://testnet.lightwalletd.com".to_string(),
+            server_url: DEFAULT_TESTNET_LWD.to_string(),
             network: "testnet".to_string(),
-            tls_pin_sha256: Some(
-                "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2".to_string(),
-            ),
+            tls_pin_sha256: Some(DEFAULT_TESTNET_TLS_PIN.to_string()),
             use_tor: default_use_tor(),
             explorer_url: None,
             experimental_unifomr: false,
@@ -91,7 +95,14 @@ impl Config {
 
         match fs::read_to_string(&path) {
             Ok(content) => match toml::from_str::<Config>(&content) {
-                Ok(config) => config,
+                Ok(mut config) => {
+                    if config.migrate_retired_endpoint() {
+                        if let Err(e) = config.save() {
+                            eprintln!("Warning: Failed to save migrated config: {}", e);
+                        }
+                    }
+                    config
+                }
                 Err(e) => {
                     eprintln!(
                         "Warning: Failed to parse config file: {}. Using defaults.",
@@ -108,6 +119,17 @@ impl Config {
                 Self::default()
             }
         }
+    }
+
+    /// Rewrite a saved ngrok Studio URL to the Cloudflare testnet endpoint.
+    fn migrate_retired_endpoint(&mut self) -> bool {
+        let current = self.server_url.trim().trim_end_matches('/');
+        if current != RETIRED_NGROK_LWD {
+            return false;
+        }
+        self.server_url = DEFAULT_TESTNET_LWD.to_string();
+        self.tls_pin_sha256 = Some(DEFAULT_TESTNET_TLS_PIN.to_string());
+        true
     }
 
     /// Explorer origin used for printed tx links.
@@ -143,5 +165,21 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.use_tor);
         assert_eq!(cfg.network, "testnet");
+        assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
+        assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
+    }
+
+    #[test]
+    fn retired_ngrok_endpoint_migrates_to_cloudflare_testnet() {
+        let mut cfg = Config::default();
+        cfg.server_url = format!("{RETIRED_NGROK_LWD}/");
+        cfg.tls_pin_sha256 =
+            Some("d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e".into());
+        assert!(cfg.migrate_retired_endpoint());
+        assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
+        assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
+        cfg.server_url = "https://example.test:9067".into();
+        assert!(!cfg.migrate_retired_endpoint());
+        assert_eq!(cfg.server_url, "https://example.test:9067");
     }
 }

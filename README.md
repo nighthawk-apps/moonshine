@@ -2,7 +2,7 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.2.2** · `darkfi-lightwalletd` `0.3.16` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.1` · DarkFi pin `b87318e80` · Aligns with Nighthawk Android `3.2.03`, iOS `3.2.02`, and Desktop `3.2.2`.
+**3.2.4** · `darkfi-lightwalletd` `0.3.16` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.2` · DarkFi pin `b87318e80` · Aligns with Nighthawk Android `3.2.04`, iOS `3.2.04`, and Desktop `3.2.4`. Default server: `https://testnet.lightwalletd.com`.
 
 ## Highlights
 
@@ -24,7 +24,7 @@ cargo test
 
 ## Quick start
 
-Default testnet config (`~/.config/moonshine/config.toml`) targets `https://testnet.lightwalletd.com` over Tor with pinned leaf SHA-256 `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2`:
+Default testnet config (`~/.config/moonshine/config.toml`) targets `https://testnet.lightwalletd.com` over Tor with pinned leaf SHA-256 `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2`. A saved ngrok Studio URL is rewritten to that endpoint on the next load:
 
 ```bash
 export MOONSHINE_WALLET_PASS='your-strong-passphrase'
