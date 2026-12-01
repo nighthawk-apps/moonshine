@@ -177,7 +177,7 @@ fi
 if [ "$SKIP_MOBILE_TESTS" = false ]; then
     echo "  Running Blackhawk (mobile FFI) unit tests..."
     cd "$MOONSHINE_DIR/../blackhawk/crates/blackhawk"
-    FFI_TEST_OUTPUT=$(cargo test --lib 2>&1) || true
+    FFI_TEST_OUTPUT=$(cargo test --lib --features darkirc,nym 2>&1) || true
     FFI_RESULTS=$(echo "$FFI_TEST_OUTPUT" | grep "test result:")
     FFI_TOTAL=0
     while IFS= read -r line; do
@@ -479,7 +479,7 @@ fi
 echo -e "\n${CYAN}▶ Phase 6: OMR Scheme Dispatch Tests${NC}"
 
 cd "$LIGHTWALLETD_DIR"
-OMR_OUTPUT=$(cargo test --features fhe-omr unifomr -- --skip measure_hosting_timings 2>&1) || true
+OMR_OUTPUT=$(cargo test --features unifomr unifomr -- --skip measure_hosting_timings 2>&1) || true
 OMR_COUNT=$(echo "$OMR_OUTPUT" | grep "test result:" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | head -1 || echo "0")
 if echo "$OMR_OUTPUT" | grep -q "test result: ok" && [ "${OMR_COUNT:-0}" -gt 0 ]; then
     report PASS "UnifOMR tests: $OMR_COUNT tests passed"

@@ -218,7 +218,7 @@ impl SyncEngine {
         jittered_sleep(POLL_BASE_SECS).await;
 
         // Matching heights for sparse UnifOMR only. Default sync never dials
-        // UnifOMR (server builds ship without `fhe-omr`); go straight to
+        // UnifOMR (server builds ship without `unifomr`); go straight to
         // padded GetCompactOutputBodies trial decrypt.
         let matching_heights: Vec<u32> = if !self.strict_omr || self.force_trial {
             if self.force_trial {

@@ -1499,7 +1499,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                         &e,
                                     );
                                     return Err(format!(
-                                        "UnifOMR clue rejected ({e}). No PerfOMR fallback."
+                                        "UnifOMR clue rejected ({e})."
                                     )
                                     .into());
                                 }

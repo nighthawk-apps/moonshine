@@ -128,7 +128,7 @@ service DarkFiLightWallet {
 
   // === OMR (Oblivious Message Retrieval) — UnifOMR only ===
 
-  // Get server OMR capabilities (scheme is always "unifomr" when enabled).
+  // Get server OMR capabilities (scheme is always "unifomr-v2" when enabled).
   rpc GetOmrCapabilities(Empty) returns (OmrCapabilities);
 
   // Publish the wallet's UnifOMR RLWE clue public key (pk_clue), keyed by
@@ -464,7 +464,7 @@ message DetectionKeyChunk {
 message OmrCapabilities {
   // Whether OMR is currently enabled and operational
   bool enabled = 1;
-  // Supported OMR scheme name ("unifomr" when enabled)
+  // Supported OMR scheme name ("unifomr-v2" when enabled)
   string scheme = 2;
   // Server-side false positive rate (informational)
   double false_positive_rate = 3;

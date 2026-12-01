@@ -232,7 +232,7 @@ moonshine
 
 ### UnifOMR (scheme 0x05)
 
-- Requires **darkfi-lightwalletd** with `fhe-omr`
+- Requires **darkfi-lightwalletd** with `unifomr`
 - Cross-client crypto parity: Param2 RLWE `n=1024`, discrete Gaussian `σ=0.5` (`CLUE_ERROR_BOUND=84`, `r′=149`, `ℓ=2`), signed AHE, length-prefixed SealPIR limbs
 - Flow: RegisterCluePublicKey → GetClue → SendTransaction(omr_clue) → GetUnifOmrDigest → FetchPirBatch
 - Default sync is trial decryption. `--unifomr` is experimental and unmaintained until DarkFi mainnet contracts are live.
