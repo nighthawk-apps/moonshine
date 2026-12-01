@@ -225,15 +225,27 @@ else
 
     # Copy localnet config
     cp contrib/localnet/darkfid-single-node/darkfid.toml "$DARKFID_DATA/darkfid.toml"
+    # darkfid 0.5 takes the database path from the config, not --datastore.
+    sed -i '' "s|database = \"darkfid\"|database = \"$DARKFID_DATA/db\"|" \
+      "$DARKFID_DATA/darkfid.toml"
 
     if [ -f "target/release/darkfid" ]; then
         target/release/darkfid --config "$DARKFID_DATA/darkfid.toml" \
-            --datastore "$DARKFID_DATA/db" \
             > "$DARKFID_DATA/darkfid.log" 2>&1 &
         DARKFID_PID=$!
-        sleep 3
+        rpc_ok=0
+        for _ in $(seq 1 60); do
+            if ! kill -0 "$DARKFID_PID" 2>/dev/null; then
+                break
+            fi
+            if nc -z 127.0.0.1 48345 2>/dev/null; then
+                rpc_ok=1
+                break
+            fi
+            sleep 1
+        done
 
-        if kill -0 "$DARKFID_PID" 2>/dev/null; then
+        if [ "$rpc_ok" = 1 ]; then
             report PASS "darkfid started (PID: $DARKFID_PID)"
         else
             report FAIL "darkfid failed to start (check $DARKFID_DATA/darkfid.log)"
