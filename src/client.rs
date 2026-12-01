@@ -45,10 +45,8 @@ pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
 /// single 60-bit Q_0). Keep headroom for digest responses.
 const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 
-/// gRPC request timeout.  Param2 det-key upload (~120 MiB) + server-side FHE
-/// detection + Tor latency easily exceed the tonic default (no timeout).
-/// Must be ≥ lightwalletd `request_timeout_s` (1800). Per-message SIMD encode
-/// of one Param2 chunk (D=4096, ℓ=2) can exceed 5 minutes.
+/// gRPC request timeout. Param2 v2 det-key upload (~30 MiB) + server-side FHE
+/// detection + streaming Batch PIR over Tor easily exceed tonic's default.
 const GRPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const GRPC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

@@ -80,6 +80,8 @@ cleanup() {
     else
         echo "  Leaving external darkfid/lightwalletd running."
     fi
+    [ -n "${DARKFID_DATA:-}" ] && rm -rf "$DARKFID_DATA" 2>/dev/null || true
+    [ -n "${LIGHTWALLETD_DATA:-}" ] && rm -rf "$LIGHTWALLETD_DATA" 2>/dev/null || true
     # Clean up temp wallet
     rm -rf ~/.config/moonshine/wallets/e2e_test.db* ~/.config/moonshine/wallets/e2e_test.tree* 2>/dev/null || true
     echo -e "${GREEN}Cleanup done.${NC}"
@@ -226,8 +228,8 @@ else
     # Copy localnet config
     cp contrib/localnet/darkfid-single-node/darkfid.toml "$DARKFID_DATA/darkfid.toml"
     # darkfid 0.5 takes the database path from the config, not --datastore.
-    sed -i '' "s|database = \"darkfid\"|database = \"$DARKFID_DATA/db\"|" \
-      "$DARKFID_DATA/darkfid.toml"
+    python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("database = \"darkfid\"", f"database = \"{sys.argv[2]}\""))' \
+      "$DARKFID_DATA/darkfid.toml" "$DARKFID_DATA/db"
 
     if [ -f "target/release/darkfid" ]; then
         target/release/darkfid --config "$DARKFID_DATA/darkfid.toml" \
@@ -238,7 +240,8 @@ else
             if ! kill -0 "$DARKFID_PID" 2>/dev/null; then
                 break
             fi
-            if nc -z 127.0.0.1 48345 2>/dev/null; then
+            if bash -c "</dev/tcp/127.0.0.1/48345" 2>/dev/null || \
+               (command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 48345 2>/dev/null); then
                 rpc_ok=1
                 break
             fi
@@ -248,6 +251,7 @@ else
         if [ "$rpc_ok" = 1 ]; then
             report PASS "darkfid started (PID: $DARKFID_PID)"
         else
+            kill "$DARKFID_PID" 2>/dev/null || true
             report FAIL "darkfid failed to start (check $DARKFID_DATA/darkfid.log)"
             DARKFID_PID=""
         fi
@@ -285,13 +289,17 @@ else
     echo "  Starting lightwalletd (gRPC: $LIGHTWALLETD_GRPC)..."
     cd "$LIGHTWALLETD_DIR"
 
+    LWD_NET="testnet"
+    if [ -z "$TESTNET_URL" ]; then
+        LWD_NET="localnet"
+    fi
     cat > "$LIGHTWALLETD_DATA/lightwalletd.toml" <<EOF
 darkfid_endpoint = "$DARKFID_RPC_URL"
 grpc_listen = "$LIGHTWALLETD_GRPC"
 cache_path = "$LIGHTWALLETD_DATA/cache"
 poll_interval = 5
 chain_name = "darkfi-testnet"
-network = "testnet"
+network = "$LWD_NET"
 EOF
 
     LWD_BIN="$LIGHTWALLETD_DIR/target/release/darkfi-lightwalletd"
@@ -509,7 +517,7 @@ if [ -n "$LIGHTWALLETD_PID" ] && command -v grpcurl >/dev/null 2>&1; then
     INFO_OUT=$(grpcurl -plaintext -import-path "$PROTO_DIR" -proto lightwallet.proto \
         "$LWD_TARGET" darkfi.lightwallet.DarkFiLightWallet/GetLightInfo 2>&1) || true
     echo "$INFO_OUT" | head -30
-    if echo "$INFO_OUT" | grep -qiE '"chainTipHeight"|chain_tip|omrSupported|omr_supported'; then
+    if echo "$INFO_OUT" | grep -qiE '"blockHeight"|block_height|"protoVersion"|proto_version|"chainName"|chain_name'; then
         report PASS "GetLightInfo against live lightwalletd"
     else
         report FAIL "GetLightInfo: $INFO_OUT"

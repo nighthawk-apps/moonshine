@@ -1,6 +1,6 @@
 # Moonshine Wallet CLI
 
-**Moonshine 3.2.2** is a private, lightweight CLI light wallet for the **DarkFi** blockchain. It connects to **`darkfi-lightwalletd`** (`0.3.16`, proto `2.2.0`) over gRPC using the standalone MIT [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) crate (`0.4.0`). The default sync is padded compact-block trial decryption (`omit_omr_clues = true` to strip unused OMR clues on the wire). Opt-in **UnifOMR v2** + **streaming Batch PIR** (`FetchPirBatchStream`) is off unless you pass `--unifomr` or set `experimental_unifomr = true`. Fee selection follows the shuffled change output. DarkFi pin `b87318e80`. Aligns with Android 3.2.02, iOS 3.2.02, Desktop 3.2.2, `blackhawk` 0.4.0, and `darkfi-lightwalletd` 0.3.16.
+**Moonshine 3.2.2** is a private, lightweight CLI light wallet for the **DarkFi** blockchain. It connects to **`darkfi-lightwalletd`** (`0.3.16`, proto `2.2.0`) over gRPC using the standalone MIT [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) crate (`0.4.1`). The default sync is padded compact-block trial decryption (`omit_omr_clues = true` to strip unused OMR clues on the wire). Opt-in **UnifOMR v2** + **streaming Batch PIR** (`FetchPirBatchStream`) is off unless you pass `--unifomr` or set `experimental_unifomr = true`. Fee selection follows the shuffled change output. DarkFi pin `b87318e80`. Aligns with Android 3.2.02, iOS 3.2.02, Desktop 3.2.2, `blackhawk` 0.4.1, and `darkfi-lightwalletd` 0.3.16.
 
 > **Trial decryption is the default.** Payments from `drk`, Nighthawk, and Moonshine are found from the note itself. `--force-trial` still forces a full pass. `--unifomr` registers clue keys and can miss funds when the other wallet is not registered on this same lightwalletd.
 
@@ -204,7 +204,7 @@ moonshine
 | **UnifOMR detection key** | ✅ | Derived from the primary wallet secret (matching registered clue key) and streamed in 1 MiB chunks |
 | **Local BlockCache** | ✅ | Sparse/PIR compact blocks cached beside wallet DB |
 | **Instant Sync Checkpoints** | ✅ | Fast Merkle tree restore from authenticated `CheckpointSnapshot` (see [docs/instant-sync-strategy.md](docs/instant-sync-strategy.md)) |
-| **Proto Version Lockstep** | ✅ | Client proto **2.1.0**. A 1.x or 3.x server is a hard mismatch; an empty server version is a mismatch |
+| **Proto Version Lockstep** | ✅ | Client proto **2.2.0**. A 1.x or 3.x server is a hard mismatch; an empty server version is a mismatch |
 | **OMR Err → no silent trial (S15)** | ✅ | Tip not advanced on OMR **error** |
 | **Experimental UnifOMR** | optional | `sync --unifomr` or `experimental_unifomr = true`. Off by default |
 | **Tip regression rewind** | ✅ | Rewinds sync height when tip < last synced. Deleted note/tx counts come from SQLite `execute` rowcounts, not log-line length |

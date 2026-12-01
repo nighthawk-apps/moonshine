@@ -298,9 +298,8 @@ impl BlockCache {
     /// Get a cached UnifOMR detection key by opaque id (BLAKE3 of
     /// wallet-secret + network, computed by the caller).
     ///
-    /// Detection keys are ~38MB of BFV ciphertexts that take seconds to
-    /// build; they are deterministic-keyed to the wallet but re-randomized
-    /// per build, and any previously built key remains valid. Caching them
+    /// Detection keys are ~30 MiB of BFV-NTT ciphertexts; they are
+    /// deterministic-keyed to the wallet but re-randomized per build, and any previously built key remains valid. Caching them
     /// locally is safe: the same bytes are sent to lightwalletd anyway, and
     /// they reveal nothing about the wallet secret.
     pub fn get_detection_key(&self, key_id: &[u8]) -> SqlResult<Option<Vec<u8>>> {

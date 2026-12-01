@@ -6,7 +6,7 @@ Use against **standalone** `darkfi-lightwalletd` with `unifomr`. Tick when prove
 
 - [x] UnifOMR any-match: multi-clue height matches when own clue is not first (unit test)
 - [x] Register clue PK for all wallet payment addresses (moonshine + mobile)
-- [x] UnifOMR detection_keys cap raised to 16 (aligned with PerfOMR)
+- [x] UnifOMR detection_keys cap set to 16
 - [x] Matrix: both registered / only sender / only receiver / neither — GetClue→UnifOMR vs decoy (`scripts/e2e_unifomr_matrix.sh`)
 - [x] GetUnifOmrDigest decrypt round-trip on live LWD (64MB gRPC / 48MB key limits)
 - [x] Clue directory: no registration-bit leak (always `found=true` + fixed-length decoy)
@@ -22,7 +22,7 @@ Use against **standalone** `darkfi-lightwalletd` with `unifomr`. Tick when prove
 - [ ] Receiver with clue PK registered receives via UnifOMR (`GetUnifOmrDigest` + `FetchPirBatch`) funded e2e
   - 2026-09-21: started live funded matrix (`scripts/e2e_funded_100_tx_matrix.sh`); broadcast UnifOMR sample txs `098e732e…` and `7280d595…` via local LWD 0.2.2. Blocked on spendable DRK for full 100-tx (alice/bob/carol/dave notes orphaned after merkle rebuild; need faucet/mining top-up).
 - [ ] Sender with registered recipient builds UnifOMR clue and sees tx in history (funded)
-- [ ] Sender without optimized path still sees sent tx (PerfOMR / LWD fallback)
+- [ ] Sender without UnifOMR clue still sees sent tx (trial-decrypt path)
 - [ ] Receiver without optimized path discovers via trial decrypt
 - [ ] Matrix: Android == iOS == Moonshine funded send/receive parity
 - [ ] No duplicate notes after fallback

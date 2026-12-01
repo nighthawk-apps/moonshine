@@ -153,7 +153,7 @@ message BlockRange {
   uint32 start_height = 1;
   // End height, inclusive
   uint32 end_height = 2;
-  // When true on GetCompactOutputBodies / GetCompactOutputsByFunc, omit `omr_clue` bytes
+  // When true on GetCompactOutputBodies, omit `omr_clue` bytes
   // so trial-decrypt clients avoid downloading OMR clue data they do not inspect.
   bool omit_omr_clues = 3;
 }

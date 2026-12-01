@@ -1438,7 +1438,10 @@ impl SyncEngine {
         matching_heights: &[u32],
     ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
         let caps = client.get_omr_capabilities().await?;
-        if !self.force_trial && caps.enabled && caps.scheme.contains("unifomr") {
+        if !self.force_trial
+            && caps.enabled
+            && caps.scheme == darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME
+        {
             let mut last_err: Option<String> = None;
             for attempt in 1..=3 {
                 match self
@@ -1584,9 +1587,7 @@ impl SyncEngine {
 
         let mut max_need = 0usize;
         for &idx in &indices {
-            if let Some(n) =
-                darkfi_lightwalletd::pir_server::pir_payload_limb_count(len_col[idx])
-            {
+            if let Some(n) = darkfi_lightwalletd::pir_server::pir_payload_limb_count(len_col[idx]) {
                 max_need = max_need.max(n);
             }
         }
@@ -1606,6 +1607,12 @@ impl SyncEngine {
                 Ok(mut stream) => {
                     while let Some(chunk) = stream.next().await {
                         let chunk = chunk?;
+                        if limb_cols.len() >= total_limbs {
+                            return Err(format!(
+                                "FetchPirBatchStream exceeded requested {total_limbs} limbs"
+                            )
+                            .into());
+                        }
                         let expected_idx = limb_cols.len() as u32;
                         if chunk.limb_index != expected_idx {
                             return Err(format!(
@@ -1640,8 +1647,8 @@ impl SyncEngine {
                                 limb_index as u32,
                             )
                             .await?;
-                        let slots = pir
-                            .decrypt_sealpir_stripes(&resp.payload_ciphertexts, window_size)?;
+                        let slots =
+                            pir.decrypt_sealpir_stripes(&resp.payload_ciphertexts, window_size)?;
                         let mut col = vec![0u64; window_size];
                         for &idx in &indices {
                             col[idx] = slots.get(idx).copied().unwrap_or(0);
@@ -1985,10 +1992,13 @@ impl SyncEngine {
             caps.max_range_per_request
         );
 
-        if !caps.scheme.contains("unifomr") {
-            return Err(
-                format!("server does not advertise UnifOMR (scheme={})", caps.scheme).into(),
-            );
+        if caps.scheme != darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME {
+            return Err(format!(
+                "server does not advertise {} (scheme={})",
+                darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME,
+                caps.scheme
+            )
+            .into());
         }
 
         let max_range = if caps.max_range_per_request == 0 {
@@ -2005,18 +2015,15 @@ impl SyncEngine {
 
         let net = self.network_byte;
         // Server cap on the sum of detection_keys lengths per request
-        // (lightwalletd MAX_DETECTION_KEYS_TOTAL_BYTES = 160 MiB).  One Param2
-        // det-key is ~120 MiB (D=4096, n=1024, 3×40-bit moduli), so
-        // multi-address wallets are effectively limited to 1 key per RPC;
-        // additional keys must be chunked into separate requests and the
-        // per-chunk results unioned.
-        const SERVER_DETECTION_KEYS_TOTAL_BUDGET: usize = 160 * 1024 * 1024;
+        // (lightwalletd MAX_DETECTION_KEYS_TOTAL_BYTES = 80 MiB). One Param2 v2
+        // det-key is ~30.03 MiB (D=4096, n=1024, single 60-bit Q_0).
+        const SERVER_DETECTION_KEYS_TOTAL_BUDGET: usize = 80 * 1024 * 1024;
 
         let mut clients = Vec::new();
         let mut detection_keys = Vec::new();
         // The registered clue key is derived from the first wallet secret
         // (`Wallet::wallet_secret_bytes`). Detection keys from other
-        // sub-address secrets never match that clue and only upload ~120 MiB
+        // sub-address secrets never match that clue and only upload ~30 MiB
         // of ciphertext the server can ignore.
         for sk in self.secret_keys.iter().take(1) {
             let Some(bytes) = sk.get(..32) else {
@@ -2026,12 +2033,12 @@ impl SyncEngine {
             secret_arr.copy_from_slice(bytes);
             let client_crypto =
                 darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(&secret_arr, net)?;
-            // Detection keys are ~120 MiB (Param2) and take seconds of BFV
-            // encryption to build, but any previously built key stays valid (randomness is
-            // per-build; the decryption key is derived from the wallet
-            // secret). Cache built keys in the local block cache DB, keyed by
-            // a domain-separated hash of the wallet secret + network + param
-            // version, so repeat `moonshine sync` runs skip the rebuild.
+            // Detection keys are ~30.03 MiB (UnifOMR v2 Param2); any previously
+            // built key stays valid (randomness is per-build; the decryption key
+            // is derived from the wallet secret). Cache built keys in the local
+            // block cache DB, keyed by a domain-separated hash of the wallet
+            // secret + network + param version, so repeat `moonshine sync` runs
+            // skip the rebuild.
             let cache_id = {
                 let mut h = blake3::Hasher::new_derive_key("moonshine detkey-cache v1 param2");
                 h.update(&secret_arr);

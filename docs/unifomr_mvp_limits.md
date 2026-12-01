@@ -1,10 +1,10 @@
 # UnifOMR limits (darkfi-lightwalletd)
 
-**Current product (Android 3.2.01, desktop 3.2.1, Moonshine 3.2.1, lightwalletd 0.3.15, iOS 3.01.24 pending 3.2.01):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag. The default lightwalletd binary does not advertise UnifOMR. Android and iOS network privacy defaults to Nym. Moonshine and desktop Tor prefs default on. DarkFi pin `b87318e80`, Arti 0.48.
+**Current product (Android 3.2.02, iOS 3.2.02, desktop 3.2.2, Moonshine 3.2.2, lightwalletd 0.3.16, `blackhawk` 0.4.1):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `2.2.0`). The default lightwalletd binary does not advertise UnifOMR. Android and iOS network privacy defaults to Nym. Moonshine and desktop Tor prefs default on. DarkFi pin `b87318e80`, Arti 0.48.
 
-**Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910), fully wired:
-discrete Gaussian σ=0.5 errors, digest modulus-switch, all ℓ=2 plaintext bits
-evaluated, `r′ = 149`.
+**Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910) UnifOMR v2:
+discrete Gaussian σ=0.5 errors, single 60-bit `Q_0` seeded raw-NTT det-keys (`~30.03 MiB`), `40 KiB` mod-switched digests, all ℓ=2 plaintext bits
+evaluated, `r′ = 149`, and streaming Batch PIR (`FetchPirBatchStream`).
 
 **Archived MVP profile:** see [`unifomr_mvp_archive.md`](./unifomr_mvp_archive.md) (fork reference; constants are not kept in source).
 
@@ -69,7 +69,7 @@ discrete Gaussian σ=0.5, `‖u‖₀ = h/2 = 40`, `‖s‖₀ = h = 80` ⇒ σ_
 
 These are independent of Table-1 parameters:
 
-- UnifOMR-only / no silent PerfOMR fallback
+- UnifOMR v2 only (single scheme `unifomr-v2`; no legacy fallback)
 - Detection-key count cap (**16**)
 - Per-peer OMR / clue rate limits
 - Hard gRPC / detection-key **size ceilings** (raised for Param2 keys; still enforced)
@@ -103,23 +103,25 @@ per-height OR). The remaining deviations from the paper are:
 | error distribution (`CLUE_ERROR_SIGMA`) | discrete Gaussian σ=0.5 |
 | `ℓ` (`CLUE_PLAINTEXT_BITS`, all evaluated) | 2 |
 | BFV `D` | 4096 |
-| BFV moduli sizes | `[40, 40, 40]` (digest served at last level) |
+| BFV moduli sizes | single 60-bit `Q_0` for OMR (`[32, 28]` for Batch PIR) |
 | `R_PRIME` (`r′`) | **149** (paper value, active) |
 
-Detection keys are larger than MVP (~2× BFV degree); gRPC decode/encode limits are **160 MiB** (matching `MAX_DETECTION_KEYS_TOTAL_BYTES` / `MAX_DETECTION_KEY_BYTES`). Detection-key count remains capped at **16**, but a single Param2 det-key is ~120 MiB, so clients stream `GetUnifOmrDigest` in 1 MiB chunks under the 160 MiB total budget.
+Detection keys under UnifOMR v2 (`D=4096`, single 60-bit `Q_0`, seeded raw-NTT, `n=1024`) measure
+**~30.03 MiB** on the wire (`~64 MiB` parsed NTT RAM). `RegisterDetectionKey` and `GetUnifOmrDigest`
+stream keys in ~1 MiB chunks under the server's 40 MiB per-key / 80 MiB total budget.
 
 ## Cross-client parity (required)
 
-| Component | LWD | Moonshine | iOS FFI | Android FFI | Desktop |
-|-----------|-----|-----------|---------|-------------|---------|
-| Param2 `unifomr` constants (σ=0.5, r′=149, ℓ=2, mod-switch) | ✓ | via LWD | ✓ (synced copy) | ✓ (synced copy) | via Android FFI |
-| Per-message SIMD packing + `slot_heights` map + `complete=false` clamp | ✓ | via LWD | ✓ (synced copy) | ✓ (synced copy) | via Android FFI |
-| Ownership proof (network + key_version = 1) | ✓ | ✓ | ✓ | ✓ | via FFI |
-| Length-prefixed PIR limbs | ✓ | via LWD | ✓ | ✓ | via FFI |
+| Component | LWD | Moonshine | iOS | Android | Desktop |
+|-----------|-----|-----------|-----|---------|---------|
+| Param2 `unifomr-v2` (`blackhawk-unifomr`) | ✓ | via LWD | via `blackhawk` | via `blackhawk` | via `blackhawk` |
+| Per-message SIMD packing + `slot_heights` map + `complete=false` clamp | ✓ | via LWD | via `blackhawk` | via `blackhawk` | via `blackhawk` |
+| Ownership proof (network + key_version = 1) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Streaming Batch PIR (`FetchPirBatchStream`) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Ops hardening above | ✓ | ✓ | ✓ | ✓ | ✓ (TLS pin via prefs) |
-| Supplemental trial on empty OMR | — | ✓ | ✓ | ✓ | via FFI |
-| PIR-failure fallback = full padded window (never sparse match-set fetch) | n/a | ✓ | ✓ | ✓ | via FFI |
-| Power-of-2 padded digest windows, tip-clamped (min bucket 1024) | n/a | ✓ | ✓ | ✓ | via FFI |
+| Supplemental trial on empty OMR | — | ✓ | ✓ | ✓ | ✓ |
+| PIR-failure fallback = full padded window (never sparse match-set fetch) | n/a | ✓ | ✓ | ✓ | ✓ |
+| Power-of-2 padded digest windows, tip-clamped (min bucket 1024) | n/a | ✓ | ✓ | ✓ | ✓ |
 | Network privacy | n/a | Tor pref defaults on | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti | Tor pref defaults on |
 
 Malformed UnifOMR clues are rejected at validation; clients fall back to trial decrypt over the window when OMR returns no matches (including decoy-directory / unregistered receivers).
@@ -133,16 +135,14 @@ instead of issuing a per-height fetch of the match set. The sparse
 `GetCompactBlocksAtHeights` path is reserved for supplemental/gap trial
 decrypt ranges that are not the OMR match set.
 
-**Wire compatibility note:** the per-message digest layout (`[u8 version][u32
-chunk_count]…`), the `OmrDigestResponse.slot_heights` map, v2 ownership proofs,
-and the `key_version` proto field are lockstep changes — server and clients must
-be deployed from the same revision. The 1-byte digest version (`0x01`) makes a
-mismatched client fail fast rather than misparse a stale layout. Testnet
-wallets ship this layout with proto 2.1.0.
+**Wire compatibility note:** the UnifOMR v2 wire format (`crates/blackhawk-unifomr/WIRE.md`),
+`OmrDigestResponse.slot_heights`, `omit_omr_clues`, and `FetchPirBatchStream` are lockstep
+changes — server and clients must be deployed from the same revision. Testnet wallets ship
+this layout with proto `2.2.0` (`unifomr-v2`).
 
 ## TLS for funded / remote e2e
 
-See [`TLS_PINNING.md`](./TLS_PINNING.md) and:
+See `darkfi-lightwalletd/docs/TLS_PINNING.md` and:
 
 ```bash
 ./scripts/generate_tls_cert.sh self-signed --domain studio.local
