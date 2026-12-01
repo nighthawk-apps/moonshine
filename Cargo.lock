@@ -1493,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "darkfi-lightwalletd"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine"
-version = "3.2.4"
+version = "3.2.5"
 dependencies = [
  "argon2",
  "arti-client",

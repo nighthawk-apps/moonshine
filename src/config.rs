@@ -123,8 +123,9 @@ impl Config {
 
     /// Rewrite a saved ngrok Studio URL to the Cloudflare testnet endpoint.
     fn migrate_retired_endpoint(&mut self) -> bool {
-        let current = self.server_url.trim().trim_end_matches('/');
-        if current != RETIRED_NGROK_LWD {
+        let trimmed = self.server_url.trim().trim_end_matches('/');
+        let current = trimmed.strip_suffix(":443").unwrap_or(trimmed);
+        if !current.eq_ignore_ascii_case(RETIRED_NGROK_LWD) {
             return false;
         }
         self.server_url = DEFAULT_TESTNET_LWD.to_string();
@@ -171,15 +172,26 @@ mod tests {
 
     #[test]
     fn retired_ngrok_endpoint_migrates_to_cloudflare_testnet() {
-        let mut cfg = Config::default();
-        cfg.server_url = format!("{RETIRED_NGROK_LWD}/");
-        cfg.tls_pin_sha256 =
-            Some("d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e".into());
-        assert!(cfg.migrate_retired_endpoint());
-        assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
-        assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
-        cfg.server_url = "https://example.test:9067".into();
-        assert!(!cfg.migrate_retired_endpoint());
-        assert_eq!(cfg.server_url, "https://example.test:9067");
+        for raw in [
+            format!("{RETIRED_NGROK_LWD}/"),
+            "HTTPS://EPIDERMIS-SANDBOX-MARSHLAND.NGROK-FREE.DEV:443/".to_string(),
+        ] {
+            let mut cfg = Config {
+                server_url: raw,
+                tls_pin_sha256: Some(
+                    "d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e".into(),
+                ),
+                ..Default::default()
+            };
+            assert!(cfg.migrate_retired_endpoint());
+            assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
+            assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
+        }
+        let mut custom = Config {
+            server_url: "https://example.test:9067".into(),
+            ..Default::default()
+        };
+        assert!(!custom.migrate_retired_endpoint());
+        assert_eq!(custom.server_url, "https://example.test:9067");
     }
 }
