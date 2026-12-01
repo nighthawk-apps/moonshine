@@ -4,7 +4,7 @@
 #   - UNIFOMR_COUNT UnifOMR sync/register iterations
 #   - TRIAL_COUNT trial-decrypt sync iterations (random wallet each time)
 #
-# Attaches to local darkfid :18345 + lightwalletd :9067 (testnet). Refuses ngrok.
+# Attaches to local darkfid :18345 + lightwalletd :9067 (testnet). Refuses public LWD.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,8 +22,8 @@ EXPLORER="${EXPLORER:-https://explorer.testnet.dark.fi}"
 # e2e_pub_mne_1 holds the spendable DRK reserve for Phase A on live testnet.
 SENDERS=(e2e_pub_mne_1 e2e_matrix_b e2e_bob e2e_alice)
 
-if [[ "$SERVER" == *ngrok* || "$SERVER" == *epidermis* ]]; then
-  echo "refusing Studio/ngrok SERVER=$SERVER"
+if [[ "$SERVER" == *testnet.lightwalletd.com* || "$SERVER" == *ngrok* ]]; then
+  echo "refusing public Studio SERVER=$SERVER"
   exit 1
 fi
 if [[ ! -x "$MOON" ]]; then

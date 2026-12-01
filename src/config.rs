@@ -55,11 +55,11 @@ fn default_use_tor() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            // Default Mac Studio ngrok TLS endpoint with pinned leaf certificate.
-            server_url: "https://epidermis-sandbox-marshland.ngrok-free.dev".to_string(),
+            // Public testnet lightwalletd (Cloudflare Tunnel) with pinned edge cert.
+            server_url: "https://testnet.lightwalletd.com".to_string(),
             network: "testnet".to_string(),
             tls_pin_sha256: Some(
-                "d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e".to_string(),
+                "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2".to_string(),
             ),
             use_tor: default_use_tor(),
             explorer_url: None,

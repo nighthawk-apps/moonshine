@@ -400,7 +400,7 @@ impl LightwalletClient {
         });
 
         // Connector already wraps TLS + ALPN h2. Tonic must see `http://` or it
-        // applies TLS again and fails with a generic "transport error" (ngrok).
+        // applies TLS again and fails with a generic "transport error".
         let origin = if let Some(rest) = uri.strip_prefix("https://") {
             format!("http://{rest}")
         } else {

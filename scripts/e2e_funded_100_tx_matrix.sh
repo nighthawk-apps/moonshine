@@ -8,7 +8,7 @@
 # after sync for bob-bound txs.
 #
 # Prerequisites: local LWD :9067 + darkfid :18345 (or override SERVER).
-# Does NOT use Studio/ngrok for sends (same policy as e2e_tx_matrix.sh).
+# Does NOT use public Studio LWD for sends (same policy as e2e_tx_matrix.sh).
 #
 # Usage:
 #   ./scripts/e2e_funded_100_tx_matrix.sh
@@ -27,8 +27,8 @@ BOB_WALLET="${BOB_WALLET:-e2e_bob}"
 LOG="${LOG:-/tmp/nh-e2e-100-tx.log}"
 EXPLORER="${EXPLORER:-https://explorer.testnet.dark.fi}"
 
-if [[ "$SERVER" == *ngrok* || "$SERVER" == *epidermis* ]]; then
-  echo "refusing Studio/ngrok SERVER=$SERVER — use http://127.0.0.1:9067"
+if [[ "$SERVER" == *testnet.lightwalletd.com* || "$SERVER" == *ngrok* ]]; then
+  echo "refusing public Studio SERVER=$SERVER — use http://127.0.0.1:9067"
   exit 1
 fi
 
