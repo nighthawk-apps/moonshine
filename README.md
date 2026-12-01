@@ -2,7 +2,7 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.2.2** · `darkfi-lightwalletd` `0.3.16` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.1` · DarkFi pin `b87318e80` · Aligns with Nighthawk Android/iOS `3.2.02` and Desktop `3.2.2`.
+**3.2.2** · `darkfi-lightwalletd` `0.3.16` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.1` · DarkFi pin `b87318e80` · Aligns with Nighthawk Android `3.2.03`, iOS `3.2.02`, and Desktop `3.2.2`.
 
 ## Highlights
 

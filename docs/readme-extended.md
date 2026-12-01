@@ -1,0 +1,120 @@
+# Moonshine Wallet CLI — Extended Documentation
+
+Detailed workspace layout, configuration, CLI command tree, feature matrices, UnifOMR notes, and known issues moved out of [`README.md`](../README.md).
+
+## Privacy architecture
+
+- **Shielded-only ZK base layer (DarkFi Halo2):** Every transfer, custom token mint/send, and DAO governance action is shielded inside Halo2 zero-knowledge proofs against the global Merkle tree. Unlike Zcash, there are no transparent `t-addr` pools, no multi-pool value splits, and no TEX-style forced deshielding; unlike Monero (pre-FCMP++), anonymity sets are not limited to finite decoy ring signatures; unlike Namada/Penumbra/Pirate Chain, full-stack privacy spans CLI, mobile, desktop, and integrated P2P chat.
+- **Network privacy:** Defaults to embedded Arti **Tor** with fail-closed leaf TLS pinning (`PinnedVerifier`) and refusal of non-loopback cleartext HTTP.
+- **Private light-client sync:** Padded trial decryption runs by default over Tor. Opt-in **UnifOMR v2 (Param2, ePrint 2026/910) + streaming Batch PIR** uses power-of-2 padded windows, decoy clue directories with ≥250 ms timing padding, and fail-closed full-window streaming on PIR failures.
+- **Pruned SQLCipher wallet:** Unlike `darkfid` or upstream `drk`, Moonshine keeps a compact SQLCipher wallet with Argon2id passphrase stretching (`pass_kdf`), OS-CSPRNG per-wallet wrap keys, `XChaCha20-Poly1305` secret wrapping (`MSK1` + MAC), and `0600` atomic key files.
+
+## Workspace layout & prerequisites
+
+Clone path dependencies as **sibling directories** (names are literal in `Cargo.toml` / `build.rs`):
+
+```text
+parent/
+  darkfi-nighthawk-testnet/   # pin b87318e80 (nighthawk24/darkfi, not git.dark.fi master)
+  darkfi-lightwalletd/        # gRPC server + shared UnifOMR re-export
+  blackhawk/                  # shared blackhawk-unifomr crate
+  moonshine/                  # this repo
+```
+
+```bash
+brew install protobuf   # or: sudo apt install protobuf-compiler
+
+# Reuse Android's pinned DarkFi submodule instead of a second clone:
+ln -sfn nighthawk-android-wallet/third_party/darkfi darkfi-nighthawk-testnet
+
+# Or pin via darkfi-lightwalletd:
+(cd ../darkfi-lightwalletd && FORCE_DARKFI_PIN=1 ./scripts/fetch-darkfi.sh)
+```
+
+`Cargo.lock` is committed for reproducible builds.
+
+## Configuration & TLS pinning
+
+`~/.config/moonshine/config.toml` (created on first run):
+
+```toml
+server_url = "https://testnet.lightwalletd.com"
+network = "testnet"
+tls_pin_sha256 = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+use_tor = true
+```
+
+- `MOONSHINE_WALLET_PASS` is required for new SQLCipher wallets (legacy wallets with a `{wallet}.pass` file still open).
+- `network` must match lightwalletd (`mainnet` / `testnet` / `localnet`). Localnet addresses use the mainnet `D…` prefix (same as `drk`).
+- Remote cleartext (`http://` to non-loopback) is refused. Remote `https://` servers require `tls_pin_sha256` (64-hex SHA-256 of the leaf certificate DER). Loopback (`127.0.0.1` / `::1` / `localhost`) allows cleartext without a pin and auto-skips Tor. See [`../../darkfi-lightwalletd/docs/TLS_PINNING.md`](../../darkfi-lightwalletd/docs/TLS_PINNING.md).
+
+## CLI command tree
+
+```text
+moonshine
+├── wallet create | import | export | delete | list | info
+├── address list | new | default
+├── balance
+├── coins list
+├── tx send [--to <ADDR>] [--amount <VAL>] [--token <TOK>] [--spend-hook <HOOK>] [--user-data <DATA>] | list | show | broadcast | inspect
+├── sync [--force-trial] [--unifomr] [--rebuild-merkle]
+├── rescan
+├── status
+├── config [--server-url <URL>] [--network <NET>] [--use-tor <BOOL>] [--tls-pin <HEX>] [--experimental-unifomr <BOOL>]
+├── doctor
+├── prune
+├── token generate-mint | import | list | mint | freeze
+├── dao create | import | list | spend-hook | balance | calls | view | proposals | mint
+├── contract generate-deploy | list | events | deploy | lock
+└── version
+```
+
+Token / DAO / contract quick commands (full walkthrough in [`docs/deploy-a-dao.md`](deploy-a-dao.md)):
+
+```bash
+moonshine token generate-mint --alias ANON
+moonshine token mint ANON 100 "$(moonshine address list | awk '/★/{print $1; exit}')"
+moonshine dao create GuideDAO 20 10 10 0.67 ANON
+moonshine dao mint GuideDAO
+moonshine dao spend-hook
+moonshine dao balance GuideDAO
+moonshine contract generate-deploy
+moonshine contract deploy <CONTRACT_ID> ./my_contract.wasm
+```
+
+## Feature matrix
+
+### Sync, transfers & OMR
+
+| Feature | Status | Notes |
+|---|---|---|
+| Trial decrypt (default) | ✅ | Padded compact outputs (`omit_omr_clues = true`), nullifiers, token mints, compact DAO calls |
+| Token mint / freeze / send | ✅ | Money contract + native DRK fee; custom token transfers with spend-hooks & user-data |
+| DAO create / mint / treasury | ✅ | Automatic DAO treasury trial decryption on sync |
+| Contract deploy / lock | ✅ | Deployooor authority + WASM `deploy` / `lock` through lightwalletd |
+| Multi-input send | ✅ | Spends fewest unhooked coins covering amount + fee, shuffles outputs (max 8 inputs) |
+| Mempool-verified broadcast | ✅ | Reports **Broadcasted** only after `GetTransaction` confirms mempool inclusion |
+| Payment memo on wire | ✅ | `--memo` (≤255 UTF-8 bytes) in `MoneyNote::memo`; encrypted `omr_metadata_enc` when UnifOMR active |
+| Instant Sync Checkpoints | ✅ | Authenticated `CheckpointSnapshot` restore ([`docs/instant-sync-strategy.md`](instant-sync-strategy.md)) |
+| Proto version lockstep | ✅ | Proto `2.2.0`; major-version mismatch fails closed |
+| Tip regression rewind | ✅ | Rewinds sync cursor and reports exact SQLite deleted rowcounts |
+| `chain_name` network guard | ✅ | Refuses servers whose `chain_name` disagrees with config `network` |
+| Experimental UnifOMR (`--unifomr`) | optional | Off by default; `unifomr-v2` (`0x05`) + `FetchPirBatchStream`; requires `--features unifomr` server |
+| Clue PK registration & ownership proof | ✅ | Fail-closed registration; send aborts if GetClue ownership proof fails (rejects decoys) |
+| OMR error fail-closed (S15) | ✅ | Never silently advances tip on OMR error |
+
+### Encryption & failsafes
+
+| Feature | Status | Notes |
+|---|---|---|
+| SQLCipher DB (S14) | ✅ | `PRAGMA key` from `MOONSHINE_WALLET_PASS` + WAL + `secure_delete` |
+| Secret wrap | ✅ | `MSK1` + MAC wrap key stored inside encrypted DB; legacy `.wrapkey` auto-migrated |
+| 22-word DarkFi mnemonic | ✅ | Identical derivation to Nighthawk Android, iOS, and Desktop |
+| Log / error redaction | ✅ | Endpoints stripped from sync errors |
+| Capabilities probe | ✅ | Skips OMR digest when server advertises OMR disabled or non-`unifomr-v2` |
+
+## Known issues
+
+1. **Change is spendable after the next sync.** Change from a prior send appears once the confirming block is scanned by default trial decrypt.
+2. **Experimental UnifOMR can miss clue-less funds.** `--unifomr` only detects transfers whose clue was registered on the same lightwalletd; leave it off (or run `sync --force-trial`) to receive `drk` and clue-less transfers.
+3. **`git.dark.fi` returns HTTP 504** and does not publish pin `b87318e80`. Use `nighthawk24/darkfi` (or symlink Android's `third_party/darkfi`). `kvdb-overlay`, RandomX, and `rust-url` are fetched from GitLab, Codeberg, and GitHub.
