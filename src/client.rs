@@ -27,6 +27,24 @@ pub mod proto {
 
 use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
+/// Cloudflare answers a bare `application/grpc` content type on
+/// `testnet.lightwalletd.com` with HTTP 403. A charset parameter still carries
+/// gRPC framing, and lightwalletd accepts it.
+type LwdService = tonic::service::interceptor::InterceptedService<
+    Channel,
+    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
+>;
+
+fn cloudflare_grpc_content_type(
+    mut request: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    request.metadata_mut().insert(
+        "content-type",
+        tonic::metadata::MetadataValue::from_static("application/grpc; charset=utf-8"),
+    );
+    Ok(request)
+}
+
 /// Moonshine's lightwallet proto. Major mismatches are fatal: a 1.x server
 /// cannot parse RegisterDetectionKey, pooled digests, or ChainTip.prev_hash.
 pub const CLIENT_PROTO_VERSION: &str = "2.2.0";
@@ -154,11 +172,19 @@ fn detection_key_chunks(
 }
 
 fn with_large_messages(
-    client: DarkFiLightWalletClient<Channel>,
-) -> DarkFiLightWalletClient<Channel> {
+    client: DarkFiLightWalletClient<LwdService>,
+) -> DarkFiLightWalletClient<LwdService> {
     client
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+}
+
+fn new_lwd_client(channel: Channel) -> DarkFiLightWalletClient<LwdService> {
+    with_large_messages(DarkFiLightWalletClient::with_interceptor(
+        channel,
+        cloudflare_grpc_content_type
+            as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
+    ))
 }
 
 /// Boxed async byte stream: either a direct TCP stream or a Tor `DataStream`.
@@ -247,7 +273,7 @@ pub fn parse_tls_pin_hex(hex_str: &str) -> Result<[u8; 32], Box<dyn Error>> {
 /// Client to manage interaction with `lightwalletd` gRPC server.
 pub struct LightwalletClient {
     pub server_url: String,
-    pub(crate) client: Option<DarkFiLightWalletClient<Channel>>,
+    pub(crate) client: Option<DarkFiLightWalletClient<LwdService>>,
     /// SHA-256 hex of the expected leaf certificate DER.
     pub tls_pin_sha256: Option<String>,
     /// Route remote traffic through the embedded Tor client (default ON).
@@ -330,9 +356,7 @@ impl LightwalletClient {
                 .connect_timeout(GRPC_CONNECT_TIMEOUT)
                 .timeout(GRPC_TIMEOUT);
             let channel = endpoint.connect().await?;
-            DarkFiLightWalletClient::new(channel)
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            new_lwd_client(channel)
         };
 
         self.client = Some(client);
@@ -342,7 +366,7 @@ impl LightwalletClient {
     async fn connect_with_pin(
         &self,
         pin_hash: [u8; 32],
-    ) -> Result<DarkFiLightWalletClient<Channel>, Box<dyn Error>> {
+    ) -> Result<DarkFiLightWalletClient<LwdService>, Box<dyn Error>> {
         let uri = self.server_url.clone();
         let use_tor = self.use_tor && !self.is_localhost();
         let connector = tower::service_fn(move |dst: tonic::transport::Uri| {
@@ -411,7 +435,7 @@ impl LightwalletClient {
             .timeout(GRPC_TIMEOUT)
             .connect_with_connector(connector)
             .await?;
-        Ok(with_large_messages(DarkFiLightWalletClient::new(channel)))
+        Ok(new_lwd_client(channel))
     }
 
     /// Fetch server information and check status.
