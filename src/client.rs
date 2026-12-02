@@ -35,6 +35,7 @@ type LwdService = tonic::service::interceptor::InterceptedService<
     fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
 >;
 
+#[allow(clippy::result_large_err)] // tonic::Status is the Interceptor error type
 fn cloudflare_grpc_content_type(
     mut request: tonic::Request<()>,
 ) -> Result<tonic::Request<()>, tonic::Status> {
