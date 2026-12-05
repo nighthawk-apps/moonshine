@@ -48,7 +48,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: f719a03f83e8fb27f55b799557f683135bb36f66
+          ref: 872de44560e3629443547cee7fabd9d40265c34f
           path: blackhawk
 
       - name: Install Rust stable
@@ -98,7 +98,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: f719a03f83e8fb27f55b799557f683135bb36f66
+          ref: 872de44560e3629443547cee7fabd9d40265c34f
           path: blackhawk
 
       - name: Install Rust stable
@@ -163,7 +163,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: f719a03f83e8fb27f55b799557f683135bb36f66
+          ref: 872de44560e3629443547cee7fabd9d40265c34f
           path: blackhawk
 
       - uses: dtolnay/rust-toolchain@stable
@@ -215,7 +215,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: f719a03f83e8fb27f55b799557f683135bb36f66
+          ref: 872de44560e3629443547cee7fabd9d40265c34f
           path: blackhawk
 
       - uses: dtolnay/rust-toolchain@stable
