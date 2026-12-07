@@ -46,7 +46,7 @@ use rand_core::{OsRng, RngCore};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -576,8 +576,23 @@ pub fn write_mode_0600_overwrite(path: &Path, data: &[u8]) -> Result<(), String>
     tmp.persist(path)
 }
 
-/// Create a new mode-0600 file. Refuses to replace an existing path.
-/// A write or fsync failure removes the partial file.
+/// Create the missing folders of a user-chosen path as mode 0700, leaving any
+/// folder that already exists untouched. Unlike [`ensure_dir_0700`] this never
+/// chmods an existing folder such as `~/Documents` or a root-owned `/tmp`.
+fn create_missing_dirs_0700(dir: &Path) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("create {}: {e}", dir.display()))
+}
+
+/// Create a new mode-0600 file at a user-chosen path. Refuses to replace an
+/// existing path. Missing parent folders are created owner-only; existing ones
+/// keep their permissions. A write or fsync failure removes the partial file.
 pub fn write_mode_0600_create_new(path: &Path, data: &[u8]) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("output path is empty".into());
@@ -590,7 +605,7 @@ pub fn write_mode_0600_create_new(path: &Path, data: &[u8]) -> Result<(), String
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            ensure_dir_0700(parent)?;
+            create_missing_dirs_0700(parent)?;
         }
     }
     let mut opts = OpenOptions::new();
@@ -891,6 +906,35 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"aabbcc");
         assert!(write_mode_0600_create_new(&path, b"ffff").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"aabbcc");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_new_0600_keeps_existing_folder_mode_and_locks_new_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "moonshine-export-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // An export into an existing folder (e.g. ~/Documents) must not chmod it.
+        write_mode_0600_create_new(&dir.join("dk.hex"), b"aa").unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Folders the export creates are owner-only.
+        let nested = dir.join("new").join("deeper");
+        write_mode_0600_create_new(&nested.join("dk.hex"), b"bb").unwrap();
+        for created in [dir.join("new"), nested] {
+            let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", created.display());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

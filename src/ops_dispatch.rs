@@ -1108,7 +1108,8 @@ async fn broadcast_builder(
     }
     // darkfid accepted the tx; reserve inputs and record history immediately so a
     // slow mempool poll never lets a retry double-spend the same coins.
-    let reserved_at = w.db.get_sync_state().map(|(h, _)| h).unwrap_or(0);
+    let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
+    let reserved_at = w.db.reservation_height(chain_tip);
     if !nf.is_empty() {
         let _ = w.db.reserve_note(&nf, reserved_at);
     }

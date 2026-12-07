@@ -669,7 +669,22 @@ impl Wallet {
                 "Invalid wallet name '{name}': use only ASCII letters, digits, '.', '_', '-' (not '.' or '..')"
             ));
         }
+        // `<x>.db.blocks` would open `<x>.db.blocks.db`, which is wallet `<x>`'s
+        // block cache. Case-insensitive because macOS volumes usually are.
+        let reserved = BLOCK_CACHE_SUFFIX.trim_end_matches(".db");
+        if name.len() >= reserved.len()
+            && name[name.len() - reserved.len()..].eq_ignore_ascii_case(reserved)
+        {
+            return Err(format!(
+                "Invalid wallet name '{name}': names ending in '{reserved}' are reserved for block caches"
+            ));
+        }
         Ok(())
+    }
+
+    /// Sync block cache beside the wallet database.
+    pub fn block_cache_path(name: &str) -> String {
+        format!("{}{BLOCK_CACHE_SUFFIX}", Self::db_path(name))
     }
 
     /// Get wallet database path.
@@ -708,9 +723,9 @@ impl Wallet {
             format!("{db_path}-shm"),
             format!("{db_path}.pass"),
             format!("{db_path}.wrapkey"),
-            format!("{db_path}.blocks.db"),
-            format!("{db_path}.blocks.db-wal"),
-            format!("{db_path}.blocks.db-shm"),
+            Self::block_cache_path(name),
+            format!("{}-wal", Self::block_cache_path(name)),
+            format!("{}-shm", Self::block_cache_path(name)),
             Self::last_tx_path(name).to_string_lossy().into_owned(),
         ];
         for path in extras {
@@ -731,18 +746,31 @@ impl Wallet {
     pub fn list_wallets() -> Result<Vec<String>, Box<dyn Error>> {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let wallets_dir = format!("{}/.config/moonshine/wallets", home);
-        let mut names = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&wallets_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".db") {
-                        names.push(name.trim_end_matches(".db").to_string());
-                    }
-                }
-            }
-        }
-        Ok(names)
+        let files: Vec<String> = match std::fs::read_dir(&wallets_dir) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        Ok(wallet_names_from_files(files.iter().map(String::as_str)))
     }
+}
+
+/// Appended to a wallet's database path for its sync block cache.
+const BLOCK_CACHE_SUFFIX: &str = ".db.blocks.db";
+
+/// Wallet names from the files in the wallets folder: one per `<name>.db`,
+/// skipping block caches (`<name>.db.blocks.db`), which also end in `.db`.
+fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = files
+        .filter(|file| !file.ends_with(BLOCK_CACHE_SUFFIX))
+        .filter_map(|file| file.strip_suffix(".db"))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
 }
 
 #[cfg(test)]
@@ -883,6 +911,24 @@ mod tests {
     }
 
     #[test]
+    fn wallet_list_skips_block_caches_and_sidecar_files() {
+        let files = [
+            "main.db",
+            "main.db.blocks.db",
+            "main.db.blocks.db-wal",
+            "main.db-shm",
+            "main.db.last-tx.hex",
+            "alice.db",
+            "notes.db.db",
+            ".db",
+        ];
+        assert_eq!(
+            wallet_names_from_files(files.into_iter()),
+            vec!["alice", "main", "notes.db"]
+        );
+    }
+
+    #[test]
     fn wallet_name_rejects_path_traversal() {
         assert!(Wallet::validate_wallet_name("main").is_ok());
         assert!(Wallet::validate_wallet_name("alice_wallet-1.0").is_ok());
@@ -893,6 +939,10 @@ mod tests {
         assert!(Wallet::validate_wallet_name("..").is_err());
         assert!(Wallet::validate_wallet_name("").is_err());
         assert!(Wallet::validate_wallet_name("bad name").is_err());
+        assert!(Wallet::validate_wallet_name("main.db.blocks").is_err());
+        assert!(Wallet::validate_wallet_name("main.DB.Blocks").is_err());
+        assert!(Wallet::validate_wallet_name("main.blocks").is_ok());
+        assert!(Wallet::validate_wallet_name("main.db").is_ok());
         assert!(Wallet::open("../evil").is_err());
         assert!(Wallet::delete("../evil").is_err());
     }

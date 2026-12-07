@@ -1201,7 +1201,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             }
                             // Transaction was accepted by darkfid; reserve inputs and record history
                             // immediately so a clue warning or slow mempool poll cannot double-spend.
-                            let reserved_at = w.db.get_sync_state().map(|(h, _)| h).unwrap_or(0);
+                            let chain_tip = broadcast_client
+                                .get_chain_tip()
+                                .await
+                                .ok()
+                                .map(|t| t.height);
+                            let reserved_at = w.db.reservation_height(chain_tip);
                             let mut marked = 0usize;
                             for nf in &built.spent_nullifiers {
                                 marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);
@@ -1779,8 +1784,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
 
             let block_cache = {
-                let cache_path =
-                    format!("{}.blocks.db", wallet::Wallet::db_path(&args.wallet_name));
+                let cache_path = wallet::Wallet::block_cache_path(&args.wallet_name);
                 match w
                     .db
                     .block_cache_key()
@@ -2217,6 +2221,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     config::Config::config_path().display()
                 );
             } else {
+                // Start from the saved file, not this run's settings: a one-off
+                // `--server` must not be written back, and an unparsable file must
+                // not be replaced with defaults.
+                let mut config = config::Config::load_for_update()?;
                 if let Some(s) = server_url {
                     // Fail-closed: refuse remote cleartext (match mobile / client connect).
                     let loopback = client::host_is_loopback(&s);

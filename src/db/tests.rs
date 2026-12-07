@@ -1178,3 +1178,39 @@ fn confirmed_balance_matches_base58_token_id_to_hex_note() {
         100_000_000
     );
 }
+
+#[test]
+fn reservation_height_uses_chain_tip_when_wallet_lags() {
+    let db = WalletDb::in_memory().unwrap();
+    db.insert_note(
+        "lagging",
+        0,
+        1000,
+        "DRK",
+        &[3],
+        10,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&[3]),
+        Some(&[7u8; 32]),
+    )
+    .unwrap();
+    // Wallet synced to 100 while the chain tip is 500 when the tx is broadcast.
+    db.set_sync_height(100).unwrap();
+    let at = db.reservation_height(Some(500));
+    assert_eq!(at, 500);
+    assert_eq!(db.reserve_note(&[3], at).unwrap(), 1);
+    // The next sync sees tip 505: a reservation stamped at the old sync height
+    // (100) would be released here, before the sync scans up to the spend.
+    assert_eq!(db.release_stale_reservations(505, 8).unwrap(), 0);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
+    // No tip from the server falls back to the synced height; never lower.
+    assert_eq!(db.reservation_height(None), 100);
+    assert_eq!(db.reservation_height(Some(50)), 100);
+}

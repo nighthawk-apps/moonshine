@@ -411,6 +411,16 @@ impl WalletDb {
     /// Matches the mempool window in which an unconfirmed tx can still land.
     pub const RESERVATION_GRACE_BLOCKS: u32 = 8;
 
+    /// Height to record for a broadcast reservation: the later of the wallet's
+    /// synced height and the server's chain tip. Sync releases a reservation
+    /// once the tip passes it by [`Self::RESERVATION_GRACE_BLOCKS`]; stamping a
+    /// lagging sync height released it on the next sync, before that sync had
+    /// scanned up to the spend, and the spent coins showed as unspent again.
+    pub fn reservation_height(&self, chain_tip: Option<u32>) -> u32 {
+        let synced = self.get_sync_state().map(|(h, _)| h).unwrap_or(0);
+        synced.max(chain_tip.unwrap_or(0))
+    }
+
     /// Reserve a note at `height` so the next send cannot reuse it before the
     /// nullifier appears. `spent_height` stays null until the chain confirms it.
     pub fn reserve_note(&self, nullifier: &[u8], height: u32) -> SqlResult<usize> {

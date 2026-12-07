@@ -83,6 +83,8 @@ impl Config {
     }
 
     /// Load the configuration file, creating a default one if it doesn't exist.
+    /// An unreadable or unparsable file falls back to defaults for this run
+    /// only; [`Self::load_for_update`] refuses it so the file is not overwritten.
     pub fn load() -> Self {
         let path = Self::config_path();
         if !path.exists() {
@@ -92,33 +94,50 @@ impl Config {
             }
             return default_config;
         }
-
-        match fs::read_to_string(&path) {
-            Ok(content) => match toml::from_str::<Config>(&content) {
-                Ok(mut config) => {
-                    if config.migrate_retired_endpoint() {
-                        if let Err(e) = config.save() {
-                            eprintln!("Warning: Failed to save migrated config: {}", e);
-                        }
-                    }
-                    config
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Warning: Failed to parse config file: {}. Using defaults.",
-                        e
-                    );
-                    Self::default()
-                }
-            },
+        match Self::read_existing(&path) {
+            Ok(config) => config,
             Err(e) => {
-                eprintln!(
-                    "Warning: Failed to read config file: {}. Using defaults.",
-                    e
-                );
+                eprintln!("Warning: {e}. Using defaults.");
                 Self::default()
             }
         }
+    }
+
+    /// The saved configuration, for a command that changes and saves it.
+    ///
+    /// Reads the file itself rather than taking the run's merged settings, so a
+    /// one-off `--server` override is not written back. Fails when the file
+    /// exists but cannot be read or parsed: saving defaults over it would
+    /// silently replace the user's server and TLS pin.
+    pub fn load_for_update() -> Result<Self, Box<dyn Error>> {
+        let path = Self::config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::read_existing(&path).map_err(|e| {
+            format!(
+                "{e}. Fix or remove {} before changing settings.",
+                path.display()
+            )
+            .into()
+        })
+    }
+
+    /// Parse an existing config file, applying and saving endpoint migrations.
+    fn read_existing(path: &Path) -> Result<Self, String> {
+        let content =
+            fs::read_to_string(path).map_err(|e| format!("Failed to read config file: {e}"))?;
+        let mut config = Self::parse(&content)?;
+        if config.migrate_retired_endpoint() {
+            if let Err(e) = config.save() {
+                eprintln!("Warning: Failed to save migrated config: {}", e);
+            }
+        }
+        Ok(config)
+    }
+
+    fn parse(content: &str) -> Result<Self, String> {
+        toml::from_str::<Config>(content).map_err(|e| format!("Failed to parse config file: {e}"))
     }
 
     /// Rewrite a saved ngrok Studio URL to the Cloudflare testnet endpoint.
@@ -168,6 +187,17 @@ mod tests {
         assert_eq!(cfg.network, "testnet");
         assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
         assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
+    }
+
+    #[test]
+    fn unparsable_config_is_an_error_not_defaults() {
+        assert!(Config::parse("server_url = \"https://x\"\nnetwork = ").is_err());
+        let saved = Config::parse(
+            "server_url = \"https://lwd.example:9067\"\nnetwork = \"testnet\"\nuse_tor = false\n",
+        )
+        .unwrap();
+        assert_eq!(saved.server_url, "https://lwd.example:9067");
+        assert!(!saved.use_tor);
     }
 
     #[test]
