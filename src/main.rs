@@ -168,6 +168,7 @@ enum WalletSubcommand {
     Create {
         name: String,
         /// Wallet birthday height. Sync starts here instead of genesis.
+        /// Defaults to the last multiple of 1000 below the lightwalletd tip.
         #[arg(long)]
         birthday: Option<u32>,
     },
@@ -309,13 +310,31 @@ async fn run() -> Result<(), Box<dyn Error>> {
     match args.cmd {
         Command::Wallet { sub } => match sub {
             WalletSubcommand::Create { name, birthday } => {
+                // Resolve the birthday before generating a seed so an unreachable
+                // lightwalletd never leaves a new wallet that rescans from genesis.
+                let height = match birthday {
+                    Some(height) => height,
+                    None => {
+                        let mut client = client::LightwalletClient::new(
+                            &config.server_url,
+                            config.tls_pin_sha256.clone(),
+                        )
+                        .with_tor(config.use_tor);
+                        let tip = client.get_chain_tip().await.map_err(|e| {
+                            format!(
+                                "Could not read the chain tip from {} to set the wallet birthday: {e}. \
+                                 No wallet was created. Retry, or pass --birthday <height>.",
+                                config.server_url
+                            )
+                        })?;
+                        u32::try_from(wallet::checkpoint_birthday(u64::from(tip.height)))?
+                    }
+                };
                 wallet::Wallet::create(&name, &config.network)?;
-                if let Some(height) = birthday {
-                    let w = wallet::Wallet::open(&name)?;
-                    w.db.set_birthday_height(height)?;
-                    // Keep last_synced_height = 0 so initial sync installs a checkpoint <= birthday.
-                    println!("Set wallet birthday to height {}.", height);
-                }
+                let w = wallet::Wallet::open(&name)?;
+                w.db.set_birthday_height(height)?;
+                // Keep last_synced_height = 0 so initial sync installs a checkpoint <= birthday.
+                println!("Set wallet birthday to height {}.", height);
             }
             WalletSubcommand::Import {
                 name,

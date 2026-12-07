@@ -249,6 +249,16 @@ pub fn mark_clue_registered_db(
     let _ = db.set_meta(&key, &[1u8]);
 }
 
+/// Birthday for a freshly created wallet: the greatest multiple of 1000
+/// strictly below the lightwalletd tip. `0` only when the tip is below 1000.
+pub fn checkpoint_birthday(tip: u64) -> u64 {
+    if tip == 0 {
+        return 0;
+    }
+    let behind = tip - 1;
+    behind - (behind % 1000)
+}
+
 /// The main wallet handle.
 pub struct Wallet {
     pub name: String,
@@ -776,6 +786,17 @@ fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_birthday_is_last_thousand_strictly_behind_tip() {
+        assert_eq!(checkpoint_birthday(15_234), 15_000);
+        assert_eq!(checkpoint_birthday(15_000), 14_000);
+        assert_eq!(checkpoint_birthday(1_001), 1_000);
+        assert_eq!(checkpoint_birthday(1_000), 0);
+        assert_eq!(checkpoint_birthday(999), 0);
+        assert_eq!(checkpoint_birthday(1), 0);
+        assert_eq!(checkpoint_birthday(0), 0);
+    }
 
     #[test]
     fn test_unifomr_detection_key_derivation() {
