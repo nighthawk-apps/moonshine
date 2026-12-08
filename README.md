@@ -2,7 +2,7 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.2.9** · `darkfi-lightwalletd` `0.3.20` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · DarkFi pin `b87318e80` · Aligns with Nighthawk Android `3.2.09`, iOS `3.2.09`, and Desktop `3.2.9`. Default server: `https://testnet.lightwalletd.com`.
+**3.2.10** · `darkfi-lightwalletd` `0.3.21` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · DarkFi pin `ad255f5f8` · Aligns with Nighthawk Android `3.2.10`, iOS `3.2.10`, and Desktop `3.2.10`. Default server: `https://testnet.lightwalletd.com`.
 
 ## Highlights
 
@@ -13,7 +13,7 @@ Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — 
 
 ## Prerequisites & build
 
-Requires **Rust stable**, **`protoc`** (`brew install protobuf`), and sibling directories `../darkfi-nighthawk-testnet` (pin `b87318e80`), `../darkfi-lightwalletd`, and `../blackhawk`.
+Requires **Rust stable**, **`protoc`** (`brew install protobuf`), and sibling directories `../darkfi-nighthawk-testnet` (pin `ad255f5f8`), `../darkfi-lightwalletd`, and `../blackhawk`.
 
 ```bash
 cargo build --release

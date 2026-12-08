@@ -1,10 +1,10 @@
 [package]
 name = "moonshine"
-version = "3.2.9"
+version = "3.2.10"
 description = "Moonshine: DarkFi light wallet CLI. Compact blocks from darkfi-lightwalletd; trial decrypt, money send, token/DAO mint, contract deploy."
 authors = ["Nighthawk Apps <contact@nighthawkapps.com>"]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.97"
 build = "build.rs"
 
 
@@ -16,6 +16,8 @@ darkfi_money_contract = { path = "../darkfi-nighthawk-testnet/src/contract/money
 darkfi_dao_contract = { path = "../darkfi-nighthawk-testnet/src/contract/dao", features = ["no-entrypoint", "client"] }
 darkfi_deployooor_contract = { path = "../darkfi-nighthawk-testnet/src/contract/deployooor", features = ["no-entrypoint", "client"] }
 darkfi-sdk = { path = "../darkfi-nighthawk-testnet/src/sdk", features = ["async"] }
+# Batched trial decryption, shared with the Nighthawk apps.
+blackhawk-scan = { path = "../blackhawk/crates/blackhawk-scan" }
 darkfi-serial = { path = "../darkfi-nighthawk-testnet/src/serial", features = ["async"] }
 chacha20poly1305 = "0.10.1"
 

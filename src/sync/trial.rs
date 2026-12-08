@@ -350,8 +350,8 @@ pub(super) fn batch_open_blocks(
     secrets: &[Vec<u8>],
     blocks: &[crate::client::proto::CompactBlock],
 ) -> TrialHits {
-    use darkfi_sdk::crypto::diffie_hellman::sapling_ka_agree_batch as note_key_agree_batch;
     use darkfi_sdk::crypto::note::AeadEncryptedNote;
+    use darkfi_sdk::crypto::util::fp_mod_fv;
     use darkfi_sdk::crypto::SecretKey;
     use darkfi_serial::Decodable;
     use std::io::Cursor;
@@ -400,6 +400,13 @@ pub(super) fn batch_open_blocks(
         }
     }
 
+    // Ephemeral keys are prepared once and reused for every secret.
+    let epks: Vec<darkfi_sdk::pasta::pallas::Point> = jobs
+        .iter()
+        .map(|job| job.note.ephem_public.inner())
+        .collect();
+    let ephemerals = blackhawk_scan::prepare(&epks);
+
     let mut out = std::collections::HashMap::new();
     for secret_bytes in secrets {
         if secret_bytes.len() < 32 {
@@ -413,32 +420,36 @@ pub(super) fn batch_open_blocks(
         let pending: Vec<usize> = jobs
             .iter()
             .enumerate()
-            .filter(|(_, job)| !out.contains_key(&(job.block_pos, job.tx_pos, job.out_pos)))
+            .filter(|(index, job)| {
+                ephemerals[*index].is_some()
+                    && !out.contains_key(&(job.block_pos, job.tx_pos, job.out_pos))
+            })
             .map(|(index, _)| index)
             .collect();
         if pending.is_empty() {
             continue;
         }
-        // Chunks of 48 notes do Diffie-Hellman and AEAD together on the Rayon
-        // pool. The caller still writes SQLite after the join. Smaller windows
-        // stay on this thread.
+        // Chunks of 48 notes share one batch key agreement (blackhawk-scan),
+        // then key derivation and AEAD, on the Rayon pool. The caller still
+        // writes SQLite after the join. Smaller windows stay on this thread.
         const BATCH_CHUNK: usize = 48;
+        let key = fp_mod_fv(secret.inner());
         let open = |indexes: &[usize]| -> Vec<(usize, DecryptedNote)> {
-            let epks: Vec<_> = indexes
+            let batch: Vec<&blackhawk_scan::Ephemeral> = indexes
                 .iter()
-                .map(|index| jobs[*index].note.ephem_public)
+                .filter_map(|index| ephemerals[*index].as_ref())
                 .collect();
-            let shared = note_key_agree_batch(&secret, &epks);
+            if batch.len() != indexes.len() {
+                return Vec::new();
+            }
+            let shared = blackhawk_scan::agree_batch(&key, &batch);
             indexes
                 .iter()
+                .zip(batch)
                 .zip(shared)
-                .filter_map(|(index, shared)| {
-                    let shared = shared.ok()?;
-                    let Ok(RemainingBytes(plaintext)) =
-                        jobs[*index].note.decrypt_with_shared(&shared)
-                    else {
-                        return None;
-                    };
+                .filter_map(|((index, epk), shared)| {
+                    let plaintext =
+                        blackhawk_scan::open_note(&shared?, epk, &jobs[*index].note.ciphertext)?;
                     let money = money_note_from_plaintext(&plaintext)?;
                     let note = decrypted_from_money_note(money)?;
                     // Fail closed if note attributes cannot derive a valid coin commitment.

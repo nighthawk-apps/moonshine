@@ -12,7 +12,7 @@ env:
   # path-dependency DarkFi tree, and that tree has an upstream unreachable
   # Infallible conversion. Moonshine denies its own warnings via [lints.rust].
   # Sibling path in Cargo.toml; pin must match docs/darkfi-pin.md
-  DARKFI_PIN: b87318e80968ea071fbd3a56eb1ea17110252753
+  DARKFI_PIN: ad255f5f847e2968ab62e772310e739516bc1614
 
 # Path deps expect siblings:
 #   darkfi-nighthawk-testnet/  ← nighthawk24 pin (not git.dark.fi master; do not use the GitHub mirror)
@@ -42,14 +42,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/darkfi-lightwalletd
-          ref: 1c89b43c32c4abfe09bd79e302ef6fa692d1afa4
+          ref: 257072b74b7ddb490661a6877951946de4e322c2
           path: darkfi-lightwalletd
 
       - name: Checkout blackhawk
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: ad3b1e9684a52bd17a1ecd874e8acaf20aa63842
+          ref: e2a5b1895ceacbf4808dbbc3cf03b1611526a5eb
           path: blackhawk
 
       - name: Install Rust stable
@@ -93,14 +93,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/darkfi-lightwalletd
-          ref: 1c89b43c32c4abfe09bd79e302ef6fa692d1afa4
+          ref: 257072b74b7ddb490661a6877951946de4e322c2
           path: darkfi-lightwalletd
 
       - name: Checkout blackhawk
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: ad3b1e9684a52bd17a1ecd874e8acaf20aa63842
+          ref: e2a5b1895ceacbf4808dbbc3cf03b1611526a5eb
           path: blackhawk
 
       - name: Install Rust stable
@@ -159,14 +159,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/darkfi-lightwalletd
-          ref: 1c89b43c32c4abfe09bd79e302ef6fa692d1afa4
+          ref: 257072b74b7ddb490661a6877951946de4e322c2
           path: darkfi-lightwalletd
 
       - name: Checkout blackhawk
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: ad3b1e9684a52bd17a1ecd874e8acaf20aa63842
+          ref: e2a5b1895ceacbf4808dbbc3cf03b1611526a5eb
           path: blackhawk
 
       - uses: dtolnay/rust-toolchain@stable
@@ -212,14 +212,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/darkfi-lightwalletd
-          ref: 1c89b43c32c4abfe09bd79e302ef6fa692d1afa4
+          ref: 257072b74b7ddb490661a6877951946de4e322c2
           path: darkfi-lightwalletd
 
       - name: Checkout blackhawk
         uses: actions/checkout@v4
         with:
           repository: nighthawk-apps/blackhawk
-          ref: ad3b1e9684a52bd17a1ecd874e8acaf20aa63842
+          ref: e2a5b1895ceacbf4808dbbc3cf03b1611526a5eb
           path: blackhawk
 
       - uses: dtolnay/rust-toolchain@stable

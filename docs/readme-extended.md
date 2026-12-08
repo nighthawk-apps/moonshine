@@ -15,7 +15,7 @@ Clone path dependencies as **sibling directories** (names are literal in `Cargo.
 
 ```text
 parent/
-  darkfi-nighthawk-testnet/   # pin b87318e80 (nighthawk24/darkfi, not git.dark.fi master)
+  darkfi-nighthawk-testnet/   # pin ad255f5f8 (nighthawk24/darkfi nighthawk-testnet: git.dark.fi master + Nighthawk patches)
   darkfi-lightwalletd/        # gRPC server + shared UnifOMR re-export
   blackhawk/                  # shared blackhawk-unifomr crate
   moonshine/                  # this repo
@@ -117,4 +117,4 @@ moonshine contract deploy <CONTRACT_ID> ./my_contract.wasm
 
 1. **Change is spendable after the next sync.** Change from a prior send appears once the confirming block is scanned by default trial decrypt.
 2. **Experimental UnifOMR can miss clue-less funds.** `--unifomr` only detects transfers whose clue was registered on the same lightwalletd; leave it off (or run `sync --force-trial`) to receive `drk` and clue-less transfers.
-3. **`git.dark.fi` returns HTTP 504** and does not publish pin `b87318e80`. Use `nighthawk24/darkfi` (or symlink Android's `third_party/darkfi`). `kvdb-overlay`, RandomX, and `rust-url` are fetched from GitLab, Codeberg, and GitHub.
+3. **git.dark.fi does not publish pin `ad255f5f8`.** Use `nighthawk24/darkfi` `nighthawk-testnet` (or symlink Android's `third_party/darkfi`). `kvdb-overlay`, RandomX, and `rust-url` are fetched from GitLab, Codeberg, and GitHub mirrors.
