@@ -1214,3 +1214,16 @@ fn reservation_height_uses_chain_tip_when_wallet_lags() {
     assert_eq!(db.reservation_height(None), 100);
     assert_eq!(db.reservation_height(Some(50)), 100);
 }
+
+#[test]
+fn reservation_height_falls_back_to_last_seen_tip() {
+    let db = WalletDb::in_memory().unwrap();
+    assert_eq!(db.reservation_height(None), 0);
+    db.note_seen_tip(5_000).unwrap();
+    // Older tips never lower it.
+    db.note_seen_tip(4_000).unwrap();
+    assert_eq!(db.last_seen_tip(), Some(5_000));
+    // Tip read failed after broadcast: still stamped at the newest known tip.
+    assert_eq!(db.reservation_height(None), 5_000);
+    assert_eq!(db.reservation_height(Some(5_010)), 5_010);
+}

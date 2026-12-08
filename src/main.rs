@@ -310,6 +310,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     match args.cmd {
         Command::Wallet { sub } => match sub {
             WalletSubcommand::Create { name, birthday } => {
+                wallet::Wallet::precheck_create(&name)?;
                 // Resolve the birthday before generating a seed so an unreachable
                 // lightwalletd never leaves a new wallet that rescans from genesis.
                 let height = match birthday {
@@ -1161,7 +1162,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
                 let tx_hash = format!("{}", tx.hash());
                 if no_broadcast {
-                    let reserved_at = w.db.get_sync_state().map(|(h, _)| h).unwrap_or(0);
+                    // Stamp at the newest tip seen, not a lagging sync cursor, so the
+                    // hold outlasts a manual broadcast of the saved tx.
+                    let reserved_at = w.db.reservation_height(None);
                     let mut marked = 0usize;
                     for nf in &built.spent_nullifiers {
                         marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);

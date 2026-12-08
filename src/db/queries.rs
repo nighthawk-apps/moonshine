@@ -418,7 +418,24 @@ impl WalletDb {
     /// scanned up to the spend, and the spent coins showed as unspent again.
     pub fn reservation_height(&self, chain_tip: Option<u32>) -> u32 {
         let synced = self.get_sync_state().map(|(h, _)| h).unwrap_or(0);
-        synced.max(chain_tip.unwrap_or(0))
+        // A lagging wallet or a failed tip read must not stamp an old height:
+        // the reservation would lapse before the spend can land.
+        synced
+            .max(self.last_seen_tip().unwrap_or(0))
+            .max(chain_tip.unwrap_or(0))
+    }
+
+    /// Highest chain tip any sync has read from lightwalletd.
+    pub fn last_seen_tip(&self) -> Option<u32> {
+        let raw = self.get_meta(LAST_SEEN_TIP_KEY).ok()??;
+        Some(u32::from_le_bytes(raw.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn note_seen_tip(&self, tip: u32) -> SqlResult<()> {
+        if self.last_seen_tip().is_some_and(|seen| seen >= tip) {
+            return Ok(());
+        }
+        self.set_meta(LAST_SEEN_TIP_KEY, &tip.to_le_bytes())
     }
 
     /// Reserve a note at `height` so the next send cannot reuse it before the
@@ -1396,3 +1413,5 @@ impl WalletDb {
         Ok(())
     }
 }
+
+const LAST_SEEN_TIP_KEY: &str = "last_seen_tip";

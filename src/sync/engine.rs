@@ -88,6 +88,7 @@ impl SyncEngine {
 
         let tip = client.get_chain_tip().await?;
         let tip_height = tip.height;
+        let _ = self.db.note_seen_tip(tip_height);
 
         let (last_synced, birthday) = self.db.get_sync_state()?;
 
@@ -416,9 +417,12 @@ impl SyncEngine {
         let notes_spent = self
             .apply_nullifiers_range(&mut client, scan_start, scan_end, tip_height)
             .await?;
+        // Judge reservations against what was scanned, not the chain tip: on a
+        // multi-batch catch-up the spend may sit in a block past `scan_end`, and
+        // releasing it here would show a spent note as spendable if sync stops.
         match self
             .db
-            .release_stale_reservations(tip_height, crate::db::WalletDb::RESERVATION_GRACE_BLOCKS)
+            .release_stale_reservations(scan_end, crate::db::WalletDb::RESERVATION_GRACE_BLOCKS)
         {
             Ok(n) if n > 0 => eprintln!(
                 "  released {n} unconfirmed reservation(s); those txs did not land within {} blocks",

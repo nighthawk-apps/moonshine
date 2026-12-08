@@ -276,7 +276,9 @@ impl Wallet {
     ///
     /// The resulting mnemonic can be imported into any DarkFi wallet
     /// (Android, iOS, Moonshine) and will produce the same secret key.
-    pub fn create(name: &str, network: &str) -> Result<Self, Box<dyn Error>> {
+    /// Checks that need no network: run before dialling lightwalletd (and
+    /// bootstrapping Tor) so a typo or an existing wallet fails fast.
+    pub fn precheck_create(name: &str) -> Result<(), Box<dyn Error>> {
         Self::validate_wallet_name(name)?;
         // Refuse before opening the DB so a failed TTY check cannot leave an
         // unrecoverable wallet whose seed was never displayed.
@@ -287,6 +289,15 @@ impl Wallet {
                  Run `moonshine wallet create` in an interactive terminal to back up the seed."
                 .into());
         }
+        let db_path = Self::db_path(name);
+        if Path::new(&db_path).exists() {
+            return Err(format!("Wallet '{}' already exists at {}", name, db_path).into());
+        }
+        Ok(())
+    }
+
+    pub fn create(name: &str, network: &str) -> Result<Self, Box<dyn Error>> {
+        Self::precheck_create(name)?;
 
         let db_path = Self::db_path(name);
 
@@ -694,7 +705,10 @@ impl Wallet {
 
     /// Sync block cache beside the wallet database.
     pub fn block_cache_path(name: &str) -> String {
-        format!("{}{BLOCK_CACHE_SUFFIX}", Self::db_path(name))
+        // `db_path` already ends in `.db`; only the part after it is appended.
+        let db_path = Self::db_path(name);
+        let stem = db_path.strip_suffix(".db").unwrap_or(&db_path);
+        format!("{stem}{BLOCK_CACHE_SUFFIX}")
     }
 
     /// Get wallet database path.
@@ -786,6 +800,19 @@ fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_cache_sits_beside_wallet_db() {
+        let db = Wallet::db_path("main");
+        assert_eq!(Wallet::block_cache_path("main"), format!("{db}.blocks.db"));
+        assert!(Wallet::block_cache_path("main").ends_with("/main.db.blocks.db"));
+        assert_eq!(
+            wallet_names_from_files(
+                [Wallet::block_cache_path("main").rsplit('/').next().unwrap()].into_iter()
+            ),
+            Vec::<String>::new()
+        );
+    }
 
     #[test]
     fn checkpoint_birthday_is_last_thousand_strictly_behind_tip() {
