@@ -2,13 +2,13 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.2.10** · `darkfi-lightwalletd` `0.3.21` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · DarkFi pin `ad255f5f8` · Aligns with Nighthawk Android `3.2.10`, iOS `3.2.10`, and Desktop `3.2.10`. Default server: `https://testnet.lightwalletd.com`.
+**3.2.10** · `darkfi-lightwalletd` `0.3.21` (proto `2.2.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · `blackhawk-scan` `0.4.5` · DarkFi pin `ad255f5f8` · Aligns with Nighthawk Android `3.2.10`, iOS `3.2.10`, and Desktop `3.2.10`. Default server: `https://testnet.lightwalletd.com`.
 
 ## Highlights
 
 - **Shielded-only DarkFi transactions:** Transfers, custom token mint/freeze/send, DAO creation/treasury/proposals, and Deployooor contract deploys inside Halo2 ZK proofs.
 - **Tor on by default:** Routes remote gRPC traffic through embedded Arti (`use_tor = true`) with fail-closed leaf TLS pinning and refusal of remote cleartext HTTP.
-- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Experimental **UnifOMR v2 + streaming Batch PIR** is opt-in (`--unifomr`).
+- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Notes are opened with `blackhawk-scan` from [`blackhawk`](https://github.com/nighthawk-apps/blackhawk#faster-trial-decryption), which includes Zakura's [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) curve library for batched trial decryption, with a self-checked fallback to upstream `pasta_curves`. Experimental **UnifOMR v2 + streaming Batch PIR** is opt-in (`--unifomr`).
 - **Hardened pruned wallet:** SQLCipher DB with Argon2id passphrase stretching (`MOONSHINE_WALLET_PASS`), `XChaCha20-Poly1305` secret wrapping, and mempool-verified broadcasts (`GetTransaction`).
 
 ## Prerequisites & build

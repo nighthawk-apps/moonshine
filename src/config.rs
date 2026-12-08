@@ -57,7 +57,6 @@ pub const DEFAULT_TESTNET_LWD: &str = "https://testnet.lightwalletd.com";
 /// SHA-256 of the Cloudflare edge leaf certificate DER.
 pub const DEFAULT_TESTNET_TLS_PIN: &str =
     "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
-const RETIRED_NGROK_LWD: &str = "https://epidermis-sandbox-marshland.ngrok-free.dev";
 
 impl Default for Config {
     fn default() -> Self {
@@ -123,33 +122,15 @@ impl Config {
         })
     }
 
-    /// Parse an existing config file, applying and saving endpoint migrations.
+    /// Parse an existing config file.
     fn read_existing(path: &Path) -> Result<Self, String> {
         let content =
             fs::read_to_string(path).map_err(|e| format!("Failed to read config file: {e}"))?;
-        let mut config = Self::parse(&content)?;
-        if config.migrate_retired_endpoint() {
-            if let Err(e) = config.save() {
-                eprintln!("Warning: Failed to save migrated config: {}", e);
-            }
-        }
-        Ok(config)
+        Self::parse(&content)
     }
 
     fn parse(content: &str) -> Result<Self, String> {
         toml::from_str::<Config>(content).map_err(|e| format!("Failed to parse config file: {e}"))
-    }
-
-    /// Rewrite a saved ngrok Studio URL to the Cloudflare testnet endpoint.
-    fn migrate_retired_endpoint(&mut self) -> bool {
-        let trimmed = self.server_url.trim().trim_end_matches('/');
-        let current = trimmed.strip_suffix(":443").unwrap_or(trimmed);
-        if !current.eq_ignore_ascii_case(RETIRED_NGROK_LWD) {
-            return false;
-        }
-        self.server_url = DEFAULT_TESTNET_LWD.to_string();
-        self.tls_pin_sha256 = Some(DEFAULT_TESTNET_TLS_PIN.to_string());
-        true
     }
 
     /// Explorer origin used for printed tx links.
@@ -198,30 +179,5 @@ mod tests {
         .unwrap();
         assert_eq!(saved.server_url, "https://lwd.example:9067");
         assert!(!saved.use_tor);
-    }
-
-    #[test]
-    fn retired_ngrok_endpoint_migrates_to_cloudflare_testnet() {
-        for raw in [
-            format!("{RETIRED_NGROK_LWD}/"),
-            "HTTPS://EPIDERMIS-SANDBOX-MARSHLAND.NGROK-FREE.DEV:443/".to_string(),
-        ] {
-            let mut cfg = Config {
-                server_url: raw,
-                tls_pin_sha256: Some(
-                    "d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e".into(),
-                ),
-                ..Default::default()
-            };
-            assert!(cfg.migrate_retired_endpoint());
-            assert_eq!(cfg.server_url, DEFAULT_TESTNET_LWD);
-            assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
-        }
-        let mut custom = Config {
-            server_url: "https://example.test:9067".into(),
-            ..Default::default()
-        };
-        assert!(!custom.migrate_retired_endpoint());
-        assert_eq!(custom.server_url, "https://example.test:9067");
     }
 }

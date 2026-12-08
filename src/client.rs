@@ -27,24 +27,7 @@ pub mod proto {
 
 use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
-/// Cloudflare answers a bare `application/grpc` content type on
-/// `testnet.lightwalletd.com` with HTTP 403. A charset parameter still carries
-/// gRPC framing, and lightwalletd accepts it.
-type LwdService = tonic::service::interceptor::InterceptedService<
-    Channel,
-    fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
->;
-
-#[allow(clippy::result_large_err)] // tonic::Status is the Interceptor error type
-fn cloudflare_grpc_content_type(
-    mut request: tonic::Request<()>,
-) -> Result<tonic::Request<()>, tonic::Status> {
-    request.metadata_mut().insert(
-        "content-type",
-        tonic::metadata::MetadataValue::from_static("application/grpc; charset=utf-8"),
-    );
-    Ok(request)
-}
+type LwdService = Channel;
 
 /// Moonshine's lightwallet proto. Major mismatches are fatal: a 1.x server
 /// cannot parse RegisterDetectionKey, pooled digests, or ChainTip.prev_hash.
@@ -181,11 +164,7 @@ fn with_large_messages(
 }
 
 fn new_lwd_client(channel: Channel) -> DarkFiLightWalletClient<LwdService> {
-    with_large_messages(DarkFiLightWalletClient::with_interceptor(
-        channel,
-        cloudflare_grpc_content_type
-            as fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>,
-    ))
+    with_large_messages(DarkFiLightWalletClient::new(channel))
 }
 
 /// Boxed async byte stream: either a direct TCP stream or a Tor `DataStream`.
