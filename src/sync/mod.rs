@@ -83,7 +83,7 @@ pub(super) const POLL_BASE_SECS: u64 = 1;
 /// Inclusive LWD height range that must sit after the dummy ZERO leaf before
 /// a birthday-clamped note scan. Height 0 holds genesis mint coins; the dummy
 /// leaf is not block 0. `None` only when there is no pre-history to backfill.
-#[allow(dead_code)] // covered by unit tests; Android FFI has the same helper
+#[cfg(test)] // covered by unit tests; Android FFI has the same helper
 pub fn pre_birthday_commitment_range(birthday_height: u32) -> Option<(u32, u32)> {
     if birthday_height == 0 {
         None

@@ -1,0 +1,796 @@
+/* This file is part of Nighthawk Apps (https://nighthawkapps.com)
+ *
+ * Copyright (C) 2026 Nighthawk Apps
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! `moonshine tx send`: pick coins, build the Halo2 proofs, broadcast through
+//! lightwalletd and reserve the spent notes.
+
+use std::error::Error;
+use std::str::FromStr;
+
+use crate::config::Config;
+use crate::{client, coins, sync, tx_status, wallet};
+
+#[derive(clap::Args, Debug)]
+pub struct SendArgs {
+    #[arg(long)]
+    to: String,
+    /// Amount in DRK (decimal string, 8 places). Parsed without floating point.
+    #[arg(long)]
+    amount: String,
+    #[arg(long, default_value = "DRK")]
+    token: String,
+    #[arg(long)]
+    memo: Option<String>,
+    /// Fee in atomic units (1 DRK = 1e8). Must cover gas (`compute_fee`);
+    /// overpay is accepted. Default is a conservative testnet overpay.
+    #[arg(long, default_value_t = 5_000_000)]
+    fee: u64,
+    /// Split the recipient output into two equal coins (value + fee reserve).
+    #[arg(long)]
+    half_split: bool,
+    /// Omit UnifOMR clue so the recipient must trial-decrypt (normal note).
+    #[arg(long)]
+    no_omr: bool,
+    /// Build and reserve inputs but do not broadcast (hex for `tx broadcast`).
+    #[arg(long)]
+    no_broadcast: bool,
+    /// Spend hook function ID (e.g. for DAO deposit or contract call)
+    #[arg(long)]
+    spend_hook: Option<String>,
+    /// User data for the recipient note (u64, base58 bulla, or hex)
+    #[arg(long)]
+    user_data: Option<String>,
+}
+
+pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(), Box<dyn Error>> {
+    let SendArgs {
+        to,
+        amount,
+        token,
+        memo,
+        fee,
+        half_split,
+        no_omr,
+        no_broadcast,
+        spend_hook,
+        user_data,
+    } = args;
+    tx_status::begin("send", "build");
+    let w = wallet::Wallet::open(wallet_name)?;
+    w.ensure_network_matches(&config.network)?;
+
+    // Validate recipient as a DarkFi Address (base58 with checksum) and check network.
+    let recipient_addr = match darkfi_sdk::crypto::keypair::Address::from_str(&to) {
+        Ok(addr) => addr,
+        Err(e) => {
+            return Err(format!("Invalid DarkFi address '{to}': {e}").into());
+        }
+    };
+    let expected_net = wallet::Wallet::sdk_network(&config.network);
+    if recipient_addr.network() != expected_net {
+        return Err(format!(
+            "Recipient address network ({:?}) does not match configured network '{}' ({:?}).",
+            recipient_addr.network(),
+            config.network,
+            expected_net
+        )
+        .into());
+    }
+    let to_bytes = recipient_addr.public_key().to_bytes().to_vec();
+
+    // Enforce MAX_PAYMENT_MEMO_BYTES up-front on default tx send --memo.
+    let payment_memo = match memo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if s.len() > crate::memo::MAX_PAYMENT_MEMO_BYTES {
+                return Err(format!(
+                    "Memo exceeds {} bytes (UTF-8 length {}).",
+                    crate::memo::MAX_PAYMENT_MEMO_BYTES,
+                    s.len()
+                )
+                .into());
+            }
+            Some(s.as_bytes().to_vec())
+        }
+        None => None,
+    };
+
+    let amount_atomic = match crate::amount::parse_drk_atomic(&amount) {
+        Ok(v) if v > 0 => v,
+        Ok(_) => {
+            return Err("Amount must be greater than 0.".into());
+        }
+        Err(e) => {
+            return Err(e.into());
+        }
+    };
+    let fee_atomic = fee;
+
+    let parsed_spend_hook = match spend_hook {
+        Some(ref s) => Some(crate::ops_dispatch::parse_func_id(s)?),
+        None => None,
+    };
+    let parsed_user_data = match user_data {
+        Some(ref s) => Some(crate::ops_dispatch::parse_user_data(s)?),
+        None => None,
+    };
+
+    let resolved_token_hex = w.db.resolve_token_id(&token)?;
+    let token_hex = crate::db::WalletDb::token_id_hex(&resolved_token_hex)
+        .unwrap_or_else(|| resolved_token_hex.clone());
+    let is_drk = crate::db::WalletDb::is_drk_token(&resolved_token_hex);
+
+    // Check balances
+    let drk_total_needed = amount_atomic.checked_add(fee_atomic).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "amount+fee overflow")
+    })?;
+    if is_drk {
+        let balance = u64::try_from(w.db.confirmed_balance("DRK")?).unwrap_or(0);
+        if balance < drk_total_needed {
+            return Err(format!(
+                "Insufficient funds. Have {} atomic DRK, need {} ({} + {} fee).",
+                balance, drk_total_needed, amount_atomic, fee_atomic
+            )
+            .into());
+        }
+    } else {
+        let token_bal = u64::try_from(w.db.confirmed_balance(&resolved_token_hex)?).unwrap_or(0);
+        if token_bal < amount_atomic {
+            return Err(format!(
+                "Insufficient token funds for {token}. Have {} atomic, need {}.",
+                token_bal, amount_atomic
+            )
+            .into());
+        }
+        if fee_atomic > 0 {
+            let drk_bal = u64::try_from(w.db.confirmed_balance("DRK")?).unwrap_or(0);
+            if drk_bal < fee_atomic {
+                return Err(format!(
+                    "Insufficient DRK for transaction fee. Have {} atomic DRK, need {}.",
+                    drk_bal, fee_atomic
+                )
+                .into());
+            }
+        }
+    }
+
+    // Coin selection preview (unhooked coins only, multi-input supported).
+    let mut unspent = w.db.list_unspent()?;
+    unspent.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut selected_inputs = Vec::new();
+    let mut input_total = 0u64;
+
+    if is_drk {
+        let drk_coins: Vec<_> = unspent
+            .iter()
+            .filter_map(|(tx_hash, idx, value, tok_id)| {
+                let val_u64 = u64::try_from(*value).ok()?;
+                crate::db::WalletDb::is_drk_token(tok_id).then_some((
+                    tx_hash.clone(),
+                    *idx,
+                    *value,
+                    val_u64,
+                ))
+            })
+            .collect();
+        if let Some((tx_hash, idx, value, val_u64)) = drk_coins
+            .iter()
+            .filter(|(_, _, _, v)| *v >= drk_total_needed)
+            .min_by_key(|(_, _, _, v)| *v)
+        {
+            selected_inputs.push((tx_hash.clone(), *idx, *value));
+            input_total = *val_u64;
+        } else {
+            for (tx_hash, idx, value, val_u64) in &drk_coins {
+                selected_inputs.push((tx_hash.clone(), *idx, *value));
+                input_total = input_total
+                    .checked_add(*val_u64)
+                    .ok_or("input total overflow")?;
+                if input_total >= drk_total_needed {
+                    break;
+                }
+            }
+        }
+        if input_total < drk_total_needed {
+            return Err(format!(
+                "Insufficient spendable DRK coins: have {input_total} atomic, \
+                 need {drk_total_needed} ({amount_atomic} + {fee_atomic} fee)."
+            )
+            .into());
+        }
+    } else {
+        let tok_coins: Vec<_> = unspent
+            .iter()
+            .filter_map(|(tx_hash, idx, value, tok_id)| {
+                let val_u64 = u64::try_from(*value).ok()?;
+                let matches =
+                    tok_id == &resolved_token_hex || tok_id == &token || tok_id == &token_hex;
+                matches.then_some((tx_hash.clone(), *idx, *value, val_u64))
+            })
+            .collect();
+        if let Some((tx_hash, idx, value, val_u64)) = tok_coins
+            .iter()
+            .filter(|(_, _, _, v)| *v >= amount_atomic)
+            .min_by_key(|(_, _, _, v)| *v)
+        {
+            selected_inputs.push((tx_hash.clone(), *idx, *value));
+            input_total = *val_u64;
+        } else {
+            for (tx_hash, idx, value, val_u64) in &tok_coins {
+                selected_inputs.push((tx_hash.clone(), *idx, *value));
+                input_total = input_total
+                    .checked_add(*val_u64)
+                    .ok_or("input total overflow")?;
+                if input_total >= amount_atomic {
+                    break;
+                }
+            }
+        }
+        if input_total < amount_atomic {
+            return Err(format!(
+                "Insufficient spendable coins for token {token}: have {input_total} atomic, need {amount_atomic}."
+            )
+            .into());
+        }
+        if fee_atomic > 0 {
+            let drk_ok = unspent.iter().any(|(_, _, val, tok_id)| {
+                u64::try_from(*val)
+                    .is_ok_and(|v| crate::db::WalletDb::is_drk_token(tok_id) && v > fee_atomic)
+            });
+            if !drk_ok {
+                return Err(format!(
+                    "No single DRK coin covers fee of {fee_atomic} atomic units \
+                     (FeeV1 takes 1 input; consolidate DRK coins or lower --fee)."
+                )
+                .into());
+            }
+        }
+    }
+
+    let change = if is_drk {
+        input_total.saturating_sub(drk_total_needed)
+    } else {
+        input_total.saturating_sub(amount_atomic)
+    };
+
+    // UnifOMR clue from directory PK (GetCluePublicKey → build_omr_clue_from_pk).
+    // `--no-omr` skips the clue so the recipient discovers via trial decrypt.
+    let recipient_pk: [u8; 32] = to_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "recipient public key must be 32 bytes")?;
+
+    // Preflight lightwalletd (proto major version, TOFU attest pin, chain/network).
+    let mut client =
+        crate::client::LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
+            .with_tor(config.use_tor);
+    let preflight_info =
+        sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Lightwalletd preflight failed: {}",
+                    sync::redact_sync_error(&e.to_string())
+                )
+            })?;
+
+    let network_byte = wallet::Wallet::network_byte(&config.network);
+    let omr_clue = if no_omr || !config.experimental_unifomr {
+        if config.experimental_unifomr {
+            println!("Sending without UnifOMR clue (recipient must trial-decrypt).");
+        }
+        Vec::new()
+    } else {
+        // UnifOMR: the attestation proves only that this lightwalletd vouches
+        // for the key. Decoys for unregistered recipients verify the same way,
+        // so a clue may still be undetectable by the recipient; they must keep
+        // trial decryption on (the default) to be sure of receiving it.
+        let mut lookup = crate::client::LightwalletClient::new(
+            &config.server_url,
+            config.tls_pin_sha256.clone(),
+        )
+        .with_tor(config.use_tor);
+        match lookup.get_clue_public_key(recipient_pk.to_vec()).await {
+            Ok(resp) => match verified_unifomr_clue(
+                network_byte,
+                &recipient_pk,
+                &resp,
+                &preflight_info.directory_attest_pubkey,
+            ) {
+                Ok(clue) => clue,
+                Err(e) => {
+                    return Err(format!(
+                        "UnifOMR clue rejected ({e}). \
+                         Use `tx send --no-omr`; the recipient receives \
+                         it through trial decryption."
+                    )
+                    .into());
+                }
+            },
+            Err(e) => {
+                return Err(format!(
+                    "UnifOMR clue PK lookup failed: {}",
+                    sync::redact_sync_error(&e.to_string())
+                )
+                .into());
+            }
+        }
+    };
+
+    println!("╔════════════════════════════════════════════════╗");
+    println!("║         TRANSACTION SUMMARY                   ║");
+    println!("╠════════════════════════════════════════════════╣");
+    println!(
+        "║  To:      {}...  ║",
+        to.chars().take(24).collect::<String>()
+    );
+    println!(
+        "║  Amount:  {} {} ({} atomic)           ║",
+        crate::amount::format_drk_atomic(amount_atomic),
+        token,
+        amount_atomic
+    );
+    println!(
+        "║  Fee:     {} DRK ({} atomic)              ║",
+        crate::amount::format_drk_atomic(fee_atomic),
+        fee_atomic
+    );
+    println!(
+        "║  Inputs:  {} UTXOs ({} atomic)                ║",
+        selected_inputs.len(),
+        input_total
+    );
+    if change > 0 {
+        println!("║  Change:  {} atomic                           ║", change);
+    }
+    if let Some(ref m) = memo {
+        println!(
+            "║  Memo:    {}                               ║",
+            m.chars().take(32).collect::<String>()
+        );
+    }
+    if no_omr || !config.experimental_unifomr {
+        println!("║  OMR:     none (trial-decrypt receive)        ║");
+    } else {
+        println!("║  OMR:     UnifOMR (0x05) ✓                    ║");
+    }
+    println!("╠════════════════════════════════════════════════╣");
+    println!("╚════════════════════════════════════════════════╝");
+
+    println!("\nGenerating Halo2 Zero-Knowledge Proofs...");
+    println!("This may take up to 60 seconds on mobile devices.");
+
+    // 1. Fetch ZK circuits from lightwalletd (using preflighted client)
+    let zkas_bins = client
+        .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
+        .await?
+        .bincodes;
+
+    // Birthday rescan used to build a dummy-leaf + post-birthday tree whose
+    // root is not in the contract's coin_roots (Money Custom(5)). Rebuild
+    // before proving if this wallet never recorded a genesis-complete tree.
+    if !w.db.merkle_from_genesis() {
+        println!(
+            "Money Merkle tree is missing pre-birthday leaves; \
+             rebuilding from genesis so the spend root is on-chain..."
+        );
+        let w_rebuild = wallet::Wallet::open(wallet_name)?;
+        let secret_keys = w_rebuild.db.get_all_trial_decrypt_secrets()?;
+        let engine = sync::SyncEngine::new(
+            w_rebuild.db,
+            &config.server_url,
+            secret_keys,
+            config.tls_pin_sha256.clone(),
+            network_byte,
+            false,
+            true,
+            None,
+            config.use_tor,
+        )
+        .with_network(&config.network);
+        engine
+            .rebuild_money_tree_from_genesis()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Merkle rebuild failed: {}",
+                    sync::redact_sync_error(&e.to_string())
+                )
+            })?;
+    }
+
+    // 2. Fetch local Merkle Tree
+    let tree_bytes =
+        w.db.get_meta("tree_state")?
+            .ok_or("Merkle tree not found. Sync first.")?;
+    let tree: darkfi_sdk::crypto::MerkleTree =
+        darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&tree_bytes))
+            .map_err(|e| format!("Failed to decode MerkleTree: {}", e))?;
+
+    // 3. Spendable coins: fields decode and hash to the on-chain coin.
+    let mut all_coins = coins::spendable_coins(&w.db.list_unspent_full()?, None, true);
+    // Deterministic ordering before passing to multi-input coin selection.
+    all_coins.sort_by(|a, b| {
+        b.note
+            .value
+            .cmp(&a.note.value)
+            .then_with(|| u64::from(a.leaf_position).cmp(&u64::from(b.leaf_position)))
+            .then_with(|| a.coin.to_bytes().cmp(&b.coin.to_bytes()))
+    });
+
+    // Filter to requested token (and native DRK for fee when custom token)
+    let want_drk = is_drk;
+    let token_id = if is_drk {
+        *darkfi_money_contract::model::DARK_TOKEN_ID
+    } else {
+        {
+            let raw = hex::decode(&token_hex)
+                .map_err(|e| format!("Invalid token_id '{resolved_token_hex}': {e}"))?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| format!("Invalid token_id '{resolved_token_hex}'"))?;
+            darkfi_money_contract::model::TokenId::from_bytes(arr)
+                .map_err(|e| format!("Invalid token_id '{resolved_token_hex}': {e}"))?
+        }
+    };
+    let all_coins: Vec<_> = all_coins
+        .into_iter()
+        .filter(|c| {
+            if c.note.spend_hook != darkfi_sdk::crypto::FuncId::none() {
+                return false;
+            }
+            let hex = hex::encode(c.note.token_id.to_bytes());
+            let is_c_drk = crate::db::WalletDb::is_drk_token(&hex);
+            if want_drk {
+                is_c_drk
+            } else {
+                hex == token_hex || is_c_drk
+            }
+        })
+        .collect();
+    if all_coins.is_empty() {
+        return Err(format!(
+            "no spendable coins for token '{token}'. \
+             Unspent rows exist but lack owner_secret/leaf_position/commitment. \
+             Run: moonshine -w {} --server {} sync --rebuild-merkle",
+            wallet_name, config.server_url
+        )
+        .into());
+    }
+
+    let recipient_pubkey = darkfi_sdk::crypto::PublicKey::from_bytes(recipient_pk)
+        .map_err(|e| format!("Invalid recipient public key: {e:?}"))?;
+    // Change/output signing key: default address secret (not seed_hash).
+    let wallet_secret = darkfi_sdk::crypto::SecretKey::from_bytes(w.wallet_secret_bytes()?)
+        .map_err(|e| format!("Invalid wallet secret: {e:?}"))?;
+
+    // Build OMR metadata (plaintext) and encrypt for the recipient.
+    let omr_metadata_enc = if no_omr || !config.experimental_unifomr {
+        Vec::new()
+    } else {
+        use darkfi_sdk::crypto::pasta_prelude::PrimeField;
+        let secret_bytes: [u8; 32] = wallet_secret.inner().to_repr();
+        let recipient_pk_bytes = recipient_pubkey.to_bytes();
+        let metadata = crate::memo::build_omr_memo(
+            &secret_bytes,
+            &recipient_pk_bytes,
+            memo.as_deref(),
+            Some(crate::memo::SCHEME_UNIFOMR),
+        )?;
+        crate::memo::encrypt_omr_metadata(&metadata, &recipient_pubkey)?
+    };
+
+    let built = crate::tx_builder::build_transaction_extended(
+        amount_atomic,
+        fee_atomic,
+        token_id,
+        recipient_pubkey,
+        wallet_secret,
+        all_coins,
+        tree,
+        zkas_bins
+            .into_iter()
+            .map(|kv| (kv.namespace, kv.bincode))
+            .collect(),
+        payment_memo,
+        half_split,
+        parsed_spend_hook,
+        parsed_user_data,
+    )
+    .await?;
+    let tx = built.tx;
+
+    use darkfi_serial::Encodable;
+    let mut tx_data = Vec::new();
+    tx.encode(&mut tx_data)?;
+    let last_tx_path = wallet::Wallet::write_last_tx(wallet_name, &tx_data);
+
+    tx_status::phase("sign");
+    println!("\n✅ ZK Transaction Generated!");
+    println!("TX size: {} bytes", tx_data.len());
+    let signed_hash = format!("{}", tx.hash());
+    tx_status::emit(
+        "send",
+        "sign",
+        "success",
+        "waiting",
+        &signed_hash,
+        None,
+        &token,
+        Some(amount_atomic),
+        "",
+        "",
+    );
+
+    if omr_clue.is_empty() {
+        println!("(No OMR clue — recipient will trial-decrypt)");
+    } else {
+        println!(
+            "UnifOMR clue built from directory PK ({} bytes)",
+            omr_clue.len()
+        );
+    }
+
+    let tx_hash = format!("{}", tx.hash());
+    if no_broadcast {
+        // Stamp at the newest tip seen, not a lagging sync cursor, so the
+        // hold outlasts a manual broadcast of the saved tx.
+        let reserved_at = w.db.reservation_height(None);
+        let mut marked = 0usize;
+        for nf in &built.spent_nullifiers {
+            marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);
+        }
+        for commit in &built.spent_commitments {
+            marked +=
+                w.db.reserve_note_by_commitment(commit, reserved_at)
+                    .unwrap_or(0);
+        }
+        println!("Skipping broadcast (--no-broadcast).");
+        println!(
+            "Reserved {marked} local note update(s); hex at {}",
+            last_tx_path.display()
+        );
+    } else {
+        // Auto-broadcast via lightwalletd
+        tx_status::phase("broadcast");
+        println!("\nBroadcasting transaction...");
+        let mut broadcast_client = crate::client::LightwalletClient::new(
+            &config.server_url,
+            config.tls_pin_sha256.clone(),
+        )
+        .with_tor(config.use_tor);
+        let payment_index =
+            payment_index_from_self(&built.self_output_indices, built.total_outputs);
+        let extra_omr_clues = self_change_clues(
+            &config.network,
+            &w,
+            &omr_clue,
+            payment_index,
+            &built.self_output_indices,
+        );
+        match broadcast_client
+            .send_transaction(
+                tx_data.clone(),
+                omr_clue.clone(),
+                omr_metadata_enc,
+                extra_omr_clues,
+                payment_index,
+            )
+            .await
+        {
+            Ok(resp) => {
+                if !resp.error.is_empty() && resp.error != "0" {
+                    eprintln!("TX hex written to {}", last_tx_path.display());
+                    let hint_note = if !omr_clue.is_empty() {
+                        " Refusing manual/darkfid fallback so the UnifOMR clue hint stays live."
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "lightwalletd SendTransaction error: {}.{hint_note}",
+                        resp.error
+                    )
+                    .into());
+                }
+                // Transaction was accepted by darkfid; reserve inputs and record history
+                // immediately so a clue warning or slow mempool poll cannot double-spend.
+                let chain_tip = broadcast_client
+                    .get_chain_tip()
+                    .await
+                    .ok()
+                    .map(|t| t.height);
+                let reserved_at = w.db.reservation_height(chain_tip);
+                let mut marked = 0usize;
+                for nf in &built.spent_nullifiers {
+                    marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);
+                }
+                for commit in &built.spent_commitments {
+                    marked +=
+                        w.db.reserve_note_by_commitment(commit, reserved_at)
+                            .unwrap_or(0);
+                }
+                if marked == 0 {
+                    eprintln!(
+                        "Warning: broadcast OK but no local notes marked spent — \
+                         refuse a second send until sync marks nullifiers."
+                    );
+                } else {
+                    println!(
+                        "Reserved {marked} local note update(s) so the next send cannot double-spend."
+                    );
+                }
+                if let Err(e) = w.db.insert_transaction(
+                    &tx_hash,
+                    0, // block height unknown until confirmed
+                    "outgoing",
+                    amount_atomic as i64,
+                    &token,
+                    Some(&to), // counterparty = recipient
+                    memo.as_deref(),
+                ) {
+                    eprintln!("Warning: failed to record transaction locally: {}", e);
+                }
+                if !omr_clue.is_empty() && !resp.clue_accepted {
+                    eprintln!("TX hex written to {}", last_tx_path.display());
+                    return Err(
+                        "lightwalletd accepted the tx but rejected the UnifOMR clue \
+                         (clue_accepted=false). Refusing to treat this as success."
+                            .into(),
+                    );
+                }
+                let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
+                    resp.tx_hash
+                        .clone()
+                        .try_into()
+                        .unwrap_or(*tx.hash().inner())
+                } else {
+                    *tx.hash().inner()
+                };
+                if let Err(e) = broadcast_client
+                    .confirm_transaction_in_mempool(&confirm_hash)
+                    .await
+                {
+                    eprintln!("TX hex written to {}", last_tx_path.display());
+                    return Err(format!(
+                        "Transaction not confirmed in lightwalletd mempool ({e}). Refusing to mark as Broadcasted."
+                    )
+                    .into());
+                }
+                println!(
+                    "Broadcasted (confirmed in lightwalletd mempool; awaiting block confirmation)."
+                );
+                tx_status::emit(
+                    "send",
+                    "broadcast",
+                    "success",
+                    "confirming",
+                    &tx_hash,
+                    Some(0),
+                    &token,
+                    Some(amount_atomic),
+                    "",
+                    "",
+                );
+                if resp.clue_accepted {
+                    println!("UnifOMR clue hint stored (24h TTL) — confirm while LWD indexes.");
+                }
+            }
+            Err(e) => {
+                eprintln!("TX hex written to {}", last_tx_path.display());
+                let hint_note = if !omr_clue.is_empty() {
+                    " UnifOMR requires SendTransaction so the clue hint is stored (24h TTL)."
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "Broadcast via lightwalletd failed: {}.{hint_note}",
+                    sync::redact_sync_error(&e.to_string())
+                )
+                .into());
+            }
+        }
+    }
+
+    println!("TX hash: {}", tx_hash);
+    println!("Explorer: {}/tx/{}", config.explorer_base_url(), tx_hash);
+    println!("Last tx hex: {}", last_tx_path.display());
+    Ok(())
+}
+
+/// Compact index of the payment. Own change and fee indexes are `self_indexes`
+/// across `total_outputs` non-tx-local outputs. Returns the first non-self output
+/// index when present (external send), or `0` when all outputs belong to self.
+fn payment_index_from_self(self_indexes: &[u32], total_outputs: u32) -> u32 {
+    (0..total_outputs)
+        .find(|idx| !self_indexes.contains(idx))
+        .unwrap_or(0)
+}
+
+/// Clues for the sender's own change and fee outputs; the payment output
+/// keeps the recipient's clue.
+fn self_change_clues(
+    network: &str,
+    w: &wallet::Wallet,
+    payment_clue: &[u8],
+    payment_index: u32,
+    indices: &[u32],
+) -> Vec<crate::client::proto::OutputOmrClue> {
+    if payment_clue.is_empty() {
+        return Vec::new();
+    }
+    let Ok(pk) = w.own_clue_public_key(network) else {
+        return Vec::new();
+    };
+    // A fresh ciphertext per output. Lightwalletd used to keep only the first
+    // copy of identical clue bytes, which left the fee output out of the digest.
+    indices
+        .iter()
+        .copied()
+        .filter(|idx| *idx != payment_index)
+        .map(|output_index| crate::client::proto::OutputOmrClue {
+            output_index,
+            omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk),
+        })
+        .collect()
+}
+
+/// Verify the `GetCluePublicKey` directory attestation, then build a UnifOMR clue.
+pub(crate) fn verified_unifomr_clue(
+    network_byte: u8,
+    recipient_pk: &[u8; 32],
+    resp: &client::proto::CluePublicKey,
+    attest_pk: &[u8],
+) -> Result<Vec<u8>, String> {
+    if resp.clue_public_key.is_empty() {
+        return Err("empty clue public key".into());
+    }
+    if attest_pk.len() != 32 {
+        return Err("GetLightInfo missing directory_attest_pubkey; upgrade lightwalletd".into());
+    }
+    darkfi_lightwalletd::unifomr::verify_directory_attestation(
+        attest_pk,
+        network_byte,
+        resp.key_version,
+        recipient_pk,
+        &resp.clue_public_key,
+        &resp.ownership_proof,
+    )?;
+    let pk = darkfi_lightwalletd::unifomr::deserialize_public_key(&resp.clue_public_key)
+        .map_err(|e| format!("invalid UnifOMR clue public key: {e}"))?;
+    Ok(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk))
+}
+
+#[cfg(test)]
+mod broadcast_helper_tests {
+    use super::*;
+
+    #[test]
+    fn test_payment_index_from_self() {
+        // Payment at 0, change at 1.
+        assert_eq!(payment_index_from_self(&[1], 2), 0);
+        // Change at 0, payment at 1 (previously buggy!).
+        assert_eq!(payment_index_from_self(&[0], 2), 1);
+        // Self-transfer: all outputs belong to self -> payment at 0.
+        assert_eq!(payment_index_from_self(&[0, 1], 2), 0);
+        // No self outputs -> payment at 0.
+        assert_eq!(payment_index_from_self(&[], 1), 0);
+    }
+}

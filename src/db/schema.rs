@@ -2,20 +2,36 @@ use super::*;
 
 impl WalletDb {
     /// Open or create the wallet database at the given path.
+    ///
+    /// The database is SQLCipher-encrypted under `MOONSHINE_WALLET_PASS`. The
+    /// secret wrap key lives inside it, wrapped under an Argon2id key from the
+    /// same passphrase; a new database gets a fresh random wrap key.
     pub fn open(path: &str) -> SqlResult<Self> {
-        let passphrase = crate::secret_wrap::load_or_create_passphrase(path)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                crate::secret_wrap::ensure_dir_0700(parent)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            }
+        let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
+        let passphrase = crate::secret_wrap::load_passphrase().map_err(to_sql)?;
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::secret_wrap::ensure_dir_0700(parent).map_err(to_sql)?;
         }
         let conn = Connection::open(path)?;
-        crate::secret_wrap::set_file_mode_0600(Path::new(path))
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+        crate::secret_wrap::set_file_mode_0600(Path::new(path)).map_err(to_sql)?;
+        // SQLCipher logs a failed key check to stderr itself; the error below
+        // already explains it.
+        let _ = conn.pragma_update(None, "cipher_log_level", "NONE");
         // SQLCipher: unlock / encrypt the database with the wallet passphrase.
         conn.pragma_update(None, "key", passphrase.as_str())?;
+        // The key is only checked on first read. Turn SQLite's "file is not a
+        // database" into an error that names the likely cause.
+        if let Err(e) = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase) {
+                return Err(to_sql(format!(
+                    "cannot unlock wallet database {path}: wrong MOONSHINE_WALLET_PASS, \
+                     or the file is not a Moonshine wallet"
+                )));
+            }
+            return Err(e);
+        }
         let mut db = Self {
             conn,
             wrap_key: [0u8; 32],
@@ -23,109 +39,30 @@ impl WalletDb {
         db.initialize()?;
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-wal")));
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-shm")));
-        // The wrap key lives inside the encrypted DB. A legacy `{path}.wrapkey`
-        // file is imported once, then removed so the key is not sitting beside
-        // the ciphertext. Legacy unsalted / MSK1 meta keys are upgraded in place.
-        if let Some(stored) = db.get_meta(crate::secret_wrap::META_WRAP_KEY)? {
-            let salt = db.get_meta(crate::secret_wrap::META_PASS_SALT)?;
-            let kdf_meta = db.get_meta(crate::secret_wrap::META_PASS_KDF)?;
-            let (wrap_key, needs_rekey, kdf_used) = crate::secret_wrap::unwrap_meta_wrap_key(
-                &stored,
-                &passphrase,
-                salt.as_deref(),
-                kdf_meta.as_deref(),
-            )
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            if needs_rekey {
-                let new_salt = crate::secret_wrap::random_pass_salt();
-                // Keep the KDF that opened this wallet. Existing auto-generated
-                // hex keys stay on blake3; do not switch them to argon2id.
+
+        let stored = db.get_meta(crate::secret_wrap::META_WRAP_KEY)?;
+        let salt = db.get_meta(crate::secret_wrap::META_PASS_SALT)?;
+        let wrap_key = match (stored, salt) {
+            (Some(stored), Some(salt)) => {
+                crate::secret_wrap::unwrap_meta_wrap_key(&stored, &passphrase, &salt)
+                    .map_err(to_sql)?
+            }
+            (None, _) => {
+                let wrap_key = crate::secret_wrap::random_wrap_key();
                 crate::secret_wrap::store_wrap_key_in_meta(
                     |k, v| db.set_meta(k, v).map_err(|e| e.to_string()),
                     &wrap_key,
                     &passphrase,
-                    &new_salt,
-                    kdf_used,
+                    &crate::secret_wrap::random_pass_salt(),
                 )
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                let stored2 = db
-                    .get_meta(crate::secret_wrap::META_WRAP_KEY)?
-                    .ok_or_else(|| {
-                        rusqlite::Error::ToSqlConversionFailure(
-                            "wrap key missing after MSK2 re-key".into(),
-                        )
-                    })?;
-                let salt2 = db.get_meta(crate::secret_wrap::META_PASS_SALT)?;
-                let kdf_meta2 = db.get_meta(crate::secret_wrap::META_PASS_KDF)?;
-                let (mut check, still_legacy, _) = crate::secret_wrap::unwrap_meta_wrap_key(
-                    &stored2,
-                    &passphrase,
-                    salt2.as_deref(),
-                    kdf_meta2.as_deref(),
-                )
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if check != wrap_key || still_legacy {
-                    check.zeroize();
-                    return Err(rusqlite::Error::ToSqlConversionFailure(
-                        "wrap key MSK2 re-key round-trip mismatch".into(),
-                    ));
-                }
-                check.zeroize();
+                .map_err(to_sql)?;
+                wrap_key
             }
-            db.wrap_key = wrap_key;
-            db.migrate_secrets_to_v2()?;
-            crate::secret_wrap::delete_legacy_wrap_key(path);
-            return Ok(db);
-        }
-        let mut wrap_key = match crate::secret_wrap::read_legacy_wrap_key(path)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
-        {
-            Some(key) => key,
-            None => crate::secret_wrap::random_wrap_key(),
+            (Some(_), None) => {
+                return Err(to_sql("wallet_meta has a wrap key but no pass_salt".into()));
+            }
         };
-        let pass_salt = crate::secret_wrap::random_pass_salt();
-        // `load_or_create_passphrase` only returns a user-supplied passphrase
-        // (`MOONSHINE_WALLET_PASS` or `{db}.pass`), including 64 hex characters.
-        // New wallets record argon2id. Older 64-hex wallets stay on the blake3
-        // heuristic until `pass_kdf` is written.
-        let kdf = crate::secret_wrap::PassKdf::Argon2id;
-        crate::secret_wrap::store_wrap_key_in_meta(
-            |k, v| db.set_meta(k, v).map_err(|e| e.to_string()),
-            &wrap_key,
-            &passphrase,
-            &pass_salt,
-            kdf,
-        )
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        // Confirm the meta copy unwraps before deleting the sidecar.
-        let stored = db
-            .get_meta(crate::secret_wrap::META_WRAP_KEY)?
-            .ok_or_else(|| {
-                rusqlite::Error::ToSqlConversionFailure(
-                    "wrap key missing from wallet_meta after store".into(),
-                )
-            })?;
-        let stored_salt = db.get_meta(crate::secret_wrap::META_PASS_SALT)?;
-        let stored_kdf = db.get_meta(crate::secret_wrap::META_PASS_KDF)?;
-        let (mut check, still_legacy, _) = crate::secret_wrap::unwrap_meta_wrap_key(
-            &stored,
-            &passphrase,
-            stored_salt.as_deref(),
-            stored_kdf.as_deref(),
-        )
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        if check != wrap_key || still_legacy {
-            wrap_key.zeroize();
-            check.zeroize();
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                "wrap key round-trip mismatch".into(),
-            ));
-        }
-        db.wrap_key = wrap_key;
-        wrap_key.zeroize();
-        check.zeroize();
-        db.migrate_secrets_to_v2()?;
-        crate::secret_wrap::delete_legacy_wrap_key(path);
+        db.wrap_key = *wrap_key;
         Ok(db)
     }
 
@@ -180,11 +117,18 @@ impl WalletDb {
                 coin_blind BLOB,
                 value_blind BLOB,
                 token_blind BLOB,
-                spend_hook INTEGER,
-                spend_hook_bytes BLOB,
+                -- 32-byte FuncId; NULL or all zeros means unhooked.
+                spend_hook BLOB,
                 user_data BLOB,
                 leaf_position INTEGER,
                 commitment BLOB,
+                owner_secret BLOB,
+                -- Height at which the nullifier was observed.
+                spent_height INTEGER,
+                -- Wallet tip when a broadcast reserved the note. Cleared once the
+                -- nullifier is seen on chain; sync drops a reservation the chain
+                -- moved past without that nullifier (mempool GC).
+                reserved_height INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 UNIQUE(tx_hash, output_index)
             );
@@ -262,278 +206,7 @@ impl WalletDb {
             );
         ",
         )?;
-        self.migrate_notes_columns()?;
         Ok(())
-    }
-
-    /// One-time atomic upgrade of legacy `MSK1` or plaintext secret columns to `MSK2`
-    /// (`XChaCha20Poly1305`). Safe to call repeatedly (idempotent when already `MSK2`).
-    pub fn migrate_secrets_to_v2(&self) -> SqlResult<usize> {
-        let mut upgraded = 0usize;
-        let tx = self.conn.unchecked_transaction()?;
-
-        // 1. addresses.secret_key
-        {
-            let mut stmt = tx.prepare("SELECT id, secret_key FROM addresses")?;
-            let rows: Vec<(i64, Vec<u8>)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<SqlResult<_>>()?;
-            drop(stmt);
-            for (id, stored) in rows {
-                let (mut plain, needs_rewrite) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if needs_rewrite {
-                    let wrapped = crate::secret_wrap::wrap_secret(&plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE addresses SET secret_key = ?1 WHERE id = ?2",
-                        params![wrapped, id],
-                    )?;
-                    upgraded += 1;
-                }
-                plain.zeroize();
-            }
-        }
-
-        // 2. notes.owner_secret
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, owner_secret FROM notes WHERE owner_secret IS NOT NULL")?;
-            let rows: Vec<(i64, Vec<u8>)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<SqlResult<_>>()?;
-            drop(stmt);
-            for (id, stored) in rows {
-                let (mut plain, needs_rewrite) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if needs_rewrite {
-                    let wrapped = crate::secret_wrap::wrap_secret(&plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE notes SET owner_secret = ?1 WHERE id = ?2",
-                        params![wrapped, id],
-                    )?;
-                    upgraded += 1;
-                }
-                plain.zeroize();
-            }
-        }
-
-        // 3. wallet_meta['derivation_seed']
-        {
-            let mut stmt =
-                tx.prepare("SELECT value FROM wallet_meta WHERE key = 'derivation_seed'")?;
-            let existing: Option<Vec<u8>> = stmt.query_map([], |r| r.get(0))?.next().transpose()?;
-            drop(stmt);
-            if let Some(stored) = existing {
-                let (mut plain, needs_rewrite) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if needs_rewrite {
-                    let wrapped = crate::secret_wrap::wrap_secret(&plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE wallet_meta SET value = ?1 WHERE key = 'derivation_seed'",
-                        params![wrapped],
-                    )?;
-                    upgraded += 1;
-                }
-                plain.zeroize();
-            }
-        }
-
-        // 4. token_mints (mint_authority + token_blind)
-        {
-            let mut stmt =
-                tx.prepare("SELECT token_id, mint_authority, token_blind FROM token_mints")?;
-            let rows: Vec<(String, Vec<u8>, Vec<u8>)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<SqlResult<_>>()?;
-            drop(stmt);
-            for (tid, auth_stored, blind_stored) in rows {
-                let (mut auth_plain, auth_rw) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&auth_stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                let (mut blind_plain, blind_rw) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&blind_stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if auth_rw || blind_rw {
-                    let auth_w = crate::secret_wrap::wrap_secret(&auth_plain, &self.wrap_key);
-                    let blind_w = crate::secret_wrap::wrap_secret(&blind_plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE token_mints SET mint_authority = ?1, token_blind = ?2 WHERE token_id = ?3",
-                        params![auth_w, blind_w, tid],
-                    )?;
-                    upgraded += 1;
-                }
-                auth_plain.zeroize();
-                blind_plain.zeroize();
-            }
-        }
-
-        // 5. deploy_auths.secret_key
-        {
-            let mut stmt = tx.prepare("SELECT contract_id, secret_key FROM deploy_auths")?;
-            let rows: Vec<(String, Vec<u8>)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<SqlResult<_>>()?;
-            drop(stmt);
-            for (cid, stored) in rows {
-                let (mut plain, needs_rewrite) =
-                    crate::secret_wrap::unwrap_secret_for_migration(&stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if needs_rewrite {
-                    let wrapped = crate::secret_wrap::wrap_secret(&plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE deploy_auths SET secret_key = ?1 WHERE contract_id = ?2",
-                        params![wrapped, cid],
-                    )?;
-                    upgraded += 1;
-                }
-                plain.zeroize();
-            }
-        }
-
-        // 6. dao_records.params_toml
-        {
-            let mut stmt = tx.prepare("SELECT name, params_toml FROM dao_records")?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<SqlResult<_>>()?;
-            drop(stmt);
-            for (name, stored) in rows {
-                let (mut plain, needs_rewrite) =
-                    crate::secret_wrap::unwrap_secret_text_for_migration(&stored, &self.wrap_key)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                if needs_rewrite {
-                    let wrapped = crate::secret_wrap::wrap_secret_text(&plain, &self.wrap_key);
-                    tx.execute(
-                        "UPDATE dao_records SET params_toml = ?1 WHERE name = ?2",
-                        params![wrapped, name],
-                    )?;
-                    upgraded += 1;
-                }
-                plain.zeroize();
-            }
-        }
-
-        tx.commit()?;
-        Ok(upgraded)
-    }
-
-    /// Recompute each unspent note's commitment from note attributes + owner
-    /// key (`CoinAttributes::to_coin`). Compact-block `output.coin` must match
-    /// this; overwriting commitments with unrelated coins in the same block
-    /// makes spend proofs use a Merkle root that is not on chain (Money 0x5).
-    ///
-    /// Returns `(checked, updated)`.
-    #[allow(dead_code)]
-    pub fn recompute_note_commitments(&self) -> SqlResult<(u32, u32)> {
-        use darkfi_money_contract::model::{CoinAttributes, TokenId};
-        use darkfi_sdk::crypto::{FuncId, PublicKey, SecretKey};
-        use darkfi_sdk::pasta::pallas;
-        use darkfi_serial::Decodable;
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, value_raw, token_id, coin_blind, spend_hook, spend_hook_bytes, user_data, \
-             commitment, owner_secret FROM notes \
-             WHERE spent = 0 AND owner_secret IS NOT NULL AND coin_blind IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-                row.get::<_, Option<Vec<u8>>>(6)?,
-                row.get::<_, Option<Vec<u8>>>(7)?,
-                row.get::<_, Vec<u8>>(8)?,
-            ))
-        })?;
-
-        let mut checked = 0u32;
-        let mut updated = 0u32;
-        let mut updates: Vec<(i64, Vec<u8>)> = Vec::new();
-        for row in rows {
-            let (
-                id,
-                value_raw,
-                tok_hex,
-                coin_blind,
-                hook_i,
-                hook_bytes,
-                user_data,
-                old_commit,
-                owner_stored,
-            ) = row?;
-            let hook = hook_i.unwrap_or(0) as u8;
-            let Ok(owner) = crate::secret_wrap::unwrap_secret(&owner_stored, &self.wrap_key) else {
-                continue;
-            };
-            if owner.len() < 32 || coin_blind.len() != 32 {
-                continue;
-            }
-            let tok_bytes = match hex::decode(&tok_hex) {
-                Ok(b) if b.len() == 32 => b,
-                _ => continue,
-            };
-            let mut tok_arr = [0u8; 32];
-            tok_arr.copy_from_slice(&tok_bytes);
-            let Ok(token_id) = TokenId::from_bytes(tok_arr) else {
-                continue;
-            };
-            let mut sk_arr = [0u8; 32];
-            sk_arr.copy_from_slice(&owner[..32]);
-            let Ok(sk) = SecretKey::from_bytes(sk_arr) else {
-                continue;
-            };
-            let mut cb_arr = [0u8; 32];
-            cb_arr.copy_from_slice(&coin_blind);
-            let Ok(coin_blind_f) = pallas::Base::decode(&mut std::io::Cursor::new(cb_arr)) else {
-                continue;
-            };
-            let ud = user_data.unwrap_or_else(|| vec![0u8; 32]);
-            if ud.len() != 32 {
-                continue;
-            }
-            let mut ud_arr = [0u8; 32];
-            ud_arr.copy_from_slice(&ud);
-            let Ok(user_data_f) = pallas::Base::decode(&mut std::io::Cursor::new(ud_arr)) else {
-                continue;
-            };
-            let mut hook_arr = [0u8; 32];
-            match hook_bytes {
-                Some(b) if b.len() == 32 => hook_arr.copy_from_slice(&b),
-                _ => hook_arr[0] = hook,
-            }
-            let Ok(spend_hook) = FuncId::from_bytes(hook_arr) else {
-                continue;
-            };
-            let derived = CoinAttributes {
-                public_key: PublicKey::from_secret(sk),
-                value: value_raw as u64,
-                token_id,
-                spend_hook,
-                user_data: user_data_f,
-                blind: darkfi_sdk::crypto::Blind(coin_blind_f),
-            }
-            .to_coin();
-            let derived_bytes = derived.to_bytes().to_vec();
-            checked += 1;
-            if old_commit.as_deref() != Some(derived_bytes.as_slice()) {
-                updates.push((id, derived_bytes));
-                updated += 1;
-            }
-        }
-        drop(stmt);
-        for (id, bytes) in updates {
-            self.conn.execute(
-                "UPDATE notes SET commitment = ?1, leaf_position = NULL WHERE id = ?2",
-                params![bytes, id],
-            )?;
-        }
-        Ok((checked, updated))
     }
 
     pub fn update_leaf_position(&self, commitment: &[u8], leaf_position: u32) -> SqlResult<usize> {
@@ -571,31 +244,17 @@ impl WalletDb {
         rows.collect()
     }
 
-    /// Overwrite a note's on-chain coin commitment (clears leaf_position).
-    #[allow(dead_code)]
-    pub fn set_note_commitment(
+    #[cfg(test)]
+    pub fn set_spend_hook(
         &self,
         tx_hash: &str,
         output_index: u32,
-        commitment: &[u8],
+        spend_hook: &[u8],
     ) -> SqlResult<usize> {
         self.conn.execute(
-            "UPDATE notes SET commitment = ?1, leaf_position = NULL \
+            "UPDATE notes SET spend_hook = ?1 \
              WHERE tx_hash = ?2 AND output_index = ?3 AND spent = 0",
-            params![commitment, tx_hash, output_index],
-        )
-    }
-
-    pub fn set_spend_hook_bytes(
-        &self,
-        tx_hash: &str,
-        output_index: u32,
-        spend_hook_bytes: &[u8],
-    ) -> SqlResult<usize> {
-        self.conn.execute(
-            "UPDATE notes SET spend_hook_bytes = ?1 \
-             WHERE tx_hash = ?2 AND output_index = ?3 AND spent = 0",
-            params![spend_hook_bytes, tx_hash, output_index],
+            params![spend_hook, tx_hash, output_index],
         )
     }
 
@@ -610,8 +269,7 @@ impl WalletDb {
         coin_blind: &[u8],
         value_blind: &[u8],
         token_blind: &[u8],
-        spend_hook: u8,
-        spend_hook_bytes: &[u8],
+        spend_hook: &[u8],
         user_data: &[u8],
         commitment: &[u8],
         owner_secret: &[u8],
@@ -619,9 +277,9 @@ impl WalletDb {
         let wrapped_owner = crate::secret_wrap::wrap_secret(owner_secret, &self.wrap_key);
         self.conn.execute(
             "UPDATE notes SET value_raw = ?1, token_id = ?2, coin_blind = ?3, \
-             value_blind = ?4, token_blind = ?5, spend_hook = ?6, spend_hook_bytes = ?7, \
-             user_data = ?8, commitment = ?9, owner_secret = ?10, leaf_position = NULL \
-             WHERE tx_hash = ?11 AND output_index = ?12 AND spent = 0",
+             value_blind = ?4, token_blind = ?5, spend_hook = ?6, \
+             user_data = ?7, commitment = ?8, owner_secret = ?9, leaf_position = NULL \
+             WHERE tx_hash = ?10 AND output_index = ?11 AND spent = 0",
             params![
                 value_raw,
                 token_id,
@@ -629,7 +287,6 @@ impl WalletDb {
                 value_blind,
                 token_blind,
                 spend_hook,
-                spend_hook_bytes,
                 user_data,
                 commitment,
                 wrapped_owner,
@@ -639,7 +296,7 @@ impl WalletDb {
         )
     }
 
-    /// Ensure migrated columns exist on older wallet DBs.
+    /// Record a compact DAO call seen during sync.
     pub fn insert_dao_call(
         &self,
         height: u32,
@@ -813,7 +470,7 @@ impl WalletDb {
         rows.collect()
     }
 
-    pub fn get_dao_toml(&self, name: &str) -> SqlResult<Option<String>> {
+    pub fn get_dao_toml(&self, name: &str) -> SqlResult<Option<zeroize::Zeroizing<String>>> {
         let mut stmt = self
             .conn
             .prepare("SELECT params_toml FROM dao_records WHERE name = ?1")?;
@@ -855,7 +512,7 @@ impl WalletDb {
         rows.collect()
     }
 
-    pub fn get_deploy_auth(&self, contract_id: &str) -> SqlResult<Option<(Vec<u8>, bool)>> {
+    pub fn get_deploy_auth(&self, contract_id: &str) -> SqlResult<Option<(Secret, bool)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT secret_key, is_locked FROM deploy_auths WHERE contract_id = ?1")?;

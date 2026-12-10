@@ -30,13 +30,13 @@ fn test_secret_not_stored_plaintext() {
     assert_ne!(stored, secret.to_vec());
     // Round-trip via public API still yields plaintext.
     let secrets = db.get_all_secrets().unwrap();
-    assert_eq!(secrets, vec![secret.to_vec()]);
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].as_slice(), &secret);
 }
 
 #[test]
-fn test_all_sensitive_secrets_wrapped_at_rest_and_legacy_migrates() {
+fn test_all_sensitive_secrets_wrapped_at_rest_and_fail_closed() {
     let db = WalletDb::in_memory().unwrap();
-    let wrap_key = db.wrap_key;
 
     // 1. Fresh inserts wrap derivation_seed, token_mints, deploy_auths, dao_records with MSK2.
     db.set_wrapped_meta("derivation_seed", &[0x55u8; 32])
@@ -51,8 +51,11 @@ fn test_all_sensitive_secrets_wrapped_at_rest_and_legacy_migrates() {
         .unwrap();
     assert!(raw_seed.starts_with(b"MSK2"));
     assert_eq!(
-        db.get_wrapped_meta("derivation_seed").unwrap().unwrap(),
-        vec![0x55u8; 32]
+        db.get_wrapped_meta("derivation_seed")
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        &[0x55u8; 32]
     );
 
     db.insert_token_mint("tok1", &[0x11u8; 32], &[0x22u8; 32], Some("T1"))
@@ -92,18 +95,11 @@ fn test_all_sensitive_secrets_wrapped_at_rest_and_legacy_migrates() {
     assert!(raw_dao.starts_with("MSK2:"));
     assert!(!raw_dao.contains("supersecret"));
     assert_eq!(
-        db.get_dao_toml("d1").unwrap().unwrap(),
+        db.get_dao_toml("d1").unwrap().unwrap().as_str(),
         "notes_secret_key = \"supersecret\""
     );
 
-    // 2. Simulate legacy MSK1 & plaintext rows directly in SQLite -> fail closed before migration.
-    let legacy_addr_v1 = crate::secret_wrap::wrap_secret_legacy_v1(&[0x77u8; 32], &wrap_key);
-    db.conn
-        .execute(
-            "INSERT INTO addresses (public_key, secret_key) VALUES ('legacy_pk', ?1)",
-            params![legacy_addr_v1],
-        )
-        .unwrap();
+    // 2. Plaintext rows (not MSK2) are refused: there is no migration path.
     db.conn
         .execute(
             "UPDATE wallet_meta SET value = ?1 WHERE key = 'derivation_seed'",
@@ -112,8 +108,8 @@ fn test_all_sensitive_secrets_wrapped_at_rest_and_legacy_migrates() {
         .unwrap();
     db.conn
         .execute(
-            "UPDATE token_mints SET mint_authority = ?1, token_blind = ?2 WHERE token_id = 'tok1'",
-            params![vec![0x88u8; 32], vec![0x99u8; 32]],
+            "UPDATE token_mints SET mint_authority = ?1 WHERE token_id = 'tok1'",
+            params![vec![0x88u8; 32]],
         )
         .unwrap();
     db.conn
@@ -124,43 +120,14 @@ fn test_all_sensitive_secrets_wrapped_at_rest_and_legacy_migrates() {
         .unwrap();
     db.conn
         .execute(
-            "UPDATE dao_records SET params_toml = 'legacy_plain = true' WHERE name = 'd1'",
+            "UPDATE dao_records SET params_toml = 'plain = true' WHERE name = 'd1'",
             [],
         )
         .unwrap();
-
-    // Fail-closed runtime reads refuse unmigrated MSK1/plaintext!
-    assert!(db.get_all_secrets().is_err());
     assert!(db.get_wrapped_meta("derivation_seed").is_err());
     assert!(db.get_token_mint("tok1").is_err());
     assert!(db.get_deploy_auth("cid1").is_err());
     assert!(db.get_dao_toml("d1").is_err());
-
-    // One-time migration upgrades all 5 rows to MSK2!
-    let count = db.migrate_secrets_to_v2().unwrap();
-    assert_eq!(count, 5);
-    assert_eq!(
-        db.migrate_secrets_to_v2().unwrap(),
-        0,
-        "migration must be idempotent"
-    );
-
-    assert_eq!(db.get_all_secrets().unwrap(), vec![vec![0x77u8; 32]]);
-    assert_eq!(
-        db.get_wrapped_meta("derivation_seed").unwrap().unwrap(),
-        vec![0x66u8; 32]
-    );
-    let (_, auth, blind, _) = db.get_token_mint("tok1").unwrap().unwrap();
-    assert_eq!(auth, vec![0x88u8; 32]);
-    assert_eq!(blind, vec![0x99u8; 32]);
-    assert_eq!(
-        db.get_deploy_auth("cid1").unwrap().unwrap().0,
-        vec![0xAAu8; 32]
-    );
-    assert_eq!(
-        db.get_dao_toml("d1").unwrap().unwrap(),
-        "legacy_plain = true"
-    );
 }
 
 #[test]
@@ -949,7 +916,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         None,
         None,
         None,
-        Some(hook_dao[0]),
+        Some(&hook_dao),
         Some(&bulla_a),
         Some(1),
         Some(&[1u8; 32]),
@@ -957,7 +924,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         Some(&[9u8; 32]),
     )
     .unwrap();
-    db.set_spend_hook_bytes("tx_dao_a", 0, &hook_dao).unwrap();
+    db.set_spend_hook("tx_dao_a", 0, &hook_dao).unwrap();
 
     // DAO B treasury coin (same hook_dao, different bulla_b).
     db.insert_note(
@@ -971,7 +938,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         None,
         None,
         None,
-        Some(hook_dao[0]),
+        Some(&hook_dao),
         Some(&bulla_b),
         Some(2),
         Some(&[2u8; 32]),
@@ -979,7 +946,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         Some(&[9u8; 32]),
     )
     .unwrap();
-    db.set_spend_hook_bytes("tx_dao_b", 0, &hook_dao).unwrap();
+    db.set_spend_hook("tx_dao_b", 0, &hook_dao).unwrap();
 
     // Unrelated hooked coin sharing bulla_a but different spend_hook.
     db.insert_note(
@@ -993,7 +960,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         None,
         None,
         None,
-        Some(hook_other[0]),
+        Some(&hook_other),
         Some(&bulla_a),
         Some(3),
         Some(&[3u8; 32]),
@@ -1001,8 +968,7 @@ fn test_list_unspent_for_dao_requires_both_hook_and_bulla() {
         Some(&[9u8; 32]),
     )
     .unwrap();
-    db.set_spend_hook_bytes("tx_other_hook", 0, &hook_other)
-        .unwrap();
+    db.set_spend_hook("tx_other_hook", 0, &hook_other).unwrap();
 
     let dao_a_coins = db.list_unspent_for_dao(&hook_dao, &bulla_a).unwrap();
     assert_eq!(dao_a_coins.len(), 1);
@@ -1042,7 +1008,7 @@ fn test_list_token_balances_resolves_alias_across_hex_and_base58() {
         None,
         None,
         None,
-        Some(0),
+        Some(&[0u8; 32]),
         None,
         Some(1),
         Some(&[7u8; 32]),
@@ -1095,8 +1061,8 @@ fn test_get_all_secrets_orders_default_first() {
     db.insert_address("addr_second", &[2u8; 32]).unwrap();
     db.set_default_address("addr_second").unwrap();
     let secrets = db.get_all_secrets().unwrap();
-    assert_eq!(secrets[0], vec![2u8; 32]);
-    assert_eq!(secrets[1], vec![1u8; 32]);
+    assert_eq!(secrets[0].as_slice(), &[2u8; 32]);
+    assert_eq!(secrets[1].as_slice(), &[1u8; 32]);
 }
 
 #[test]
@@ -1122,7 +1088,7 @@ fn test_zeroblob_spend_hook_bytes_count_as_unhooked() {
         None,
         None,
         None,
-        Some(0),
+        Some(&[0u8; 32]),
         None,
         Some(1),
         Some(&[7u8; 32]),
@@ -1131,8 +1097,7 @@ fn test_zeroblob_spend_hook_bytes_count_as_unhooked() {
     )
     .unwrap();
     // Compact sync stores FuncId::none() as 32 zero bytes, not NULL/empty.
-    db.set_spend_hook_bytes("tx-zero-hook", 0, &[0u8; 32])
-        .unwrap();
+    db.set_spend_hook("tx-zero-hook", 0, &[0u8; 32]).unwrap();
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 2_000_000_000);
     let listed = db.list_token_balances().unwrap();
     assert_eq!(listed.len(), 1);
@@ -1164,7 +1129,7 @@ fn confirmed_balance_matches_base58_token_id_to_hex_note() {
         None,
         None,
         None,
-        Some(0),
+        Some(&[0u8; 32]),
         None,
         Some(1),
         Some(&[7u8; 32]),

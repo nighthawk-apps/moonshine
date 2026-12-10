@@ -196,9 +196,7 @@ message CompactOutputBody {
   bytes tx_hash = 8;
   // MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
   // 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
-  // 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
-  // func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
-  // caches left this field at proto3 default 0 ("unrecorded").
+  // 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
   uint32 func_code = 9;
 }
 
@@ -248,9 +246,7 @@ message CompactOutput {
   bytes omr_metadata_enc = 6;
   // MoneyFunction discriminant (0=FeeV1, 1=GenesisMintV1, 2=PoWRewardV1,
   // 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
-  // 7=BurnV1). On servers with CACHE_FORMAT_VERSION >= 2 (proto 2.1.0+),
-  // func_code = 0 represents MoneyFunction::FeeV1; only legacy pre-2.1.0
-  // caches left this field at proto3 default 0 ("unrecorded").
+  // 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
   uint32 func_code = 7;
 }
 

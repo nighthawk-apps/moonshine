@@ -24,9 +24,9 @@
 
 use crate::db::WalletDb;
 use crate::mnemonic::{self, DarkfiMnemonic};
+use darkfi_sdk::crypto::SecretKey;
 use darkfi_sdk::crypto::keypair::{Address, Network, StandardAddress};
 use darkfi_sdk::crypto::pasta_prelude::PrimeField;
-use darkfi_sdk::crypto::SecretKey;
 use std::error::Error;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -146,10 +146,11 @@ impl BoundedIdSet {
     }
 
     fn insert(&mut self, id: [u8; 32]) {
-        if self.set.len() >= self.cap && !self.set.contains(&id) {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            }
+        if self.set.len() >= self.cap
+            && !self.set.contains(&id)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
         }
         if self.set.insert(id) {
             self.order.push_back(id);
@@ -266,16 +267,6 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    /// Create a new wallet with a fresh DarkFi 22-word mnemonic.
-    ///
-    /// The mnemonic format is identical to the Android/iOS apps:
-    /// - 22 words from the standard 2048-word English wordlist
-    /// - Electrum-style BigUint encoding
-    /// - HMAC-SHA512 prefix validation
-    /// - 232 bits of entropy
-    ///
-    /// The resulting mnemonic can be imported into any DarkFi wallet
-    /// (Android, iOS, Moonshine) and will produce the same secret key.
     /// Checks that need no network: run before dialling lightwalletd (and
     /// bootstrapping Tor) so a typo or an existing wallet fails fast.
     pub fn precheck_create(name: &str) -> Result<(), Box<dyn Error>> {
@@ -296,18 +287,30 @@ impl Wallet {
         Ok(())
     }
 
-    pub fn create(name: &str, network: &str) -> Result<Self, Box<dyn Error>> {
+    /// Create a new wallet with a fresh DarkFi 22-word mnemonic.
+    ///
+    /// The mnemonic format is identical to the Android/iOS apps:
+    /// - 22 words from the standard 2048-word English wordlist
+    /// - Electrum-style BigUint encoding
+    /// - HMAC-SHA512 prefix validation
+    /// - 232 bits of entropy
+    ///
+    /// The resulting mnemonic can be imported into any DarkFi wallet
+    /// (Android, iOS, Moonshine) and will produce the same secret key.
+    ///
+    /// Sync starts at `birthday`. If any step fails, the partly written wallet
+    /// files are removed so the name can be retried.
+    pub fn create(name: &str, network: &str, birthday: u32) -> Result<Self, Box<dyn Error>> {
         Self::precheck_create(name)?;
+        Self::remove_on_error(name, Self::create_inner(name, network, birthday))
+    }
 
+    fn create_inner(name: &str, network: &str, birthday: u32) -> Result<Self, Box<dyn Error>> {
         let db_path = Self::db_path(name);
 
         // Ensure wallet directory exists with owner-only permissions (0700).
         if let Some(parent) = Path::new(&db_path).parent() {
             crate::secret_wrap::ensure_dir_0700(parent)?;
-        }
-
-        if Path::new(&db_path).exists() {
-            return Err(format!("Wallet '{}' already exists at {}", name, db_path).into());
         }
 
         let db = WalletDb::open(&db_path)?;
@@ -335,6 +338,8 @@ impl Wallet {
         db.set_meta("wallet_version", &[0x02])?;
         db.set_meta("mnemonic_word_count", &[words.len() as u8])?;
         db.set_meta("network", network.as_bytes())?;
+        // last_synced_height stays 0 so the first sync installs a checkpoint <= birthday.
+        db.set_birthday_height(birthday)?;
 
         // Derive address from public key (DarkFi Address for configured network)
         let public_key = darkfi_sdk::crypto::PublicKey::from_secret(secret_key);
@@ -381,20 +386,39 @@ impl Wallet {
     /// Import a wallet from an existing DarkFi mnemonic phrase.
     ///
     /// Accepts the same 22-word mnemonic used by Android/iOS DarkFi wallets.
+    /// `birthday` (default genesis) is where sync starts. If any step fails,
+    /// the partly written wallet files are removed.
     pub fn import(
         name: &str,
         mnemonic_words: &[String],
         network: &str,
+        birthday: Option<u32>,
     ) -> Result<Self, Box<dyn Error>> {
         Self::validate_wallet_name(name)?;
+        if Path::new(&Self::db_path(name)).exists() {
+            return Err(format!(
+                "Wallet '{}' already exists at {}",
+                name,
+                Self::db_path(name)
+            )
+            .into());
+        }
+        Self::remove_on_error(
+            name,
+            Self::import_inner(name, mnemonic_words, network, birthday),
+        )
+    }
+
+    fn import_inner(
+        name: &str,
+        mnemonic_words: &[String],
+        network: &str,
+        birthday: Option<u32>,
+    ) -> Result<Self, Box<dyn Error>> {
         let db_path = Self::db_path(name);
 
         if let Some(parent) = Path::new(&db_path).parent() {
             crate::secret_wrap::ensure_dir_0700(parent)?;
-        }
-
-        if Path::new(&db_path).exists() {
-            return Err(format!("Wallet '{}' already exists at {}", name, db_path).into());
         }
 
         // Validate the mnemonic
@@ -421,6 +445,10 @@ impl Wallet {
         db.set_wrapped_meta("derivation_seed", &derivation_seed)?;
         db.set_meta("wallet_version", &[0x02])?;
         db.set_meta("network", network.as_bytes())?;
+        if let Some(height) = birthday {
+            // last_synced_height stays 0 so the first sync installs a checkpoint <= birthday.
+            db.set_birthday_height(height)?;
+        }
 
         let public_key = darkfi_sdk::crypto::PublicKey::from_secret(secret_key);
         let addr = Address::Standard(StandardAddress::from_public(
@@ -441,6 +469,25 @@ impl Wallet {
             name: name.to_string(),
             db,
         })
+    }
+
+    /// Pass `result` through; on error, delete the files a failed create or
+    /// import wrote for `name` (only called after checking it did not exist).
+    fn remove_on_error(
+        name: &str,
+        result: Result<Self, Box<dyn Error>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        if result.is_err() {
+            let db_path = Self::db_path(name);
+            for path in [
+                db_path.clone(),
+                format!("{db_path}-wal"),
+                format!("{db_path}-shm"),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        result
     }
 
     /// Open an existing wallet.
@@ -528,12 +575,39 @@ impl Wallet {
         Ok(client.build_detection_key(net)?)
     }
 
-    /// Serialized UnifOMR clue public key for RegisterCluePublicKey.
-    pub fn unifomr_clue_public_key(&self, network: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        let secret = self.wallet_secret_bytes()?;
+    /// UnifOMR clue public key for one payment address.
+    ///
+    /// Every address gets its own RLWE public key under the wallet's single
+    /// clue secret (same as the Nighthawk apps), so the clue directory cannot
+    /// link a wallet's sub-addresses, while one detection key still covers all.
+    pub fn clue_public_key_for(
+        &self,
+        network: &str,
+        payment_pubkey: &[u8; 32],
+    ) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, Box<dyn Error>> {
+        let secret = zeroize::Zeroizing::new(self.wallet_secret_bytes()?);
         let net = Self::network_byte(network);
-        let (_sk, pk) = darkfi_lightwalletd::unifomr::clue_keypair_from_wallet(&secret, net)?;
+        let (_sk, pk) =
+            darkfi_lightwalletd::unifomr::clue_keypair_for_address(&*secret, net, payment_pubkey)?;
+        Ok(pk)
+    }
+
+    /// Serialized [`Self::clue_public_key_for`], as `RegisterCluePublicKey` sends it.
+    pub fn unifomr_clue_public_key(
+        &self,
+        network: &str,
+        payment_pubkey: &[u8; 32],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let pk = self.clue_public_key_for(network, payment_pubkey)?;
         Ok(darkfi_lightwalletd::unifomr::serialize_public_key(&pk))
+    }
+
+    /// Clue key for this wallet's own change and fee outputs (default address).
+    pub fn own_clue_public_key(
+        &self,
+        network: &str,
+    ) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, Box<dyn Error>> {
+        self.clue_public_key_for(network, &self.default_pubkey_bytes()?)
     }
 
     /// Collect recipient pubkeys for OMR: default first, then others, capped at 16.
@@ -713,8 +787,15 @@ impl Wallet {
 
     /// Get wallet database path.
     pub fn db_path(name: &str) -> String {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        format!("{}/.config/moonshine/wallets/{}.db", home, name)
+        Self::wallets_dir()
+            .join(format!("{name}.db"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Folder holding every wallet database and its sidecar files.
+    fn wallets_dir() -> PathBuf {
+        crate::config::Config::data_dir().join("wallets")
     }
 
     /// Last failed/debug tx hex, scoped to this wallet (mode 0600).
@@ -745,8 +826,6 @@ impl Wallet {
             db_path.clone(),
             format!("{db_path}-wal"),
             format!("{db_path}-shm"),
-            format!("{db_path}.pass"),
-            format!("{db_path}.wrapkey"),
             Self::block_cache_path(name),
             format!("{}-wal", Self::block_cache_path(name)),
             format!("{}-shm", Self::block_cache_path(name)),
@@ -768,9 +847,7 @@ impl Wallet {
 
     /// List all wallet databases.
     pub fn list_wallets() -> Result<Vec<String>, Box<dyn Error>> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let wallets_dir = format!("{}/.config/moonshine/wallets", home);
-        let files: Vec<String> = match std::fs::read_dir(&wallets_dir) {
+        let files: Vec<String> = match std::fs::read_dir(Self::wallets_dir()) {
             Ok(entries) => entries
                 .flatten()
                 .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
@@ -852,8 +929,14 @@ mod tests {
 
         let dk = wallet.derive_unifomr_detection_key("testnet").unwrap();
         assert!(!dk.is_empty(), "UnifOMR detection key must be non-empty");
-        let pk = wallet.unifomr_clue_public_key("testnet").unwrap();
+        let pay = wallet.default_pubkey_bytes().unwrap();
+        let pk = wallet.unifomr_clue_public_key("testnet", &pay).unwrap();
         assert!(!pk.is_empty(), "UnifOMR clue public key must be non-empty");
+        // Another address gets a different, unlinkable clue key.
+        let other = wallet
+            .unifomr_clue_public_key("testnet", &[7u8; 32])
+            .unwrap();
+        assert_ne!(pk, other);
     }
 
     #[test]
