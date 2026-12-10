@@ -1,55 +1,104 @@
 use super::*;
 
-/// Decrypt UnifOMR Round-1 digest(s) and collect matching heights.
+/// One window's UnifOMR detection result.
+pub struct OmrDetection {
+    /// Heights of the matched messages (sorted, de-duplicated).
+    pub heights: Vec<u32>,
+    /// Matched digest slots: the Round-2 PIR selection.
+    pub slots: Vec<usize>,
+    /// Messages in the window (the PIR database size).
+    pub message_count: usize,
+    /// `Some(h)` when the server truncated the digest and covered only up to `h`.
+    pub covered_end: Option<u32>,
+}
+
+/// Decrypt UnifOMR Round-1 digest(s) and collect the matching message slots.
 ///
-/// `slot_heights` is the response's packed slot → height map (same for every
-/// key); slot `i` decrypts to a match iff its clue is pertinent, mapping to
-/// `slot_heights[i]`. Single-key responses are unframed; multi-key responses are
-/// length-prefixed frames (one digest per detection key), matching lightwalletd.
-pub(super) fn decrypt_unif_omr_heights(
+/// Slot `i` matches iff its clue is pertinent; `slot_heights[i]` is its height.
+/// Single-key responses are unframed; multi-key responses are length-prefixed
+/// frames (one digest per detection key), matching lightwalletd.
+pub(super) fn decrypt_unif_omr_slots(
     clients: &[darkfi_lightwalletd::unifomr::UnifOmrClient],
     encrypted_digest: &[u8],
-    slot_heights: &[u32],
-) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    message_count: usize,
+) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
     use std::collections::BTreeSet;
 
     if clients.is_empty() {
         return Err("No UnifOMR clients for digest decrypt".into());
     }
     if clients.len() == 1 {
-        let slots = clients[0]
-            .decrypt_digest_slots(encrypted_digest)
-            .map_err(|e| format!("UnifOMR digest decrypt failed: {e}"))?;
-        return Ok(
-            darkfi_lightwalletd::unifomr::UnifOmrClient::range_check_matches(&slots, slot_heights)
-                .map_err(|e| format!("UnifOMR range check failed: {e}"))?,
-        );
+        return Ok(clients[0]
+            .decrypt_matching_slots(encrypted_digest, message_count)
+            .map_err(|e| format!("UnifOMR digest decrypt failed: {e}"))?);
     }
-
-    let mut heights = BTreeSet::new();
+    let mut slots = BTreeSet::new();
     let mut off = 0usize;
     for (i, client_crypto) in clients.iter().enumerate() {
-        if off + 4 > encrypted_digest.len() {
-            return Err(format!("truncated multi-key UnifOMR digest at key[{i}]").into());
-        }
-        let len = u32::from_le_bytes(encrypted_digest[off..off + 4].try_into().unwrap()) as usize;
+        let len_bytes = encrypted_digest
+            .get(off..off + 4)
+            .ok_or_else(|| format!("truncated multi-key UnifOMR digest at key[{i}]"))?;
+        let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
         off += 4;
-        if off + len > encrypted_digest.len() {
-            return Err(format!("truncated UnifOMR digest frame for key[{i}]").into());
-        }
-        let frame = &encrypted_digest[off..off + len];
+        let frame = encrypted_digest
+            .get(off..off + len)
+            .ok_or_else(|| format!("truncated UnifOMR digest frame for key[{i}]"))?;
         off += len;
-        let slots = client_crypto
-            .decrypt_digest_slots(frame)
-            .map_err(|e| format!("UnifOMR digest decrypt failed for key[{i}]: {e}"))?;
-        for h in
-            darkfi_lightwalletd::unifomr::UnifOmrClient::range_check_matches(&slots, slot_heights)
-                .map_err(|e| format!("UnifOMR range check failed for key[{i}]: {e}"))?
-        {
-            heights.insert(h);
-        }
+        slots.extend(
+            client_crypto
+                .decrypt_matching_slots(frame, message_count)
+                .map_err(|e| format!("UnifOMR digest decrypt failed for key[{i}]: {e}"))?,
+        );
     }
-    Ok(heights.into_iter().collect())
+    Ok(slots.into_iter().collect())
+}
+
+/// Partial compact blocks holding only the PIR-retrieved outputs, each at its
+/// position in its transaction (earlier positions are empty placeholders that
+/// trial decryption skips). Blocks and transactions keep first-seen order.
+pub(super) fn blocks_from_pir_messages(
+    messages: &[darkfi_lightwalletd::unifomr::PirMessage],
+) -> Vec<crate::client::proto::CompactBlock> {
+    use crate::client::proto::{CompactBlock, CompactOutput, CompactTx};
+    let mut blocks: Vec<CompactBlock> = Vec::new();
+    for m in messages {
+        let block_idx = match blocks.iter().position(|b| b.height == m.height) {
+            Some(i) => i,
+            None => {
+                blocks.push(CompactBlock {
+                    height: m.height,
+                    hash: m.block_hash.to_vec(),
+                    prev_hash: m.prev_hash.to_vec(),
+                    ..Default::default()
+                });
+                blocks.len() - 1
+            }
+        };
+        let block = &mut blocks[block_idx];
+        let tx_idx = match block.txs.iter().position(|t| t.tx_hash == m.tx_hash) {
+            Some(i) => i,
+            None => {
+                block.txs.push(CompactTx {
+                    tx_hash: m.tx_hash.to_vec(),
+                    ..Default::default()
+                });
+                block.txs.len() - 1
+            }
+        };
+        let outputs = &mut block.txs[tx_idx].outputs;
+        let at = m.output_index as usize;
+        if outputs.len() <= at {
+            outputs.resize(at + 1, CompactOutput::default());
+        }
+        outputs[at] = CompactOutput {
+            coin: m.coin.to_vec(),
+            encrypted_note: m.encrypted_note.clone(),
+            omr_metadata_enc: m.omr_metadata_enc.clone(),
+            func_code: u32::from(m.func_code),
+            ..Default::default()
+        };
+    }
+    blocks
 }
 
 /// True when `height` is inside the inclusive scan window.
@@ -208,47 +257,32 @@ pub(super) fn rebuild_detection_keys(
     Ok(keys)
 }
 
-pub(super) struct ProcessDetectionPool {
-    server: String,
-    network: u8,
-    handle: Vec<u8>,
-    expires_unix: u64,
-}
-
-pub(super) fn detection_pool() -> &'static std::sync::Mutex<Option<ProcessDetectionPool>> {
-    static POOL: std::sync::OnceLock<std::sync::Mutex<Option<ProcessDetectionPool>>> =
-        std::sync::OnceLock::new();
-    POOL.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-pub(super) fn detection_pool_handle(server: &str, network: u8) -> Option<Vec<u8>> {
-    let mut slot = detection_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let now = unix_now();
-    let usable = slot.as_ref().is_some_and(|state| {
-        state.server == server
-            && state.network == network
-            && pool_handle_usable(state.expires_unix, now)
-    });
-    if !usable {
-        if slot.is_some() {
-            *slot = None;
-        }
-        return None;
+/// The live detection-key pool handle for this server and network, from the
+/// wallet DB, or `None` when absent or expired.
+pub(super) fn detection_pool_handle(db: &WalletDb, server: &str, network: u8) -> Option<Vec<u8>> {
+    let (handle, expires_unix) = db.omr_pool_handle(server, network).ok().flatten()?;
+    if pool_handle_usable(expires_unix, unix_now()) {
+        Some(handle)
+    } else {
+        clear_detection_pool(db, server, network);
+        None
     }
-    slot.as_ref().map(|state| state.handle.clone())
 }
 
-pub(super) fn store_detection_pool(server: &str, network: u8, handle: Vec<u8>, expires_unix: u64) {
-    *detection_pool().lock().unwrap_or_else(|e| e.into_inner()) = Some(ProcessDetectionPool {
-        server: server.to_string(),
-        network,
-        handle,
-        expires_unix,
-    });
+pub(super) fn store_detection_pool(
+    db: &WalletDb,
+    server: &str,
+    network: u8,
+    handle: &[u8],
+    expires_unix: u64,
+) {
+    if let Err(e) = db.set_omr_pool_handle(server, network, handle, expires_unix) {
+        tracing::debug!("detection pool handle not stored: {e}");
+    }
 }
 
-pub(super) fn clear_detection_pool() {
-    *detection_pool().lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(super) fn clear_detection_pool(db: &WalletDb, server: &str, network: u8) {
+    let _ = db.clear_omr_pool_handle(server, network);
 }
 
 pub(super) fn unix_now() -> u64 {

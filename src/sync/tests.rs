@@ -395,7 +395,6 @@ fn batch_open_and_trial_decrypt_multi_output_and_extra_token_mint_no_collision()
         0x01,
         false,
         false,
-        None,
         false,
     );
     let found = engine.trial_decrypt_blocks(&combined).unwrap();
@@ -477,4 +476,33 @@ fn batch_open_blocks_enforces_trailing_byte_check_and_falls_back() {
     let hits = batch_open_blocks(&[sk_bytes.into()], &[block]);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits.get(&(0, 0, 0)).unwrap().0.value, 123_456);
+}
+
+/// PIR entries become partial blocks: grouped by height and transaction, each
+/// output at its position (earlier positions empty), with the block hashes.
+#[test]
+fn pir_messages_rebuild_partial_blocks() {
+    use darkfi_lightwalletd::unifomr::PirMessage;
+    let entry = |height: u32, tx: u8, output_index: u32| PirMessage {
+        height,
+        block_hash: [height as u8; 32],
+        prev_hash: [height as u8 - 1; 32],
+        tx_hash: [tx; 32],
+        output_index,
+        func_code: 3,
+        coin: [output_index as u8 + 1; 32],
+        encrypted_note: vec![0xAA; 8],
+        omr_metadata_enc: Vec::new(),
+    };
+    let blocks = blocks_from_pir_messages(&[entry(10, 1, 2), entry(10, 1, 0), entry(12, 7, 1)]);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].height, 10);
+    assert_eq!(blocks[0].hash, vec![10u8; 32]);
+    assert_eq!(blocks[0].txs.len(), 1);
+    let outputs = &blocks[0].txs[0].outputs;
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[0].coin, vec![1u8; 32]);
+    assert!(outputs[1].encrypted_note.is_empty(), "placeholder");
+    assert_eq!(outputs[2].coin, vec![3u8; 32]);
+    assert_eq!(blocks[1].txs[0].outputs.len(), 2);
 }

@@ -56,31 +56,22 @@ service DarkFiLightWallet {
   // (including proofs and signatures, unlike compact blocks).
   rpc GetTransaction(TxHash) returns (RawTransaction);
   
-  // Phase 1: UnifOMR Detection (Linear Partial Decryption)
-  // Client streams the detection key(s) in ~1 MiB chunks, avoiding the need
-  // for a 160 MiB single-message gRPC limit.
-  // The first message MUST be a DetectionKeyChunk with header fields set.
-  // Kept for clients that have not registered a pooled handle.
-  rpc GetUnifOmrDigest(stream DetectionKeyChunk) returns (OmrDigestResponse);
-
-  // Upload a detection key once and receive a server-chosen handle.
-  // Reuses DetectionKeyChunk. start_height and end_height on the chunks are
-  // ignored; the digest range is PoolDigestRequest. The handle expires 24h
-  // after registration. NOT_FOUND from GetUnifOmrDigestFromPool means
-  // register again.
+  // Phase 1: UnifOMR detection (linear partial decryption).
+  // Upload detection key(s) once, streamed in ~1 MiB DetectionKeyChunks, and
+  // receive a server-chosen handle. The handle expires 24h after
+  // registration. NOT_FOUND from GetUnifOmrDigestFromPool means register again.
   rpc RegisterDetectionKey(stream DetectionKeyChunk) returns (DetectionKeyHandle);
 
-  // Digest for a previously registered detection key. Same evaluator and
-  // height-window rules as GetUnifOmrDigest. NOT_FOUND if the handle is
-  // missing or expired.
+  // Digest for a previously registered detection key over a padded window.
+  // NOT_FOUND if the handle is missing or expired.
   rpc GetUnifOmrDigestFromPool(PoolDigestRequest) returns (OmrDigestResponse);
-  
-  // Phase 2: Batch PIR Fetch (Non-Linear Payload Retrieval)
-  rpc FetchPirBatch(BatchPirRequest) returns (BatchPirResponse);
 
-  // Streaming Batch PIR Fetch: evaluates `[limb_index, limb_index + limb_count)` in one
-  // request so Round-2 retrieval finishes in 2 RPCs (length limb + bucketed body limbs).
-  rpc FetchPirBatchStream(BatchPirRequest) returns (stream BatchPirChunk);
+  // Phase 2: fixed-shape PIR over the digest window's messages (one entry
+  // per clue-carrying output, in digest slot order). Every response streams
+  // exactly PIR_MESSAGE_LIMBS limbs, whatever the client selected, so the
+  // server cannot tell whether, or how much, a wallet matched. Clients send
+  // an all-zero selection when nothing matched.
+  rpc FetchPirMessages(PirMessagesRequest) returns (stream PirMessagesChunk);
 
   // Submit a signed transaction to the network via the backing darkfid node.
   rpc SendTransaction(RawTransaction) returns (SendResponse);
@@ -131,12 +122,16 @@ service DarkFiLightWallet {
   // Get server OMR capabilities (scheme is always "unifomr-v2" when enabled).
   rpc GetOmrCapabilities(Empty) returns (OmrCapabilities);
 
-  // Publish the wallet's UnifOMR RLWE clue public key (pk_clue), keyed by
-  // payment pubkey hash. Senders look this up before GenClue.
+  // Publish a payment address's UnifOMR RLWE clue public key, signed by
+  // that address's payment key.
   rpc RegisterCluePublicKey(CluePublicKeyRegistration) returns (Empty);
 
-  // Fetch a recipient's UnifOMR clue public key by payment pubkey (32 bytes).
-  rpc GetCluePublicKey(PaymentPubkey) returns (CluePublicKey);
+  // Every registration in one directory bucket (blackhawk-unifomr
+  // clue_key_bucket of the payment pubkey). The sender picks its recipient
+  // locally and verifies the recipient's own ownership proof, so the server
+  // learns only the bucket and cannot substitute a key. An unregistered
+  // recipient is absent: send without a clue (trial decryption finds it).
+  rpc GetClueKeyBucket(ClueKeyBucketRequest) returns (ClueKeyBucket);
 
   // === Server Info ===
 
@@ -384,9 +379,7 @@ message LightInfo {
   bytes best_block_hash = 7;
   /// Backend node version string
   string backend_version = 8;
-  // 32-byte Schnorr public key for GetCluePublicKey directory attestations.
-  // Clients verify ownership_proof against this key (not the payment key).
-  bytes directory_attest_pubkey = 9;
+  reserved 9;
   // Protocol version for forward-compatible version negotiation.
   // Clients compare against their compiled proto version.
   string proto_version = 10;
@@ -442,10 +435,9 @@ message OmrDigestResponse {
 // RegisterDetectionKey ignores start_height and end_height; the digest range
 // is PoolDigestRequest.
 message DetectionKeyChunk {
-  // Only set on the first chunk (header).  Ignored on subsequent chunks.
-  uint32 start_height = 1;
-  uint32 end_height = 2;
-  // Expected number of detection keys that will follow (cap 16).
+  reserved 1, 2;
+  // Expected number of detection keys that will follow (cap 16). Only read
+  // from the first chunk.
   uint32 num_keys = 3;
 
   // Raw detection key bytes (partial or complete).
@@ -468,11 +460,6 @@ message OmrCapabilities {
   uint32 max_range_per_request = 4;
 }
 
-message PaymentPubkey {
-  // 32-byte DarkFi payment public key
-  bytes payment_pubkey = 1;
-}
-
 message CluePublicKeyRegistration {
   bytes payment_pubkey = 1;
   // Serialized UnifOMR RLWE public key (see unifomr::serialize_public_key)
@@ -490,43 +477,38 @@ message CluePublicKeyRegistration {
   uint64 key_version = 4;
 }
 
-message CluePublicKey {
-  bytes clue_public_key = 1;
-  bool found = 2;
-  // Directory attestation (fixed padded wire length), signed by
-  // LightInfo.directory_attest_pubkey over:
-  //   b"DarkFi-UnifOMR-DirAttest" || network || key_version || payment_pk || clue_pk
-  // Real and decoy entries both verify. Clients MUST verify this (not a
-  // payment-key Schnorr) before building a clue.
-  bytes ownership_proof = 3;
-  // key_version from registration, or 1 for a decoy entry.
-  uint64 key_version = 4;
+message ClueKeyBucketRequest {
+  // Bucket index in [0, 2^CLUE_BUCKET_BITS).
+  uint32 bucket = 1;
 }
 
-message BatchPirRequest {
-  // BFV ciphertexts: SealPIR-style striped selection (one CT per stripe) over [start_height, end_height].
-  // For multi-limb payloads, client sends one query CT per request (limb_index).
-  repeated bytes query_ciphertexts = 1;
-  // Inclusive height window the selection vector indexes into (slot i = start_height + i).
-  uint32 start_height = 2;
-  uint32 end_height = 3;
-  // Which limb of the protobuf CompactBlock to retrieve (0-based). Limb 0 is the
-  // byte length; limb i >= 1 is bytes [2(i-1), 2i) as a little-endian u16
-  // (last chunk zero-padded), so every limb stays below the BFV plaintext modulus.
-  uint32 limb_index = 4;
-  // Number of consecutive limbs `[limb_index .. limb_index + limb_count)` for
-  // FetchPirBatchStream. `0` is treated as `1`.
-  uint32 limb_count = 5;
+message ClueKeyEntry {
+  bytes payment_pubkey = 1;
+  // Serialized UnifOMR RLWE public key (unifomr::serialize_public_key).
+  bytes clue_public_key = 2;
+  uint64 key_version = 3;
+  // The recipient's registration signature (darkfi-serial Schnorr) by the
+  // payment key, over the CluePublicKeyRegistration message.
+  bytes ownership_proof = 4;
 }
 
-message BatchPirResponse {
-  // BFV ciphertext(s) encrypting the selected limb(s) / packed payload fragments.
-  repeated bytes payload_ciphertexts = 1;
+message ClueKeyBucket {
+  repeated ClueKeyEntry entries = 1;
 }
 
-message BatchPirChunk {
-  // 0-based limb column index corresponding to `BatchPirRequest.limb_index + k`.
+message PirMessagesRequest {
+  // The padded window of the digest this retrieval follows.
+  uint32 start_height = 1;
+  uint32 end_height = 2;
+  // One BFV selection ciphertext per stripe of BFV_DEGREE messages,
+  // covering the window's message count (slot_heights length).
+  repeated bytes query_ciphertexts = 3;
+}
+
+message PirMessagesChunk {
+  // 0-based limb index; limb 0 is each entry's byte length.
   uint32 limb_index = 1;
-  // BFV ciphertexts (one per stripe) encrypting this limb across the requested heights.
+  // One BFV ciphertext per stripe.
   repeated bytes payload_ciphertexts = 2;
 }
+

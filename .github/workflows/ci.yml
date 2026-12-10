@@ -13,8 +13,8 @@ env:
   # its own warnings via [lints.rust].
   # Sibling path deps. DARKFI_PIN must match docs/darkfi-pin.md.
   DARKFI_PIN: 8d2a24c484dc1a4f1d45321d9b4a47583a0dbda3
-  LIGHTWALLETD_PIN: 4a15815141b730db9f82bb4597b91f89176a6db6
-  BLACKHAWK_PIN: 3296421d3e3fc6f4dd357131e4930286c408d899
+  LIGHTWALLETD_PIN: 0c92a21eedda73075b32c9c6ed57b012a377b7f5
+  BLACKHAWK_PIN: a4ff8bdd7a2fe2bd521fd2caf443d40da1583c99
 
 # Path deps expect siblings:
 #   darkfi-nighthawk-testnet/  ← nighthawk24 pin (not git.dark.fi master)

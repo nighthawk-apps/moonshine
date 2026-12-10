@@ -22,7 +22,6 @@ use std::io::IsTerminal;
 use std::str::FromStr;
 
 mod amount;
-mod block_cache;
 mod client;
 mod coins;
 mod config;
@@ -144,9 +143,6 @@ enum Command {
 
     /// Show version info
     Version,
-
-    /// Forget the pinned directory attestation key for the configured server.
-    ResetAttestPin,
 
     /// Mint / freeze custom Money tokens
     Token {
@@ -633,15 +629,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         None
                     };
-                let preflight_info = match sync::preflight_server_opt(
-                    &mut client,
-                    maybe_wallet.as_ref().map(|w| &w.db),
-                    &config.server_url,
-                    &config.network,
-                )
-                .await
-                {
-                    Ok(info) => info,
+                if let Some(w) = maybe_wallet.as_ref() {
+                    w.ensure_network_matches(&config.network)?;
+                }
+                match sync::preflight_server(&mut client, &config.network).await {
+                    Ok(_) => {}
                     Err(e) => {
                         let reason = format!(
                             "Lightwalletd preflight failed: {}",
@@ -673,24 +665,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         .as_slice()
                         .try_into()
                         .map_err(|_| "recipient public key must be 32 bytes")?;
-                    // Isolate Tor circuit between GetCluePublicKey and SendTransaction.
+                    // Isolate the Tor circuit between the bucket lookup and SendTransaction.
                     let mut clue_client = client::LightwalletClient::new(
                         &config.server_url,
                         config.tls_pin_sha256.clone(),
                     )
                     .with_tor(config.use_tor);
-                    match clue_client.get_clue_public_key(recipient_pk.to_vec()).await {
-                        Ok(resp) => {
+                    match clue_client.lookup_clue_key(&recipient_pk).await {
+                        Ok(None) => {
+                            println!(
+                                "Recipient has no UnifOMR clue key on this server; \
+                                 broadcasting without a clue (trial decryption finds it)."
+                            );
+                            Vec::new()
+                        }
+                        Ok(Some(entry)) => {
                             let network_byte = wallet::Wallet::network_byte(&config.network);
-                            match send::verified_unifomr_clue(
-                                network_byte,
-                                &recipient_pk,
-                                &resp,
-                                &preflight_info.directory_attest_pubkey,
-                            ) {
+                            match send::verified_unifomr_clue(network_byte, &recipient_pk, &entry) {
                                 Ok(clue) => {
                                     println!(
-                                        "UnifOMR clue from verified directory PK ({} bytes)",
+                                        "UnifOMR clue to the recipient-signed key ({} bytes)",
                                         clue.len()
                                     );
                                     clue
@@ -825,26 +819,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
             println!("Syncing with lightwalletd at {}...", config.server_url);
 
-            // Always verify server proto, attestation pin, and network before
-            // publishing UnifOMR clue public keys.
+            // Always verify the server proto and network before publishing
+            // UnifOMR clue public keys.
             let mut preflight_client = crate::client::LightwalletClient::new(
                 &config.server_url,
                 config.tls_pin_sha256.clone(),
             )
             .with_tor(config.use_tor);
-            sync::preflight_server(
-                &mut preflight_client,
-                &w.db,
-                &config.server_url,
-                &config.network,
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Lightwalletd preflight failed: {}",
-                    sync::redact_sync_error(&e.to_string())
-                )
-            })?;
+            sync::preflight_server(&mut preflight_client, &config.network)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Lightwalletd preflight failed: {}",
+                        sync::redact_sync_error(&e.to_string())
+                    )
+                })?;
 
             if strict_omr {
                 // Publish a per-address UnifOMR clue PK for every payment address
@@ -936,21 +925,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 println!("Registered UnifOMR clue public key for {ok} payment address(es).");
             }
 
-            let block_cache = {
-                let cache_path = wallet::Wallet::block_cache_path(&args.wallet_name);
-                match w
-                    .db
-                    .block_cache_key()
-                    .and_then(|key| crate::block_cache::BlockCache::open(&cache_path, key))
-                {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        tracing::warn!("block cache open failed ({e}); continuing without cache");
-                        None
-                    }
-                }
-            };
-
             let engine = sync::SyncEngine::new(
                 w.db,
                 &config.server_url,
@@ -959,7 +933,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 network_byte,
                 force_trial,
                 strict_omr,
-                block_cache,
                 config.use_tor,
             )
             .with_network(&config.network);
@@ -1369,14 +1342,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 }
             };
             println!("  Trial decrypt: {backend}");
-        }
-        Command::ResetAttestPin => {
-            let w = wallet::Wallet::open(&args.wallet_name)?;
-            wallet::reset_directory_attest_pin(&w.db, &config.server_url)?;
-            println!(
-                "Cleared the directory attestation pin for {}.",
-                config.server_url
-            );
         }
         Command::Token { sub } => {
             let w = wallet::Wallet::open(&args.wallet_name)?;

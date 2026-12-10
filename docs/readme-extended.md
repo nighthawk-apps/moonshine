@@ -6,7 +6,7 @@ Detailed workspace layout, configuration, CLI command tree, feature matrices, Un
 
 - **Shielded-only ZK base layer (DarkFi Halo2):** Every transfer, custom token mint/send, and DAO governance action is shielded inside Halo2 zero-knowledge proofs against the global Merkle tree. Unlike Zcash, there are no transparent `t-addr` pools, no multi-pool value splits, and no TEX-style forced deshielding; unlike Monero (pre-FCMP++), anonymity sets are not limited to finite decoy ring signatures; unlike Namada/Penumbra/Pirate Chain, full-stack privacy spans CLI, mobile, desktop, and integrated P2P chat.
 - **Network privacy:** Defaults to embedded Arti 0.49 **Tor** with fail-closed leaf TLS pinning (`PinnedVerifier`) and refusal of non-loopback cleartext HTTP. The TLS handshake to lightwalletd offers the post-quantum hybrid `X25519MLKEM768` first (via `blackhawk-pq`, pure Rust on `*ring*`) and falls back to X25519.
-- **Private light-client sync:** Padded trial decryption runs by default over Tor. Opt-in **UnifOMR v2 (Param2, ePrint 2026/910) + streaming Batch PIR** uses power-of-2 padded windows, decoy clue directories with ≥250 ms timing padding, and fail-closed full-window streaming on PIR failures.
+- **Private light-client sync:** Padded trial decryption runs by default over Tor. Opt-in **UnifOMR v2 (Param2, ePrint 2026/910)** uses power-of-2 padded windows, a recipient-signed clue-key directory looked up by bucket, and fixed-shape message PIR: one Round-2 request of the same size whether or not anything matched. Detection-key handles and built keys are kept in the wallet DB.
 - **Pruned SQLCipher wallet:** Unlike `darkfid` or upstream `drk`, Moonshine keeps a compact SQLCipher wallet with Argon2id passphrase stretching with a per-wallet salt, an OS-CSPRNG wrap key stored inside the encrypted DB, `XChaCha20-Poly1305` secret wrapping (`MSK2`), and zeroized in-memory secrets.
 
 ## Workspace layout & prerequisites
@@ -66,7 +66,6 @@ moonshine
 ├── token generate-mint | import | list | mint | freeze
 ├── dao create | import | list | spend-hook | balance | calls | view | proposals | mint
 ├── contract generate-deploy | list | events | deploy | lock
-├── reset-attest-pin
 └── version   (also `moonshine --version`)
 ```
 
@@ -97,11 +96,11 @@ moonshine contract deploy <CONTRACT_ID> ./my_contract.wasm
 | Mempool-verified broadcast | ✅ | Reports **Broadcasted** only after `GetTransaction` confirms mempool inclusion |
 | Payment memo on wire | ✅ | `--memo` (≤255 UTF-8 bytes) in `MoneyNote::memo`; encrypted `omr_metadata_enc` when UnifOMR active |
 | Instant Sync Checkpoints | ✅ | Authenticated `CheckpointSnapshot` restore ([`docs/instant-sync-strategy.md`](instant-sync-strategy.md)) |
-| Proto version lockstep | ✅ | Proto `2.2.0`; major-version mismatch fails closed |
+| Proto version lockstep | ✅ | Proto `3.0.0`; major-version mismatch fails closed |
 | Tip regression rewind | ✅ | Rewinds sync cursor and reports exact SQLite deleted rowcounts |
 | `chain_name` network guard | ✅ | Refuses servers whose `chain_name` disagrees with config `network` |
-| Experimental UnifOMR (`--unifomr`) | optional | Off by default; `unifomr-v2` (`0x05`) + `FetchPirBatchStream`; requires `--features unifomr` server |
-| Clue PK registration & ownership proof | ✅ | Fail-closed registration; send aborts if GetClue ownership proof fails (rejects decoys) |
+| Experimental UnifOMR (`--unifomr`) | optional | Off by default; `unifomr-v2` (`0x05`) + fixed-shape `FetchPirMessages`; requires `--features unifomr` server |
+| Clue-key directory | ✅ | Per-address keys registered with a payment-key ownership proof; senders fetch the recipient's bucket and verify that proof (no server attestation, no decoys) |
 | OMR error fail-closed (S15) | ✅ | Never silently advances tip on OMR error |
 
 ### Encryption & failsafes

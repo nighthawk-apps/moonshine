@@ -14,7 +14,6 @@ pub struct SyncEngine {
     /// When true, never supplemental-trial-decrypt empty OMR / inter-match gaps.
     pub strict_omr: bool,
     /// Local compact-block cache (beside wallet DB). Optional for tests.
-    pub block_cache: Option<BlockCache>,
     /// Route remote lightwalletd traffic through embedded Tor (config `use_tor`).
     pub use_tor: bool,
     /// Configured network name (`mainnet` / `testnet` / `localnet`) when known.
@@ -41,7 +40,6 @@ impl SyncEngine {
         network_byte: u8,
         force_trial: bool,
         strict_omr: bool,
-        block_cache: Option<BlockCache>,
         use_tor: bool,
     ) -> Self {
         Self {
@@ -52,7 +50,6 @@ impl SyncEngine {
             network_byte,
             force_trial,
             strict_omr,
-            block_cache,
             use_tor,
             network_name: None,
         }
@@ -71,11 +68,6 @@ impl SyncEngine {
 
         let info = client.get_light_info().await?;
         let tip_stale = tip_poll_is_stale(info.tip_fetched_unix);
-        crate::wallet::check_directory_attest_pin(
-            &self.db,
-            &self.server_url,
-            &info.directory_attest_pubkey,
-        )?;
         if let Some(ref net) = self.network_name {
             ensure_chain_matches_network_name(&info.chain_name, net)?;
         } else {
@@ -220,6 +212,7 @@ impl SyncEngine {
         // Matching heights for sparse UnifOMR only. Default sync never dials
         // UnifOMR (server builds ship without `unifomr`); go straight to
         // padded GetCompactOutputBodies trial decrypt.
+        let mut detection: Option<OmrDetection> = None;
         let matching_heights: Vec<u32> = if !self.strict_omr || self.force_trial {
             if self.force_trial {
                 tracing::warn!("--force-trial: skipping OMR; full-range trial decrypt");
@@ -230,7 +223,10 @@ impl SyncEngine {
                 .try_omr_detect(&mut client, padded_start, padded_end)
                 .await
             {
-                Ok((heights, covered_end)) => {
+                Ok(found) => {
+                    let heights = found.heights.clone();
+                    let covered_end = found.covered_end;
+                    detection = Some(found);
                     // Server truncated at its DoS cap: clamp the scan cursor to the
                     // covered end so the dropped tail heights are re-requested next
                     // cycle instead of being skipped. Never regress below scan_start
@@ -311,27 +307,20 @@ impl SyncEngine {
             notes_found += self.trial_decrypt_blocks(&in_window)?;
             self.store_contract_records(&mut client, padded_start, padded_end)
                 .await?;
-        } else if !heights_to_fetch.is_empty() {
-            // PIR only for pure OMR match set (privacy); supplements use sparse height RPC.
-            let use_pir_only = heights_to_fetch == matching_heights && !matching_heights.is_empty();
-            let blocks = if use_pir_only {
-                self.fetch_matching_blocks(&mut client, padded_start, padded_end, &heights_to_fetch)
-                    .await?
-            } else {
-                self.fetch_matching_blocks_sparse(&mut client, &heights_to_fetch)
-                    .await?
-            };
+        } else {
+            // Strict UnifOMR: one fixed-shape PIR round per window, whether or
+            // not anything matched, so the traffic does not reveal the result.
+            let detection = detection
+                .as_ref()
+                .ok_or("strict UnifOMR sync has no detection result")?;
+            let blocks = self
+                .fetch_omr_messages(&mut client, padded_start, padded_end, detection)
+                .await?;
             let got: std::collections::HashSet<u32> = blocks.iter().map(|b| b.height).collect();
-            for h in &heights_to_fetch {
-                if !got.contains(h) {
-                    // Supplemental gaps may miss empty heights; only hard-fail for OMR matches.
-                    if matching_heights.contains(h) {
-                        return Err(format!(
-                            "Missing compact block at matching height {h}; tip not advanced"
-                        )
-                        .into());
-                    }
-                }
+            if let Some(h) = heights_to_fetch.iter().find(|h| !got.contains(h)) {
+                return Err(
+                    format!("Missing PIR entry for matching height {h}; tip not advanced").into(),
+                );
             }
             let mut in_window: Vec<_> = blocks
                 .into_iter()
@@ -349,17 +338,6 @@ impl SyncEngine {
             self.store_contract_records(&mut client, padded_start, padded_end)
                 .await?;
             notes_found += self.trial_decrypt_blocks(&in_window)?;
-        } else {
-            let extra: Vec<_> = self
-                .fetch_outputs_by_func(&mut client, padded_start, padded_end, MONEY_FUNC_TOKEN_MINT)
-                .await?
-                .into_iter()
-                .filter(|block| height_in_scan_window(block.height, scan_start, scan_end))
-                .collect();
-            collect_anchors(&extra, &mut window_anchors);
-            notes_found += self.trial_decrypt_blocks(&extra)?;
-            self.store_contract_records(&mut client, padded_start, padded_end)
-                .await?;
         }
 
         // 2) Note commitments → Merkle tree.
@@ -454,11 +432,6 @@ impl SyncEngine {
         if self.force_trial {
             self.set_trial_cursor(scan_end)?;
         }
-        if let Some(cache) = &self.block_cache
-            && let Err(e) = cache.prune_for_sync_height(scan_end)
-        {
-            tracing::warn!("block cache prune failed: {e}");
-        }
 
         Ok(SyncResult {
             blocks_scanned: scan_end - scan_start + 1,
@@ -474,11 +447,6 @@ impl SyncEngine {
         &self,
         rewind_to: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(cache) = &self.block_cache
-            && let Err(e) = cache.delete_above(rewind_to)
-        {
-            tracing::warn!("block cache reorg prune failed: {e}");
-        }
         match self.db.invalidate_above_height(rewind_to) {
             Ok((notes, txs)) => {
                 if notes > 0 || txs > 0 {
@@ -1159,11 +1127,6 @@ impl SyncEngine {
             .with_tor(self.use_tor);
 
         let info = client.get_light_info().await?;
-        crate::wallet::check_directory_attest_pin(
-            &self.db,
-            &self.server_url,
-            &info.directory_attest_pubkey,
-        )?;
         if let Some(ref net) = self.network_name {
             ensure_chain_matches_network_name(&info.chain_name, net)?;
         } else {
@@ -1404,66 +1367,6 @@ impl SyncEngine {
         Ok(notes_spent)
     }
 
-    /// Fetch compact blocks for OMR-matched heights **without revealing which
-    /// heights matched**.
-    ///
-    /// Privacy contract: the server already learned the padded window
-    /// `[window_start, window_end]` from the digest request, but must never
-    /// learn the exact match set. We therefore use UnifOMR Round-2 batch PIR
-    /// when available, and on any PIR failure fall back to streaming the
-    /// **entire padded window** (`GetBlockRange`) — which leaks nothing beyond
-    /// the window — rather than a sparse per-height fetch of the matches.
-    pub(super) async fn fetch_matching_blocks(
-        &self,
-        client: &mut LightwalletClient,
-        window_start: u32,
-        window_end: u32,
-        matching_heights: &[u32],
-    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        let caps = client.get_omr_capabilities().await?;
-        if !self.force_trial
-            && caps.enabled
-            && caps.scheme == darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME
-        {
-            let mut last_err: Option<String> = None;
-            for attempt in 1..=3 {
-                match self
-                    .fetch_matching_blocks_pir(client, window_start, window_end, matching_heights)
-                    .await
-                {
-                    Ok(blocks) => {
-                        tracing::debug!(
-                            "UnifOMR Round 2: retrieved {} compact blocks via batch PIR",
-                            blocks.len()
-                        );
-                        return Ok(blocks);
-                    }
-                    Err(e) => {
-                        last_err = Some(redact_sync_error(&e.to_string()));
-                        if attempt < 3 {
-                            tracing::warn!(
-                                "UnifOMR Round 2 PIR attempt {attempt}/3 failed ({}); retrying",
-                                last_err.as_deref().unwrap_or("error")
-                            );
-                            jittered_sleep(1).await;
-                        }
-                    }
-                }
-            }
-            tracing::warn!(
-                "UnifOMR Round 2 PIR failed ({}); falling back to full-window range fetch \
-                 (privacy-preserving — does not reveal matched heights)",
-                last_err.unwrap_or_else(|| "error".into())
-            );
-        }
-
-        // Privacy-preserving fallback: the padded window, never the match set.
-        // Prefer compact output bodies; GetBlockRange covers servers that do
-        // not implement that RPC yet. The range stays padded either way.
-        self.fetch_padded_window_blocks(client, window_start, window_end, window_end)
-            .await
-    }
-
     /// Stream every compact block in `[window_start, window_end]` (the padded
     /// digest window). Reveals only the window — never the OMR match set.
     pub(super) async fn fetch_window_range(
@@ -1481,196 +1384,41 @@ impl SyncEngine {
         Ok(blocks)
     }
 
-    pub(super) async fn fetch_matching_blocks_sparse(
-        &self,
-        client: &mut LightwalletClient,
-        matching_heights: &[u32],
-    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        use prost::Message;
-
-        let mut out = Vec::with_capacity(matching_heights.len());
-        let mut misses = Vec::new();
-
-        for &h in matching_heights {
-            if let Some(cache) = &self.block_cache
-                && let Ok(Some(data)) = cache.get_block(h)
-            {
-                match crate::client::proto::CompactBlock::decode(data.as_slice()) {
-                    Ok(block) => {
-                        out.push(block);
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!("cached compact block {h} decode failed: {e}");
-                    }
-                }
-            }
-            misses.push(h);
-        }
-
-        for chunk in misses.chunks(512) {
-            jittered_sleep(1).await;
-            let blocks = client.get_compact_blocks_at_heights(chunk).await?;
-            if let Some(cache) = &self.block_cache {
-                for block in &blocks {
-                    let data = block.encode_to_vec();
-                    if let Err(e) = cache.insert_block(block.height, &data) {
-                        tracing::debug!("block cache insert {} failed: {e}", block.height);
-                    }
-                }
-            }
-            out.extend(blocks);
-        }
-
-        // Preserve height order for callers that walk chronologically.
-        out.sort_by_key(|b| b.height);
-        Ok(out)
-    }
-
-    /// UnifOMR Round 2: multi-hot BFV PIR over compact-block limbs in the padded window.
-    pub(super) async fn fetch_matching_blocks_pir(
+    /// UnifOMR Round 2: fetch the matched messages with fixed-shape PIR.
+    /// Always one request of `PIR_MESSAGE_LIMBS` limbs (an all-zero
+    /// selection when nothing matched), returned as partial compact blocks
+    /// holding only the selected outputs. A window with no clue-carrying
+    /// outputs (public) skips the round.
+    pub(super) async fn fetch_omr_messages(
         &self,
         client: &mut LightwalletClient,
         window_start: u32,
         window_end: u32,
-        matching_heights: &[u32],
+        detection: &OmrDetection,
     ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        let wallet_secret = self
+        if detection.message_count == 0 {
+            return Ok(Vec::new());
+        }
+        let secret: [u8; 32] = self
             .secret_keys
             .first()
             .and_then(|s| s.get(..32))
+            .and_then(|s| s.try_into().ok())
             .ok_or("No wallet secret available for PIR")?;
-        let mut secret_arr = [0u8; 32];
-        secret_arr.copy_from_slice(wallet_secret);
-
-        let pir_seed =
-            darkfi_lightwalletd::pir_server::derive_pir_seed(&secret_arr, self.network_byte)?;
-        let pir = darkfi_lightwalletd::pir_server::BatchPirClient::from_seed(pir_seed)?;
-
-        let window_size = (window_end - window_start + 1) as usize;
-        let indices: Vec<usize> = matching_heights
-            .iter()
-            .map(|h| (*h - window_start) as usize)
-            .collect();
-        for &idx in &indices {
-            if idx >= window_size {
-                return Err(format!("PIR index {idx} outside window {window_size}").into());
-            }
-        }
-
-        let queries = pir.generate_sealpir_queries(&indices, window_size)?;
-        let len_resp = client
-            .fetch_pir_batch(queries.clone(), window_start, window_end, 0)
+        let pir =
+            darkfi_lightwalletd::unifomr::BatchPirClient::from_wallet(&secret, self.network_byte)?;
+        let queries = pir.message_queries(&detection.slots, detection.message_count)?;
+        let responses = client
+            .fetch_pir_messages(queries, window_start, window_end)
             .await?;
-        let len_slots = pir.decrypt_sealpir_stripes(&len_resp.payload_ciphertexts, window_size)?;
-        let mut len_col = vec![0u64; window_size];
-        for &idx in &indices {
-            len_col[idx] = len_slots.get(idx).copied().unwrap_or(0);
-        }
-
-        let mut max_need = 0usize;
-        for &idx in &indices {
-            if let Some(n) = darkfi_lightwalletd::pir_server::pir_payload_limb_count(len_col[idx]) {
-                max_need = max_need.max(n);
-            }
-        }
-        if max_need == 0 {
-            return Err("PIR returned empty payloads for all matching heights".into());
-        }
-        let total_limbs = darkfi_lightwalletd::pir_server::padded_limb_count(max_need);
-        let mut limb_cols = Vec::with_capacity(total_limbs);
-        limb_cols.push(len_col);
-
-        if total_limbs > 1 {
-            let body_count = (total_limbs - 1) as u32;
-            match client
-                .fetch_pir_batch_stream(queries.clone(), window_start, window_end, 1, body_count)
-                .await?
-            {
-                Ok(mut stream) => {
-                    while let Some(chunk) = stream.next().await {
-                        let chunk = chunk?;
-                        if limb_cols.len() >= total_limbs {
-                            return Err(format!(
-                                "FetchPirBatchStream exceeded requested {total_limbs} limbs"
-                            )
-                            .into());
-                        }
-                        let expected_idx = limb_cols.len() as u32;
-                        if chunk.limb_index != expected_idx {
-                            return Err(format!(
-                                "FetchPirBatchStream out-of-order limb {} (expected {expected_idx})",
-                                chunk.limb_index
-                            )
-                            .into());
-                        }
-                        let slots =
-                            pir.decrypt_sealpir_stripes(&chunk.payload_ciphertexts, window_size)?;
-                        let mut col = vec![0u64; window_size];
-                        for &idx in &indices {
-                            col[idx] = slots.get(idx).copied().unwrap_or(0);
-                        }
-                        limb_cols.push(col);
-                    }
-                    if limb_cols.len() != total_limbs {
-                        return Err(format!(
-                            "FetchPirBatchStream truncated: {} of {total_limbs} limbs",
-                            limb_cols.len()
-                        )
-                        .into());
-                    }
-                }
-                Err(status) if status.code() == tonic::Code::Unimplemented => {
-                    for limb_index in 1..total_limbs {
-                        let resp = client
-                            .fetch_pir_batch(
-                                queries.clone(),
-                                window_start,
-                                window_end,
-                                limb_index as u32,
-                            )
-                            .await?;
-                        let slots =
-                            pir.decrypt_sealpir_stripes(&resp.payload_ciphertexts, window_size)?;
-                        let mut col = vec![0u64; window_size];
-                        for &idx in &indices {
-                            col[idx] = slots.get(idx).copied().unwrap_or(0);
-                        }
-                        limb_cols.push(col);
-                    }
-                }
-                Err(status) => return Err(status.into()),
-            }
-        }
-
-        let payloads = darkfi_lightwalletd::pir_server::assemble_payloads(&indices, &limb_cols);
-        let mut blocks = Vec::with_capacity(payloads.len());
-        for (payload, &height) in payloads.iter().zip(matching_heights.iter()) {
-            if payload.is_empty() {
-                return Err(format!("PIR returned empty payload for height {height}").into());
-            }
-            use prost::Message;
-            let block = crate::client::proto::CompactBlock::decode(payload.as_slice())
-                .map_err(|e| format!("PIR protobuf decode at {height}: {e}"))?;
-            if block.height != height {
-                return Err(format!(
-                    "PIR height mismatch: expected {height}, got {}",
-                    block.height
-                )
-                .into());
-            }
-            blocks.push(block);
-        }
-        if let Some(cache) = &self.block_cache {
-            use prost::Message;
-            for block in &blocks {
-                let data = block.encode_to_vec();
-                if let Err(e) = cache.insert_block(block.height, &data) {
-                    tracing::debug!("block cache insert {} failed: {e}", block.height);
-                }
-            }
-        }
-        Ok(blocks)
+        let messages = pir
+            .decode_messages(&responses, &detection.slots, detection.message_count)
+            .map_err(|e| format!("UnifOMR Round 2: {e}; run `moonshine sync --force-trial`"))?;
+        tracing::debug!(
+            "UnifOMR Round 2: {} pertinent outputs via fixed-shape PIR",
+            messages.len()
+        );
+        Ok(blocks_from_pir_messages(&messages))
     }
 
     pub(super) async fn fetch_outputs_by_func(
@@ -1769,14 +1517,6 @@ impl SyncEngine {
         let mut notes_found = 0u32;
         for (block_pos, block) in blocks.iter().enumerate() {
             notes_found += self.trial_decrypt_block(block_pos, block, &hits)?;
-            if let Some(cache) = &self.block_cache
-                && let Err(e) = cache.delete_height(block.height)
-            {
-                tracing::warn!(
-                    "failed to delete processed compact block {}: {e}",
-                    block.height
-                );
-            }
         }
         Ok(notes_found)
     }
@@ -1942,16 +1682,16 @@ impl SyncEngine {
 
     /// Attempt UnifOMR detection via the server (scheme 0x05 only).
     ///
-    /// Returns `(matching_heights, covered_end)`. `covered_end` is `Some(h)` when
-    /// the server truncated the digest at its DoS cap (`complete == false`) and
-    /// only covered heights up to `h`; the caller must clamp its scan window to
-    /// `h` so the dropped tail is re-requested next cycle. `None` ⇒ full coverage.
+    /// `covered_end` is `Some(h)` when the server truncated the digest at its
+    /// DoS cap (`complete == false`) and only covered heights up to `h`; the
+    /// caller must clamp its scan window to `h` so the dropped tail is
+    /// re-requested next cycle.
     pub(super) async fn try_omr_detect(
         &self,
         client: &mut LightwalletClient,
         start: u32,
         end: u32,
-    ) -> Result<(Vec<u32>, Option<u32>), Box<dyn std::error::Error>> {
+    ) -> Result<OmrDetection, Box<dyn std::error::Error>> {
         let caps = client.get_omr_capabilities().await?;
         if !caps.enabled {
             return Err(format!(
@@ -1988,127 +1728,84 @@ impl SyncEngine {
             .into());
         }
 
-        let net = self.network_byte;
-        // Server cap on the sum of detection_keys lengths per request
-        // (lightwalletd MAX_DETECTION_KEYS_TOTAL_BYTES = 80 MiB). One Param2 v2
-        // det-key is ~30.03 MiB (D=4096, n=1024, single 60-bit Q_0).
-        const SERVER_DETECTION_KEYS_TOTAL_BUDGET: usize = 80 * 1024 * 1024;
-
-        let mut clients = Vec::new();
-        let mut detection_keys = Vec::new();
         // The registered clue key is derived from the first wallet secret
-        // (`Wallet::wallet_secret_bytes`). Detection keys from other
-        // sub-address secrets never match that clue and only upload ~30 MiB
-        // of ciphertext the server can ignore.
-        for sk in self.secret_keys.iter().take(1) {
-            let Some(bytes) = sk.get(..32) else {
-                continue;
-            };
-            let mut secret_arr = [0u8; 32];
-            secret_arr.copy_from_slice(bytes);
-            let client_crypto =
-                darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(&secret_arr, net)?;
-            // Detection keys are ~30.03 MiB (UnifOMR v2 Param2); any previously
-            // built key stays valid (randomness is per-build; the decryption key
-            // is derived from the wallet secret). Cache built keys in the local
-            // block cache DB, keyed by a domain-separated hash of the wallet
-            // secret + network + param version, so repeat `moonshine sync` runs
-            // skip the rebuild.
+        // (`Wallet::wallet_secret_bytes`); other sub-address secrets never
+        // match it, so one detection key covers the wallet.
+        let secret: [u8; 32] = self
+            .secret_keys
+            .first()
+            .and_then(|s| s.get(..32))
+            .and_then(|s| s.try_into().ok())
+            .ok_or("No wallet secret available for OMR digest decode")?;
+        let clients = vec![darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(
+            &secret,
+            self.network_byte,
+        )?];
+
+        let digest = self
+            .pooled_unif_omr_digest(client, &clients, start, end)
+            .await?;
+        let slot_heights = darkfi_lightwalletd::unifomr::unpack_slot_heights(&digest.slot_heights)?;
+        // Truncated at a whole-height boundary: the covered end is the highest
+        // mapped height.
+        let covered_end = if digest.complete {
+            None
+        } else {
+            let end_h = slot_heights.iter().max().copied().ok_or(
+                "UnifOMR digest truncated with empty slot_heights; refusing to skip the uncovered tail",
+            )?;
+            tracing::warn!(
+                "UnifOMR digest truncated at DoS cap: covered up to height {end_h} \
+                 (requested [{start}, {end}]); scan window will be clamped"
+            );
+            Some(end_h)
+        };
+        let slots = decrypt_unif_omr_slots(&clients, &digest.encrypted_digest, slot_heights.len())?;
+        let mut heights: Vec<u32> = slots.iter().map(|&i| slot_heights[i]).collect();
+        heights.sort_unstable();
+        heights.dedup();
+        tracing::debug!(
+            "UnifOMR Round 1: {} matching heights in [{start}, {end}]",
+            heights.len()
+        );
+        Ok(OmrDetection {
+            heights,
+            slots,
+            message_count: slot_heights.len(),
+            covered_end,
+        })
+    }
+
+    /// Detection keys for `clients`, cached in the wallet DB: a key is ~30 MiB
+    /// and slow to build, and any previously built key stays valid (its
+    /// randomness is per build; the decryption key comes from the wallet
+    /// secret). Only needed when the server has no live handle for us.
+    fn detection_keys(
+        &self,
+        clients: &[darkfi_lightwalletd::unifomr::UnifOmrClient],
+    ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let net = self.network_byte;
+        let mut keys = Vec::with_capacity(clients.len());
+        for (client_crypto, secret) in clients.iter().zip(&self.secret_keys) {
             let cache_id = {
-                let mut h = blake3::Hasher::new_derive_key("moonshine detkey-cache v1 param2");
-                h.update(&secret_arr);
+                let mut h = blake3::Hasher::new_derive_key("moonshine detkey-cache v2 param2");
+                h.update(secret.get(..32).ok_or("wallet secret too short")?);
                 h.update(&[net]);
                 h.finalize().as_bytes().to_vec()
             };
-            let cached = self
-                .block_cache
-                .as_ref()
-                .and_then(|c| c.get_detection_key(&cache_id).ok().flatten());
-            let det_key = match cached {
+            let key = match self.db.get_detection_key(&cache_id)? {
                 Some(k) => k,
                 None => {
                     let k = client_crypto.build_detection_key(net)?;
-                    if let Some(c) = self.block_cache.as_ref()
-                        && let Err(e) = c.put_detection_key(&cache_id, &k)
-                    {
+                    if let Err(e) = self.db.put_detection_key(&cache_id, &k) {
                         tracing::debug!("detection key cache write failed: {e}");
                     }
                     k
                 }
             };
-            detection_keys.push(det_key);
-            clients.push(client_crypto);
+            keys.push(key);
         }
-        if detection_keys.is_empty() {
-            return Err("No wallet secret available for OMR digest decode".into());
-        }
-
-        let total_keys = clients.len();
-        let mut heights: Vec<u32> = Vec::new();
-        // Lowest covered-end across chunks whose digest was truncated at the DoS
-        // cap (all chunks share the same block range, so their coverage agrees).
-        let mut covered_end: Option<u32> = None;
-        let mut chunk_keys: Vec<Vec<u8>> = Vec::new();
-        let mut chunk_clients = Vec::new();
-        let mut chunk_bytes = 0usize;
-        let mut pairs = clients.into_iter().zip(detection_keys).peekable();
-        while let Some((client_crypto, det_key)) = pairs.next() {
-            chunk_bytes += det_key.len();
-            chunk_keys.push(det_key);
-            chunk_clients.push(client_crypto);
-            let flush = match pairs.peek() {
-                Some((_, next_key)) => {
-                    chunk_bytes + next_key.len() > SERVER_DETECTION_KEYS_TOTAL_BUDGET
-                }
-                None => true,
-            };
-            if flush {
-                let digest = self
-                    .pooled_unif_omr_digest(
-                        client,
-                        &chunk_clients,
-                        std::mem::take(&mut chunk_keys),
-                        start,
-                        end,
-                    )
-                    .await?;
-                let slot_heights =
-                    darkfi_lightwalletd::unifomr::unpack_slot_heights(&digest.slot_heights)?;
-                if !digest.complete {
-                    // Truncated at a whole-height boundary: the covered end is the
-                    // highest mapped height. Track the minimum across chunks.
-                    if let Some(&end_h) = slot_heights.iter().max() {
-                        covered_end = Some(covered_end.map_or(end_h, |c: u32| c.min(end_h)));
-                    } else {
-                        return Err("UnifOMR digest truncated with empty slot_heights; \
-                             refusing to skip the uncovered tail"
-                            .into());
-                    }
-                }
-                let chunk_heights = decrypt_unif_omr_heights(
-                    &chunk_clients,
-                    &digest.encrypted_digest,
-                    &slot_heights,
-                )?;
-                heights.extend(chunk_heights);
-                chunk_clients.clear();
-                chunk_bytes = 0;
-            }
-        }
-        heights.sort_unstable();
-        heights.dedup();
-        if let Some(c) = covered_end {
-            tracing::warn!(
-                "UnifOMR digest truncated at DoS cap: covered up to height {c} \
-                 (requested [{start}, {end}]); scan window will be clamped"
-            );
-        }
-        tracing::debug!(
-            "UnifOMR Round 1: {} matching heights in [{start}, {end}] ({} detection keys)",
-            heights.len(),
-            total_keys
-        );
-        Ok((heights, covered_end))
+        Ok(keys)
     }
 
     /// Trial-decrypt download for one padded window.
@@ -2128,77 +1825,73 @@ impl SyncEngine {
         Ok(compact_blocks_from_output_bodies(bodies))
     }
 
-    /// Register the detection key once per process, then ask for a pooled digest.
-    /// `NOT_FOUND` drops the handle, builds a fresh key, and registers again.
-    /// The handle is never logged.
+    /// Digest from the server's detection-key pool. The handle is kept in the
+    /// wallet DB, so a later `moonshine sync` reuses it instead of uploading a
+    /// ~30 MiB key again. A missing or expired handle registers the key (built
+    /// or loaded only then); `NOT_FOUND` drops the stored handle and registers
+    /// a freshly built key once. The handle is never logged.
     pub(super) async fn pooled_unif_omr_digest(
         &self,
         client: &mut LightwalletClient,
         omr_clients: &[darkfi_lightwalletd::unifomr::UnifOmrClient],
-        detection_keys: Vec<Vec<u8>>,
         start: u32,
         end: u32,
     ) -> Result<crate::client::proto::OmrDigestResponse, Box<dyn std::error::Error>> {
-        match self
-            .digest_from_pool_or_register(client, &detection_keys, start, end)
-            .await
-        {
-            Ok(digest) => Ok(digest),
-            Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                clear_detection_pool();
-                let fresh = rebuild_detection_keys(omr_clients, self.network_byte)?;
-                self.digest_from_pool_or_register(client, &fresh, start, end)
-                    .await
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(super) async fn digest_from_pool_or_register(
-        &self,
-        client: &mut LightwalletClient,
-        detection_keys: &[Vec<u8>],
-        start: u32,
-        end: u32,
-    ) -> Result<crate::client::proto::OmrDigestResponse, Box<dyn std::error::Error>> {
-        if let Some(handle) = detection_pool_handle(&self.server_url, self.network_byte) {
+        let server = self.server_url.as_str();
+        let net = self.network_byte;
+        if let Some(handle) = detection_pool_handle(&self.db, server, net) {
             match client
                 .get_unif_omr_digest_from_pool(&handle, start, end)
                 .await
             {
                 Ok(digest) => return Ok(digest),
                 Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                    clear_detection_pool();
-                    return Err(e);
+                    clear_detection_pool(&self.db, server, net);
                 }
                 Err(e) => return Err(e),
             }
         }
-        match client.register_detection_key(detection_keys.to_vec()).await {
-            Ok(registered) => {
-                let handle = registered.handle;
-                if handle.is_empty() {
-                    return Err("RegisterDetectionKey returned an empty handle".into());
-                }
-                store_detection_pool(
-                    &self.server_url,
-                    self.network_byte,
-                    handle.clone(),
-                    registered.expires_unix,
-                );
-                match client
-                    .get_unif_omr_digest_from_pool(&handle, start, end)
-                    .await
-                {
-                    Ok(digest) => Ok(digest),
-                    Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                        clear_detection_pool();
-                        Err(e)
-                    }
-                    Err(e) => Err(e),
-                }
+        let keys = match self
+            .register_and_digest(client, self.detection_keys(omr_clients)?, start, end)
+            .await
+        {
+            Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
+                rebuild_detection_keys(omr_clients, net)?
             }
-            Err(e) => Err(e),
+            other => return other,
+        };
+        self.register_and_digest(client, keys, start, end).await
+    }
+
+    async fn register_and_digest(
+        &self,
+        client: &mut LightwalletClient,
+        detection_keys: Vec<Vec<u8>>,
+        start: u32,
+        end: u32,
+    ) -> Result<crate::client::proto::OmrDigestResponse, Box<dyn std::error::Error>> {
+        let server = self.server_url.as_str();
+        let net = self.network_byte;
+        let registered = client.register_detection_key(detection_keys).await?;
+        if registered.handle.is_empty() {
+            return Err("RegisterDetectionKey returned an empty handle".into());
+        }
+        store_detection_pool(
+            &self.db,
+            server,
+            net,
+            &registered.handle,
+            registered.expires_unix,
+        );
+        match client
+            .get_unif_omr_digest_from_pool(&registered.handle, start, end)
+            .await
+        {
+            Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
+                clear_detection_pool(&self.db, server, net);
+                Err(e)
+            }
+            other => other,
         }
     }
 }

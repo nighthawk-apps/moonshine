@@ -70,17 +70,70 @@ impl WalletDb {
     // Wallet Metadata
     // =========================================================================
 
-    /// Get or create a dedicated random 32-byte key for the companion `BlockCache`
-    /// stored wrapped under `wrap_key` inside `wallet_meta`.
-    pub fn block_cache_key(&self) -> SqlResult<[u8; 32]> {
-        if let Some(existing) = self.get_wrapped_meta("block_cache_key")?
-            && let Ok(key) = <[u8; 32]>::try_from(existing.as_slice())
-        {
-            return Ok(key);
+    /// A cached UnifOMR detection key (~30 MiB), by cache id.
+    pub fn get_detection_key(&self, key_id: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT det_key FROM detection_keys WHERE key_id = ?1",
+                params![key_id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+    }
+
+    /// Cache a built detection key (BFV ciphertexts; it is uploaded to the
+    /// server anyway, so it is not wrapped).
+    pub fn put_detection_key(&self, key_id: &[u8], det_key: &[u8]) -> SqlResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO detection_keys (key_id, det_key) VALUES (?1, ?2)",
+            params![key_id, det_key],
+        )?;
+        Ok(())
+    }
+
+    fn omr_pool_meta_key(server_url: &str, network: u8) -> String {
+        format!(
+            "omr_pool_handle:{network}:{}",
+            server_url.trim().trim_end_matches('/')
+        )
+    }
+
+    /// The stored detection-key pool handle and its expiry for a server.
+    pub fn omr_pool_handle(
+        &self,
+        server_url: &str,
+        network: u8,
+    ) -> SqlResult<Option<(Vec<u8>, u64)>> {
+        let Some(stored) = self.get_wrapped_meta(&Self::omr_pool_meta_key(server_url, network))?
+        else {
+            return Ok(None);
+        };
+        if stored.len() <= 8 {
+            return Ok(None);
         }
-        let key = crate::secret_wrap::random_wrap_key();
-        self.set_wrapped_meta("block_cache_key", &*key)?;
-        Ok(*key)
+        let expires = u64::from_le_bytes(stored[..8].try_into().expect("8 bytes"));
+        Ok(Some((stored[8..].to_vec(), expires)))
+    }
+
+    /// Store a pool handle (a bearer credential, so wrapped at rest).
+    pub fn set_omr_pool_handle(
+        &self,
+        server_url: &str,
+        network: u8,
+        handle: &[u8],
+        expires_unix: u64,
+    ) -> SqlResult<()> {
+        let mut value = expires_unix.to_le_bytes().to_vec();
+        value.extend_from_slice(handle);
+        self.set_wrapped_meta(&Self::omr_pool_meta_key(server_url, network), &value)
+    }
+
+    pub fn clear_omr_pool_handle(&self, server_url: &str, network: u8) -> SqlResult<()> {
+        self.delete_meta(&Self::omr_pool_meta_key(server_url, network))
     }
 
     /// Atomically persist `tree_state`, `tree_applied_height`, and `merkle_from_genesis`

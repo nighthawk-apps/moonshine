@@ -29,9 +29,9 @@ use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
 type LwdService = Channel;
 
-/// Moonshine's lightwallet proto. Major mismatches are fatal: a 1.x server
-/// cannot parse RegisterDetectionKey, pooled digests, or ChainTip.prev_hash.
-pub const CLIENT_PROTO_VERSION: &str = "2.2.0";
+/// Moonshine's lightwallet proto. Major mismatches are fatal: 3.x has the
+/// bucketed clue-key directory and fixed-shape message PIR.
+pub const CLIENT_PROTO_VERSION: &str = "3.0.0";
 
 /// True when the server version is missing or its major differs from this wallet.
 pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
@@ -109,8 +109,7 @@ pub fn host_is_loopback(server_url: &str) -> bool {
 }
 
 /// Chunk detection-key bytes the way `RegisterDetectionKey` expects. The
-/// header's height fields stay zero: the scan range travels later on
-/// `PoolDigestRequest`.
+/// scan range travels later on `PoolDigestRequest`.
 fn detection_key_chunks(
     detection_keys: Vec<Vec<u8>>,
 ) -> impl futures::Stream<Item = proto::DetectionKeyChunk> {
@@ -118,8 +117,6 @@ fn detection_key_chunks(
     let num_keys = detection_keys.len() as u32;
     async_stream::stream! {
         yield proto::DetectionKeyChunk {
-            start_height: 0,
-            end_height: 0,
             num_keys,
             data: vec![],
             key_done: false,
@@ -133,8 +130,6 @@ fn detection_key_chunks(
                 offset = end_offset;
                 let is_last = offset == key.len();
                 yield proto::DetectionKeyChunk {
-                    start_height: 0,
-                    end_height: 0,
                     num_keys: 0,
                     data: chunk_data,
                     key_done: is_last,
@@ -142,8 +137,6 @@ fn detection_key_chunks(
             }
             if key.is_empty() {
                 yield proto::DetectionKeyChunk {
-                    start_height: 0,
-                    end_height: 0,
                     num_keys: 0,
                     data: vec![],
                     key_done: true,
@@ -607,39 +600,6 @@ impl LightwalletClient {
         Ok(response.into_inner())
     }
 
-    /// Sparse fetch: compact blocks at specific heights via
-    /// `GetCompactBlocksAtHeights` (heights are sorted and de-duplicated).
-    pub async fn get_compact_blocks_at_heights(
-        &mut self,
-        heights: &[u32],
-    ) -> Result<Vec<proto::CompactBlock>, Box<dyn Error>> {
-        if heights.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut client = self.rpc().await?;
-
-        let mut unique: Vec<u32> = heights.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-
-        match client
-            .get_compact_blocks_at_heights(proto::HeightList {
-                heights: unique.clone(),
-            })
-            .await
-        {
-            Ok(response) => {
-                let mut stream = response.into_inner();
-                let mut blocks = Vec::new();
-                while let Some(block) = futures::StreamExt::next(&mut stream).await {
-                    blocks.push(block?);
-                }
-                Ok(blocks)
-            }
-            Err(status) => Err(status.into()),
-        }
-    }
-
     /// Stream note commitments for building a local Merkle tree.
     pub async fn get_note_commitments(
         &mut self,
@@ -725,47 +685,39 @@ impl LightwalletClient {
         Ok(response.into_inner())
     }
 
-    /// UnifOMR Round 2: batch PIR over compact-block limbs.
-    pub async fn fetch_pir_batch(
+    /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
+    /// Returns every limb's stripe responses (`[limb][stripe]`), always
+    /// `PIR_MESSAGE_LIMBS` of them, in order.
+    pub async fn fetch_pir_messages(
         &mut self,
         query_ciphertexts: Vec<Vec<u8>>,
         start: u32,
         end: u32,
-        limb_index: u32,
-    ) -> Result<proto::BatchPirResponse, Box<dyn Error>> {
+    ) -> Result<Vec<Vec<Vec<u8>>>, Box<dyn Error>> {
         let mut client = self.rpc().await?;
-        let req = proto::BatchPirRequest {
-            query_ciphertexts,
-            start_height: start,
-            end_height: end,
-            limb_index,
-            limb_count: 1,
-        };
-        let response = client.fetch_pir_batch(req).await?;
-        Ok(response.into_inner())
-    }
-
-    /// UnifOMR Round 2 streaming PIR: evaluate `[limb_index .. limb_index + limb_count)`.
-    pub async fn fetch_pir_batch_stream(
-        &mut self,
-        query_ciphertexts: Vec<Vec<u8>>,
-        start: u32,
-        end: u32,
-        limb_index: u32,
-        limb_count: u32,
-    ) -> Result<Result<tonic::Streaming<proto::BatchPirChunk>, tonic::Status>, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        let req = proto::BatchPirRequest {
-            query_ciphertexts,
-            start_height: start,
-            end_height: end,
-            limb_index,
-            limb_count,
-        };
-        match client.fetch_pir_batch_stream(req).await {
-            Ok(resp) => Ok(Ok(resp.into_inner())),
-            Err(status) => Ok(Err(status)),
+        let mut stream = client
+            .fetch_pir_messages(proto::PirMessagesRequest {
+                start_height: start,
+                end_height: end,
+                query_ciphertexts,
+            })
+            .await?
+            .into_inner();
+        let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
+        let mut responses = Vec::with_capacity(limbs);
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            let chunk = chunk?;
+            if chunk.limb_index as usize != responses.len() || responses.len() >= limbs {
+                return Err(format!(
+                    "FetchPirMessages sent limb {} out of order (have {})",
+                    chunk.limb_index,
+                    responses.len()
+                )
+                .into());
+            }
+            responses.push(chunk.payload_ciphertexts);
         }
+        Ok(responses)
     }
 
     /// Stream compact output bodies for a padded block range (trial decrypt / PIR fallback).
@@ -845,16 +797,23 @@ impl LightwalletClient {
         Ok(())
     }
 
-    /// Look up a recipient's UnifOMR clue public key.
-    pub async fn get_clue_public_key(
+    /// A recipient's clue-key registration, fetched privately: the server
+    /// sees only the recipient's directory bucket. `None` when unregistered.
+    /// The caller verifies the entry's ownership proof.
+    pub async fn lookup_clue_key(
         &mut self,
-        payment_pubkey: Vec<u8>,
-    ) -> Result<proto::CluePublicKey, Box<dyn Error>> {
+        payment_pubkey: &[u8; 32],
+    ) -> Result<Option<proto::ClueKeyEntry>, Box<dyn Error>> {
         let mut client = self.rpc().await?;
+        let bucket = darkfi_lightwalletd::clue_ownership::clue_key_bucket(payment_pubkey);
         let response = client
-            .get_clue_public_key(proto::PaymentPubkey { payment_pubkey })
-            .await?;
-        Ok(response.into_inner())
+            .get_clue_key_bucket(proto::ClueKeyBucketRequest { bucket })
+            .await?
+            .into_inner();
+        Ok(response
+            .entries
+            .into_iter()
+            .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
     }
 }
 
@@ -864,12 +823,12 @@ mod tests {
 
     #[test]
     fn proto_version_major_lockstep() {
-        assert!(!proto_major_mismatch("2.0.0", CLIENT_PROTO_VERSION));
-        assert!(!proto_major_mismatch("2.1.4", CLIENT_PROTO_VERSION));
+        assert!(!proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
+        assert!(!proto_major_mismatch("3.1.4", CLIENT_PROTO_VERSION));
         assert!(proto_major_mismatch("", CLIENT_PROTO_VERSION));
-        assert!(proto_major_mismatch("1.0.0", CLIENT_PROTO_VERSION));
-        assert!(proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
-        assert_eq!(CLIENT_PROTO_VERSION, "2.2.0");
+        assert!(proto_major_mismatch("2.2.0", CLIENT_PROTO_VERSION));
+        assert!(proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
+        assert_eq!(CLIENT_PROTO_VERSION, "3.0.0");
     }
 
     #[test]
