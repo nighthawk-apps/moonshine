@@ -271,7 +271,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         input_total.saturating_sub(amount_atomic)
     };
 
-    // UnifOMR clue from directory PK (GetCluePublicKey → build_omr_clue_from_pk).
+    // UnifOMR clue from the recipient-signed directory entry (GetClueKeyBucket → build_omr_clue_from_pk).
     // `--no-omr` skips the clue so the recipient discovers via trial decrypt.
     let recipient_pk: [u8; 32] = to_bytes
         .as_slice()

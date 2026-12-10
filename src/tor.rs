@@ -24,7 +24,7 @@
 //! certificate pinning on top of the Tor stream keeps server authentication
 //! identical to the direct path.
 //!
-//! Each dial uses [`TorClient::isolated_client`], so sync, `GetCluePublicKey`,
+//! Each dial uses [`TorClient::isolated_client`], so sync, `GetClueKeyBucket`,
 //! and `SendTransaction` (separate `LightwalletClient`s) do not share an exit
 //! circuit. `.onion` addresses are allowed. State and cache live under
 //! `~/.config/moonshine/arti` so later launches reuse directory documents.

@@ -35,7 +35,7 @@
 //! 4. `GetNullifiers(scan_start..scan_end)` — mark spent notes
 //!
 //! Experimental `--unifomr` / `experimental_unifomr` uses sparse UnifOMR +
-//! Batch PIR instead. Tip advances only after commitments + nullifiers for
+//! fixed-shape message PIR instead. Tip advances only after commitments + nullifiers for
 //! the full range succeed (and, in UnifOMR mode, after sparse fetches for
 //! every matching height succeed).
 //!

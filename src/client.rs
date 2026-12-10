@@ -48,7 +48,7 @@ pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
 const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 
 /// gRPC request timeout. Param2 v2 det-key upload (~30 MiB) + server-side FHE
-/// detection + streaming Batch PIR over Tor easily exceed tonic's default.
+/// detection + fixed-shape message PIR over Tor easily exceed tonic's default.
 const GRPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const GRPC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
