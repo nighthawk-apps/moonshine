@@ -1,6 +1,6 @@
 # UnifOMR limits (darkfi-lightwalletd)
 
-**Current product (Android 3.2.10, iOS 3.2.10, desktop 3.2.10, Moonshine 3.2.10, lightwalletd 0.3.21, `blackhawk` 0.4.5):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `2.2.0`). The default lightwalletd binary does not advertise UnifOMR. Android and iOS network privacy defaults to Nym. Moonshine and desktop Tor prefs default on. DarkFi pin `b87318e80`, Arti 0.48.
+**Current product (Android 3.2.10, iOS 3.2.10, desktop 3.2.10, Moonshine 3.2.10, lightwalletd 0.3.21, `blackhawk` 0.4.5):** wallet sync is padded trial decryption. This document describes the experimental `unifomr` server build and the opt-in client flag (`unifomr-v2`, proto `2.2.0`). The default lightwalletd binary does not advertise UnifOMR. Android, iOS, and desktop network privacy defaults to Nym. Moonshine Tor prefs default on. DarkFi pin `b87318e80`, Arti 0.48.
 
 **Active crypto profile:** paper Table-1 **Param2** (ePrint 2026/910) UnifOMR v2:
 discrete Gaussian σ=0.5 errors, single 60-bit `Q_0` seeded raw-NTT det-keys (`~30.03 MiB`), `40 KiB` mod-switched digests, all ℓ=2 plaintext bits
@@ -122,7 +122,7 @@ stream keys in ~1 MiB chunks under the server's 40 MiB per-key / 80 MiB total bu
 | Supplemental trial on empty OMR | — | ✓ | ✓ | ✓ | ✓ |
 | PIR-failure fallback = full padded window (never sparse match-set fetch) | n/a | ✓ | ✓ | ✓ | ✓ |
 | Power-of-2 padded digest windows, tip-clamped (min bucket 1024) | n/a | ✓ | ✓ | ✓ | ✓ |
-| Network privacy | n/a | Tor pref defaults on | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti | Tor pref defaults on |
+| Network privacy | n/a | Tor pref defaults on | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti | Nym by default; Tor is in-process Arti |
 
 Malformed UnifOMR clues are rejected at validation; clients fall back to trial decrypt over the window when OMR returns no matches (including decoy-directory / unregistered receivers).
 
