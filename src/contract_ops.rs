@@ -3,14 +3,14 @@
 use crate::db::WalletDb;
 use darkfi::tx::{ContractCallLeaf, TransactionBuilder};
 use darkfi_deployooor_contract::{
-    client::{deploy_v1::DeployCallBuilder, lock_v1::LockCallBuilder},
     DeployFunction,
+    client::{deploy_v1::DeployCallBuilder, lock_v1::LockCallBuilder},
 };
 use darkfi_sdk::{
-    crypto::{ContractId, Keypair, PublicKey, SecretKey, DEPLOYOOOR_CONTRACT_ID},
+    crypto::{ContractId, DEPLOYOOOR_CONTRACT_ID, Keypair, PublicKey, SecretKey},
     tx::ContractCall,
 };
-use darkfi_serial::{deserialize, serialize, AsyncEncodable};
+use darkfi_serial::{AsyncEncodable, deserialize, serialize};
 use rand_core::OsRng;
 use std::error::Error;
 use std::path::Path;

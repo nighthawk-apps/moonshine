@@ -23,9 +23,9 @@
 //!
 //! Address `secret_key` BLOBs are wrapped at rest with [`crate::secret_wrap`]
 //! (S14) — never stored as raw plaintext. The DB itself is SQLCipher-encrypted
-//! with a passphrase from `MOONSHINE_WALLET_PASS` or `{path}.pass` (0600).
+//! with the passphrase from `MOONSHINE_WALLET_PASS`.
 
-use rusqlite::{params, Connection, Result as SqlResult};
+use rusqlite::{Connection, Result as SqlResult, params};
 use std::path::Path;
 use zeroize::Zeroize;
 
@@ -46,10 +46,12 @@ impl Drop for WalletDb {
 pub type DaoCallRow = (u32, Vec<u8>, u32, Vec<u8>);
 /// `(height, tx_hash, kind, bulla, payload)` from `dao_calls`.
 pub type DaoCallFullRow = (u32, Vec<u8>, u32, Vec<u8>, Vec<u8>);
+/// Unwrapped secret bytes, zeroized on drop.
+pub type Secret = zeroize::Zeroizing<Vec<u8>>;
 /// `(token_id, mint_authority, token_blind, alias, is_frozen, freeze_height)`.
-pub type TokenMintRow = (String, Vec<u8>, Vec<u8>, Option<String>, bool, Option<u32>);
+pub type TokenMintRow = (String, Secret, Secret, Option<String>, bool, Option<u32>);
 /// `(token_id, mint_authority, token_blind, is_frozen)`.
-pub type TokenMintLookup = (String, Vec<u8>, Vec<u8>, bool);
+pub type TokenMintLookup = (String, Secret, Secret, bool);
 /// `(name, bulla, tx_hash)` from `dao_records`.
 pub type DaoRecordRow = (String, Option<String>, Option<String>);
 
@@ -57,6 +59,25 @@ mod queries;
 mod schema;
 #[cfg(test)]
 mod tests;
+
+/// An unspent note with every field needed to spend it, from
+/// [`WalletDb::list_unspent_full`] or [`WalletDb::list_unspent_dao_full`].
+///
+/// Field bytes are as stored; [`crate::coins`] validates and decodes them.
+/// `owner_secret` is already unwrapped and is zeroized on drop.
+pub struct SpendableNote {
+    pub value: i64,
+    pub token_id: String,
+    pub coin_blind: Vec<u8>,
+    pub value_blind: Vec<u8>,
+    pub token_blind: Vec<u8>,
+    /// Always 32 bytes: legacy one-byte hooks are widened on read.
+    pub spend_hook: Vec<u8>,
+    pub user_data: Vec<u8>,
+    pub leaf_position: u32,
+    pub commitment: Vec<u8>,
+    pub owner_secret: Secret,
+}
 
 /// A row from the `transactions` table.
 #[derive(Debug, Clone)]

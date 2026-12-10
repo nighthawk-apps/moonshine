@@ -53,10 +53,7 @@ static TOR: OnceCell<Arc<TorClient<TokioRustlsRuntime>>> = OnceCell::const_new()
 
 /// `~/.config/moonshine/arti`, beside `config.toml`.
 pub fn arti_storage_dir() -> PathBuf {
-    crate::config::Config::config_path()
-        .parent()
-        .map(|dir| dir.join("arti"))
-        .unwrap_or_else(|| PathBuf::from("arti"))
+    crate::config::Config::data_dir().join("arti")
 }
 
 /// Arti refuses state directories that are group- or world-accessible.
@@ -69,11 +66,10 @@ fn restrict_dir(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, perms).map_err(|e| format!("arti dir {}: {e}", path.display()))
 }
 
-fn arti_config() -> Result<TorClientConfig, String> {
-    let base = arti_storage_dir();
+fn arti_config(base: &Path) -> Result<TorClientConfig, String> {
     let state_dir = base.join("state");
     let cache_dir = base.join("cache");
-    restrict_dir(&base)?;
+    restrict_dir(base)?;
     restrict_dir(&state_dir)?;
     restrict_dir(&cache_dir)?;
     let mut builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
@@ -90,10 +86,10 @@ pub async fn tor_client() -> Result<Arc<TorClient<TokioRustlsRuntime>>, String> 
             eprintln!("Bootstrapping embedded Tor (arti) — first run can take up to 30s...");
             // Arti's rustls stack needs one process-wide provider. Wallet TLS
             // pins its own provider per handshake, so this only covers Tor.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = crate::client::ring_provider().install_default();
             let runtime = TokioRustlsRuntime::current()
                 .map_err(|e| format!("Tor runtime init failed: {e}"))?;
-            let config = arti_config()?;
+            let config = arti_config(&arti_storage_dir())?;
             // Arti ≥0.45 returns Arc<TorClient<_>> from create_bootstrapped.
             let client = TorClient::with_runtime(runtime)
                 .config(config)
@@ -128,14 +124,17 @@ mod tests {
 
     #[test]
     fn arti_config_enables_onion_with_persistent_dirs() {
-        let cfg = arti_config().expect("onion-capable Arti config");
-        let _ = cfg;
-        let dir = arti_storage_dir();
+        // A scratch folder, so the test never touches ~/.config/moonshine.
+        let dir = std::env::temp_dir().join(format!("moonshine-arti-test-{}", std::process::id()));
+        arti_config(&dir).expect("onion-capable Arti config");
         assert!(dir.join("state").is_dir());
         assert!(dir.join("cache").is_dir());
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Live check that Arti 0.48 bootstraps and an isolated circuit can dial.
+    /// Live check that Arti 0.49 bootstraps and an isolated circuit can dial.
     #[tokio::test]
     #[ignore = "dials the Tor network"]
     async fn isolated_circuit_dials_through_tor() {

@@ -4,7 +4,7 @@ use super::*;
 pub struct SyncEngine {
     pub db: WalletDb,
     pub server_url: String,
-    pub secret_keys: Vec<Vec<u8>>,
+    pub secret_keys: Vec<crate::db::Secret>,
     /// Hex SHA-256 of leaf cert DER (from config).
     pub tls_pin_sha256: Option<String>,
     /// OMR network byte: mainnet=0x00, else 0x01.
@@ -36,7 +36,7 @@ impl SyncEngine {
     pub fn new(
         db: WalletDb,
         server_url: &str,
-        secret_keys: Vec<Vec<u8>>,
+        secret_keys: Vec<crate::db::Secret>,
         tls_pin_sha256: Option<String>,
         network_byte: u8,
         force_trial: bool,
@@ -114,26 +114,25 @@ impl SyncEngine {
         }
 
         // Same-height and longer-chain reorg detection: verify hash continuity at `last_synced`.
-        if last_synced > 0 {
-            if let Some(ancestor) = self
+        if last_synced > 0
+            && let Some(ancestor) = self
                 .detect_hash_reorg_ancestor(&mut client, last_synced, &tip)
                 .await?
-            {
-                tracing::warn!(
-                    "Chain reorg detected at synced height {} — rewinding to common ancestor {}",
-                    last_synced,
-                    ancestor
-                );
-                self.perform_reorg_rewind(ancestor)?;
-                return Ok(SyncResult {
-                    blocks_scanned: 0,
-                    notes_found: 0,
-                    notes_spent: 0,
-                    tip_height,
-                    tip_stale,
-                    rewound: true,
-                });
-            }
+        {
+            tracing::warn!(
+                "Chain reorg detected at synced height {} — rewinding to common ancestor {}",
+                last_synced,
+                ancestor
+            );
+            self.perform_reorg_rewind(ancestor)?;
+            return Ok(SyncResult {
+                blocks_scanned: 0,
+                notes_found: 0,
+                notes_spent: 0,
+                tip_height,
+                tip_stale,
+                rewound: true,
+            });
         }
 
         // Fresh/birthday/rescanned wallet with no owned notes and no tree yet:
@@ -236,10 +235,10 @@ impl SyncEngine {
                     // covered end so the dropped tail heights are re-requested next
                     // cycle instead of being skipped. Never regress below scan_start
                     // (guarantees forward progress and avoids a u32 underflow).
-                    if let Some(c) = covered_end {
-                        if c < scan_end {
-                            scan_end = c.max(scan_start);
-                        }
+                    if let Some(c) = covered_end
+                        && c < scan_end
+                    {
+                        scan_end = c.max(scan_start);
                     }
                     let filtered: Vec<u32> = heights
                         .into_iter()
@@ -455,10 +454,10 @@ impl SyncEngine {
         if self.force_trial {
             self.set_trial_cursor(scan_end)?;
         }
-        if let Some(cache) = &self.block_cache {
-            if let Err(e) = cache.prune_for_sync_height(scan_end) {
-                tracing::warn!("block cache prune failed: {e}");
-            }
+        if let Some(cache) = &self.block_cache
+            && let Err(e) = cache.prune_for_sync_height(scan_end)
+        {
+            tracing::warn!("block cache prune failed: {e}");
         }
 
         Ok(SyncResult {
@@ -475,10 +474,10 @@ impl SyncEngine {
         &self,
         rewind_to: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(cache) = &self.block_cache {
-            if let Err(e) = cache.delete_above(rewind_to) {
-                tracing::warn!("block cache reorg prune failed: {e}");
-            }
+        if let Some(cache) = &self.block_cache
+            && let Err(e) = cache.delete_above(rewind_to)
+        {
+            tracing::warn!("block cache reorg prune failed: {e}");
         }
         match self.db.invalidate_above_height(rewind_to) {
             Ok((notes, txs)) => {
@@ -701,12 +700,12 @@ impl SyncEngine {
                     continue;
                 };
                 tree.append(node);
-                if owned_commitments.contains(&arr) {
-                    if let Some(pos) = tree.mark() {
-                        let pos_u64: u64 = pos.into();
-                        self.db.update_leaf_position(&arr, pos_u64 as u32).ok();
-                        total_marked += 1;
-                    }
+                if owned_commitments.contains(&arr)
+                    && let Some(pos) = tree.mark()
+                {
+                    let pos_u64: u64 = pos.into();
+                    self.db.update_leaf_position(&arr, pos_u64 as u32).ok();
+                    total_marked += 1;
                 }
             }
         }
@@ -938,15 +937,15 @@ impl SyncEngine {
                 }
             }
             Err(e) if checkpoint_status_falls_back(e.as_ref()) => {
-                if first.block_hash.len() == 32 {
-                    if let Ok(blk) = client.get_block(height).await {
-                        if blk.hash.len() == 32 && blk.hash != first.block_hash {
-                            tracing::warn!(
-                                "checkpoint block_hash mismatch vs GetBlock({height}); replaying commitments"
-                            );
-                            return Ok(None);
-                        }
-                    }
+                if first.block_hash.len() == 32
+                    && let Ok(blk) = client.get_block(height).await
+                    && blk.hash.len() == 32
+                    && blk.hash != first.block_hash
+                {
+                    tracing::warn!(
+                        "checkpoint block_hash mismatch vs GetBlock({height}); replaying commitments"
+                    );
+                    return Ok(None);
                 }
             }
             Err(e) => {
@@ -1101,8 +1100,7 @@ impl SyncEngine {
                         &note.coin_blind,
                         &note.value_blind,
                         &note.token_blind,
-                        note.spend_hook,
-                        &note.spend_hook_bytes,
+                        &note.spend_hook,
                         &note.user_data,
                         &output.coin,
                         sk,
@@ -1367,25 +1365,6 @@ impl SyncEngine {
         Ok((appended, marked, final_tip))
     }
 
-    /// Mark positions of all unspent owned coins in the Merkle tree so that
-    /// `tree.witness(position, depth)` can produce authentication paths for spending.
-    /// Note: primary marking now happens inline in `apply_note_commitments`.
-    /// This method is called as a safety net for coins discovered in the current
-    /// sync batch (which weren't in the DB yet when the tree was built).
-    #[allow(dead_code)]
-    pub(super) fn mark_owned_positions(&self) -> Result<(), Box<dyn std::error::Error>> {
-        // Reload tree and rebuild with marks for newly discovered coins.
-        // We re-run apply_note_commitments conceptually, but since the tree is
-        // already fully built we need to walk it. BridgeTree::mark() only marks
-        // the *current* leaf, so for newly discovered coins we need to rebuild.
-        // For efficiency, we just record that a rescan is needed on next sync.
-        //
-        // For now, we handle this by re-running the note commitment stream on
-        // next sync which will pick up the new DB entries.
-        tracing::info!("mark_owned_positions: new coins discovered, will be marked on next sync");
-        Ok(())
-    }
-
     /// Mark wallet notes spent when their nullifiers appear in `[start, end]`.
     ///
     /// Recomputes `poseidon(secret, coin)` first so rows inserted before that
@@ -1513,16 +1492,16 @@ impl SyncEngine {
         let mut misses = Vec::new();
 
         for &h in matching_heights {
-            if let Some(cache) = &self.block_cache {
-                if let Ok(Some(data)) = cache.get_block(h) {
-                    match crate::client::proto::CompactBlock::decode(data.as_slice()) {
-                        Ok(block) => {
-                            out.push(block);
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::warn!("cached compact block {h} decode failed: {e}");
-                        }
+            if let Some(cache) = &self.block_cache
+                && let Ok(Some(data)) = cache.get_block(h)
+            {
+                match crate::client::proto::CompactBlock::decode(data.as_slice()) {
+                    Ok(block) => {
+                        out.push(block);
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!("cached compact block {h} decode failed: {e}");
                     }
                 }
             }
@@ -1790,13 +1769,13 @@ impl SyncEngine {
         let mut notes_found = 0u32;
         for (block_pos, block) in blocks.iter().enumerate() {
             notes_found += self.trial_decrypt_block(block_pos, block, &hits)?;
-            if let Some(cache) = &self.block_cache {
-                if let Err(e) = cache.delete_height(block.height) {
-                    tracing::warn!(
-                        "failed to delete processed compact block {}: {e}",
-                        block.height
-                    );
-                }
+            if let Some(cache) = &self.block_cache
+                && let Err(e) = cache.delete_height(block.height)
+            {
+                tracing::warn!(
+                    "failed to delete processed compact block {}: {e}",
+                    block.height
+                );
             }
         }
         Ok(notes_found)
@@ -1816,30 +1795,29 @@ impl SyncEngine {
                 .confirm_transaction(&tx_hash_hex, block.height)
                 .unwrap_or(0)
                 > 0
+                && let Ok(Some(row)) = self.db.get_transaction(&tx_hash_hex)
             {
-                if let Ok(Some(row)) = self.db.get_transaction(&tx_hash_hex) {
-                    let kind = if row.kind.is_empty() || row.kind == "transfer" {
-                        if row.direction == "incoming" {
-                            "receive"
-                        } else {
-                            "send"
-                        }
+                let kind = if row.kind.is_empty() || row.kind == "transfer" {
+                    if row.direction == "incoming" {
+                        "receive"
                     } else {
-                        row.kind.as_str()
-                    };
-                    crate::tx_status::emit(
-                        kind,
-                        "sync",
-                        "success",
-                        "confirmed",
-                        &row.hash,
-                        Some(row.block_height),
-                        &row.token_id,
-                        Some(row.value_raw as u64),
-                        "",
-                        "",
-                    );
-                }
+                        "send"
+                    }
+                } else {
+                    row.kind.as_str()
+                };
+                crate::tx_status::emit(
+                    kind,
+                    "sync",
+                    "success",
+                    "confirmed",
+                    &row.hash,
+                    Some(row.block_height),
+                    &row.token_id,
+                    Some(row.value_raw as u64),
+                    "",
+                    "",
+                );
             }
             for (idx, output) in tx.outputs.iter().enumerate() {
                 if tx.tx_hash.len() != 32 {
@@ -1858,16 +1836,16 @@ impl SyncEngine {
                     };
                     // Skip if this exact on-chain coin commitment is already recorded for this tx
                     // (e.g. a TOKEN_MINT output appearing in both a full block and an extra block).
-                    if let Some(c) = commitment {
-                        if self.db.note_exists_by_commitment(&tx_hash_hex, c)? {
-                            continue;
-                        }
+                    if let Some(c) = commitment
+                        && self.db.note_exists_by_commitment(&tx_hash_hex, c)?
+                    {
+                        continue;
                     }
                     // Nullifier = poseidon(secret, coin) — must match LWD nullifier stream.
                     let nullifier_bytes = {
                         use darkfi_money_contract::model::Coin;
                         use darkfi_sdk::crypto::pasta_prelude::PrimeField;
-                        use darkfi_sdk::crypto::{poseidon_hash, SecretKey};
+                        use darkfi_sdk::crypto::{SecretKey, poseidon_hash};
                         let mut sk_arr = [0u8; 32];
                         if secret_key.len() < 32 {
                             continue;
@@ -1913,7 +1891,7 @@ impl SyncEngine {
                         Some(&note.coin_blind),
                         Some(&note.value_blind),
                         Some(&note.token_blind),
-                        Some(note.spend_hook),
+                        Some(&note.spend_hook),
                         Some(&note.user_data),
                         None,
                         commitment,
@@ -1921,13 +1899,6 @@ impl SyncEngine {
                         Some(secret_key.as_slice()),
                     )?;
                     let fresh_note = self.db.changed();
-                    if note.spend_hook_bytes.len() == 32 {
-                        let _ = self.db.set_spend_hook_bytes(
-                            &tx_hash_hex,
-                            db_output_index,
-                            &note.spend_hook_bytes,
-                        );
-                    }
                     // Multi-output incoming tx accounting: sum all notes in this tx
                     // for `token_hex` instead of collapsing to output 0.
                     self.db.upsert_incoming_transaction(
@@ -2057,10 +2028,10 @@ impl SyncEngine {
                 Some(k) => k,
                 None => {
                     let k = client_crypto.build_detection_key(net)?;
-                    if let Some(c) = self.block_cache.as_ref() {
-                        if let Err(e) = c.put_detection_key(&cache_id, &k) {
-                            tracing::debug!("detection key cache write failed: {e}");
-                        }
+                    if let Some(c) = self.block_cache.as_ref()
+                        && let Err(e) = c.put_detection_key(&cache_id, &k)
+                    {
+                        tracing::debug!("detection key cache write failed: {e}");
                     }
                     k
                 }

@@ -3,14 +3,14 @@ name = "moonshine"
 version = "3.2.10"
 description = "Moonshine: DarkFi light wallet CLI. Compact blocks from darkfi-lightwalletd; trial decrypt, money send, token/DAO mint, contract deploy."
 authors = ["Nighthawk Apps <contact@nighthawkapps.com>"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.97"
 build = "build.rs"
 
 
 [dependencies]
 # DarkFi Dependencies (relative path to darkfi repository)
-# Pin the nighthawk24 `nighthawk-testnet` tree (Arti 0.48 + keccak + kvdb), not upstream master.
+# Pin the nighthawk24 `nighthawk-testnet` tree (Arti 0.49 + keccak + kvdb), not upstream master.
 darkfi = { path = "../darkfi-nighthawk-testnet", features = ["async-daemonize", "bs58", "rpc", "tx"] }
 darkfi_money_contract = { path = "../darkfi-nighthawk-testnet/src/contract/money", features = ["no-entrypoint", "client"] }
 darkfi_dao_contract = { path = "../darkfi-nighthawk-testnet/src/contract/dao", features = ["no-entrypoint", "client"] }
@@ -18,12 +18,15 @@ darkfi_deployooor_contract = { path = "../darkfi-nighthawk-testnet/src/contract/
 darkfi-sdk = { path = "../darkfi-nighthawk-testnet/src/sdk", features = ["async"] }
 # Batched trial decryption, shared with the Nighthawk apps.
 blackhawk-scan = { path = "../blackhawk/crates/blackhawk-scan" }
+# Post-quantum X25519MLKEM768 TLS key exchange on ring, shared with the Nighthawk apps.
+blackhawk-pq = { path = "../blackhawk/crates/blackhawk-pq" }
 darkfi-serial = { path = "../darkfi-nighthawk-testnet/src/serial", features = ["async"] }
 chacha20poly1305 = "0.10.1"
 
 # gRPC / Proto (+ TLS pin via rustls custom verifier)
-tonic = { version = "0.12", features = ["tls"] }
-prost = "0.13"
+tonic = "0.14"
+tonic-prost = "0.14"
+prost = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -36,10 +39,11 @@ futures = "0.3.34"
 # Argument Parsing / Formatting
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 
-# Database Storage (S14: SQLCipher full-DB encryption; vendored OpenSSL builds on macOS)
-rusqlite = { version = "0.37.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+# Database Storage (S14: SQLCipher full-DB encryption; vendored OpenSSL builds on macOS).
+# 0.42 is the newest that arti's tor-dirmgr accepts (<0.43); >=0.41 bundles SQLite 3.54 (RUSTSEC-2026-0459).
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # Cryptography & Utils
 argon2 = "0.5"
@@ -52,7 +56,6 @@ zeroize = "1.9"
 
 # DarkFi-compatible mnemonic (22-word Electrum-style)
 hmac = "0.12"
-pbkdf2 = "0.12"
 sha2 = "0.10"
 num-bigint = { version = "0.4", features = ["rand"] }
 num-traits = "0.2"
@@ -68,8 +71,8 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 darkfi-lightwalletd = { path = "../darkfi-lightwalletd", default-features = false, features = ["unifomr"] }
 
 # Embedded Tor (arti) — lightwalletd gRPC routed through Tor by default
-arti-client = { version = "0.48.0", default-features = false, features = ["tokio", "rustls", "compression", "error_detail", "onion-service-client"] }
-tor-rtcompat = { version = "0.48.0", features = ["tokio", "rustls"] }
+arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "compression", "error_detail", "onion-service-client"] }
+tor-rtcompat = { version = "0.49.0", features = ["tokio", "rustls"] }
 async-stream = "0.3.6"
 
 [patch.crates-io]
@@ -77,11 +80,19 @@ halo2_proofs = { git = "https://github.com/parazyd/halo2", branch = "v050" }
 halo2_gadgets = { git = "https://github.com/parazyd/halo2", branch = "v050" }
 url = { git = "https://github.com/darkrenaissance/rust-url", branch = "v258" }
 
+[dev-dependencies]
+# Only the BIP39-style seed test vector uses PBKDF2.
+pbkdf2 = "0.12"
+
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14"
 
 # Deny warnings in this crate only. A global RUSTFLAGS=-D warnings also
 # denies warnings in the DarkFi path dependency.
 [lints.rust]
 warnings = "deny"
 
+
+[package.metadata.cargo-machete]
+# Used by the tonic code generated in build.rs.
+ignored = ["tonic-prost"]

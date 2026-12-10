@@ -2,7 +2,7 @@
 
 use crate::client::LightwalletClient;
 use crate::db::WalletDb;
-use crate::sync::{height_in_scan_window, require_padded_range, MAX_BLOCKS_PER_REQUEST};
+use crate::sync::{MAX_BLOCKS_PER_REQUEST, height_in_scan_window, require_padded_range};
 use crate::tx_builder::{assert_witness_at_tip, select_coins_deterministic};
 use darkfi::zk::halo2::Field;
 use darkfi::{
@@ -11,42 +11,40 @@ use darkfi::{
     zkas::ZkBinary,
 };
 use darkfi_dao_contract::{
-    blockwindow,
+    DAO_CONTRACT_ZKAS_AUTH_MONEY_TRANSFER_ENC_COIN_NS, DAO_CONTRACT_ZKAS_AUTH_MONEY_TRANSFER_NS,
+    DAO_CONTRACT_ZKAS_EARLY_EXEC_NS, DAO_CONTRACT_ZKAS_EXEC_NS, DAO_CONTRACT_ZKAS_MINT_NS,
+    DAO_CONTRACT_ZKAS_PROPOSE_INPUT_NS, DAO_CONTRACT_ZKAS_PROPOSE_MAIN_NS,
+    DAO_CONTRACT_ZKAS_VOTE_INPUT_NS, DAO_CONTRACT_ZKAS_VOTE_MAIN_NS, DaoFunction, blockwindow,
     client::{
-        make_mint_call, DaoAuthMoneyTransferCall, DaoExecCall, DaoProposeCall,
-        DaoProposeStakeInput, DaoVoteCall, DaoVoteInput,
+        DaoAuthMoneyTransferCall, DaoExecCall, DaoProposeCall, DaoProposeStakeInput, DaoVoteCall,
+        DaoVoteInput, make_mint_call,
     },
     model::{Dao, DaoAuthCall, DaoBulla, DaoProposal, DaoProposalBulla},
-    DaoFunction, DAO_CONTRACT_ZKAS_AUTH_MONEY_TRANSFER_ENC_COIN_NS,
-    DAO_CONTRACT_ZKAS_AUTH_MONEY_TRANSFER_NS, DAO_CONTRACT_ZKAS_EARLY_EXEC_NS,
-    DAO_CONTRACT_ZKAS_EXEC_NS, DAO_CONTRACT_ZKAS_MINT_NS, DAO_CONTRACT_ZKAS_PROPOSE_INPUT_NS,
-    DAO_CONTRACT_ZKAS_PROPOSE_MAIN_NS, DAO_CONTRACT_ZKAS_VOTE_INPUT_NS,
-    DAO_CONTRACT_ZKAS_VOTE_MAIN_NS,
 };
 use darkfi_money_contract::{
+    MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_MINT_NS_V1, MoneyFunction,
     client::{
+        OwnCoin,
         transfer_v1::{TransferCallBuilder, TransferCallInput},
-        MoneyNote, OwnCoin,
     },
-    model::{CoinAttributes, Nullifier, TokenId, DARK_TOKEN_ID},
-    MoneyFunction, MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_MINT_NS_V1,
+    model::{CoinAttributes, DARK_TOKEN_ID, Nullifier, TokenId},
 };
 use darkfi_sdk::{
     bridgetree::Position,
     crypto::{
+        BaseBlind, Blind, FuncId, FuncRef, Keypair, MerkleNode, MerkleTree, PublicKey, SecretKey,
         contract_id::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID},
         note::{AeadEncryptedNote, ElGamalEncryptedNote},
         pasta_prelude::PrimeField,
         poseidon_hash,
-        smt::{MemoryStorageFp, PoseidonFp, SmtMemoryFp, EMPTY_NODES_FP},
+        smt::{EMPTY_NODES_FP, MemoryStorageFp, PoseidonFp, SmtMemoryFp},
         util::{fp_mod_fv, fp_to_u64},
-        BaseBlind, Blind, FuncId, FuncRef, Keypair, MerkleNode, MerkleTree, PublicKey, SecretKey,
     },
     dark_tree::DarkTree,
     pasta::pallas,
     tx::ContractCall,
 };
-use darkfi_serial::{deserialize, serialize_async, AsyncEncodable, Decodable};
+use darkfi_serial::{AsyncEncodable, Decodable, deserialize, serialize_async};
 use futures::StreamExt;
 use rand_core::OsRng;
 use std::collections::{BTreeMap, HashSet};
@@ -86,14 +84,12 @@ pub fn normalize_token_id(db: &WalletDb, input: &str) -> Result<TokenId, Box<dyn
         return Ok(id);
     }
     let clean_hex = resolved.trim_start_matches("0x").trim_start_matches("0X");
-    if clean_hex.len() == 64 {
-        if let Ok(bytes) = hex::decode(clean_hex) {
-            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                if let Ok(id) = TokenId::from_bytes(arr) {
-                    return Ok(id);
-                }
-            }
-        }
+    if clean_hex.len() == 64
+        && let Ok(bytes) = hex::decode(clean_hex)
+        && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+        && let Ok(id) = TokenId::from_bytes(arr)
+    {
+        return Ok(id);
     }
     Err(format!(
         "invalid gov_token_id '{input}': expected DRK, known alias, Base58 TokenId, or 64-char hex"
@@ -1234,8 +1230,11 @@ fn decode_unspent_regular_coins(
     db: &WalletDb,
     token_filter: Option<TokenId>,
 ) -> Result<Vec<OwnCoin>, Box<dyn Error>> {
-    let rows = db.list_unspent_full()?;
-    decode_coin_rows(rows, token_filter, true)
+    Ok(crate::coins::spendable_coins(
+        &db.list_unspent_full()?,
+        token_filter,
+        true,
+    ))
 }
 
 fn decode_unspent_dao_coins(
@@ -1243,138 +1242,11 @@ fn decode_unspent_dao_coins(
     spend_hook: &[u8],
     dao_bulla: &[u8],
 ) -> Result<Vec<OwnCoin>, Box<dyn Error>> {
-    let rows = db.list_unspent_dao_full(spend_hook, dao_bulla)?;
-    decode_coin_rows(rows, None, false)
-}
-
-#[allow(clippy::type_complexity)]
-fn decode_coin_rows(
-    rows: Vec<(
-        String,
-        u32,
-        i64,
-        String,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-        u32,
-        Vec<u8>,
-        Vec<u8>,
-    )>,
-    token_filter: Option<TokenId>,
-    require_unhooked: bool,
-) -> Result<Vec<OwnCoin>, Box<dyn Error>> {
-    let mut out = Vec::new();
-    for (
-        _tx,
-        _idx,
-        val,
-        tok_id,
-        coin_b,
-        val_b,
-        tok_b,
-        hook,
-        udata,
-        lpos,
-        commitment,
-        owner_secret,
-    ) in rows
-    {
-        let Ok(val_u64) = u64::try_from(val) else {
-            continue;
-        };
-        if coin_b.len() != 32
-            || val_b.len() != 32
-            || tok_b.len() != 32
-            || udata.len() != 32
-            || commitment.len() != 32
-            || owner_secret.len() < 32
-        {
-            continue;
-        }
-        let Ok(coin_blind) = pallas::Base::decode(&mut std::io::Cursor::new(coin_b.as_slice()))
-        else {
-            continue;
-        };
-        let Ok(value_blind) = pallas::Scalar::decode(&mut std::io::Cursor::new(val_b.as_slice()))
-        else {
-            continue;
-        };
-        let Ok(token_blind) = pallas::Base::decode(&mut std::io::Cursor::new(tok_b.as_slice()))
-        else {
-            continue;
-        };
-        let Ok(user_data) = pallas::Base::decode(&mut std::io::Cursor::new(udata.as_slice()))
-        else {
-            continue;
-        };
-        let token_id = if WalletDb::is_drk_token(&tok_id) {
-            *darkfi_money_contract::model::DARK_TOKEN_ID
-        } else {
-            let Ok(tok_raw) = hex::decode(&tok_id) else {
-                continue;
-            };
-            let Ok(tok_arr) = <[u8; 32]>::try_from(tok_raw.as_slice()) else {
-                continue;
-            };
-            let Ok(tid) = TokenId::from_bytes(tok_arr) else {
-                continue;
-            };
-            tid
-        };
-        let note_token_id = token_id;
-        if let Some(req_tok) = token_filter {
-            if note_token_id != req_tok {
-                continue;
-            }
-        }
-        let mut hook_bytes = [0u8; 32];
-        if hook.len() == 32 {
-            hook_bytes.copy_from_slice(&hook);
-        } else if !hook.is_empty() {
-            hook_bytes[0] = hook[0];
-        }
-        let Ok(spend_hook) = FuncId::from_bytes(hook_bytes) else {
-            continue;
-        };
-        if require_unhooked && spend_hook != FuncId::none() {
-            continue;
-        }
-        let mut sk_arr = [0u8; 32];
-        sk_arr.copy_from_slice(&owner_secret[..32]);
-        let secret = SecretKey::from_bytes(sk_arr)
-            .map_err(|e| format!("Invalid note owner secret: {e:?}"))?;
-        let derived = CoinAttributes {
-            public_key: PublicKey::from_secret(secret),
-            value: val_u64,
-            token_id: note_token_id,
-            spend_hook,
-            user_data,
-            blind: Blind(coin_blind),
-        }
-        .to_coin();
-        if derived.to_bytes().as_slice() != commitment.as_slice() {
-            continue;
-        }
-        out.push(OwnCoin {
-            coin: derived,
-            note: MoneyNote {
-                value: val_u64,
-                token_id: note_token_id,
-                coin_blind: Blind(coin_blind),
-                value_blind: Blind(value_blind),
-                token_blind: Blind(token_blind),
-                spend_hook,
-                user_data,
-                memo: Vec::new(),
-            },
-            secret,
-            leaf_position: Position::from(lpos as u64),
-        });
-    }
-    Ok(out)
+    Ok(crate::coins::spendable_coins(
+        &db.list_unspent_dao_full(spend_hook, dao_bulla)?,
+        None,
+        false,
+    ))
 }
 
 fn decode_zkas(

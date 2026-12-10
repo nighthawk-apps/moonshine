@@ -1,31 +1,6 @@
 use super::*;
 
 impl WalletDb {
-    pub(super) fn migrate_notes_columns(&self) -> SqlResult<()> {
-        let _ = self
-            .conn
-            .execute("ALTER TABLE notes ADD COLUMN owner_secret BLOB", []);
-        let _ = self
-            .conn
-            .execute("ALTER TABLE notes ADD COLUMN spend_hook_bytes BLOB", []);
-        // Height at which the nullifier was observed. Absent on rows spent
-        // before this column existed; those stay spent across a reorg.
-        let _ = self
-            .conn
-            .execute("ALTER TABLE notes ADD COLUMN spent_height INTEGER", []);
-        // Height of the wallet tip when a broadcast reserved the note. Cleared
-        // once the nullifier is seen on chain. Sync drops the reservation if
-        // the chain moves on without that nullifier (mempool GC).
-        let _ = self
-            .conn
-            .execute("ALTER TABLE notes ADD COLUMN reserved_height INTEGER", []);
-        let _ = self.conn.execute(
-            "ALTER TABLE transactions ADD COLUMN kind TEXT NOT NULL DEFAULT 'transfer'",
-            [],
-        );
-        Ok(())
-    }
-
     /// Rows changed by the last statement. `INSERT OR IGNORE` that skipped is 0.
     pub fn changed(&self) -> bool {
         self.conn.changes() > 0
@@ -41,32 +16,12 @@ impl WalletDb {
         token.eq_ignore_ascii_case("DRK") || token.eq_ignore_ascii_case(&Self::dark_token_id_hex())
     }
 
-    /// Unspent notes with full fields for spend construction.
-    /// Returns `(tx_hash, output_index, value, token_id, coin_blind, value_blind,
-    /// token_blind, spend_hook_bytes, user_data, leaf_position, commitment, owner_secret)`.
-    #[allow(clippy::type_complexity)]
-    pub fn list_unspent_full(
-        &self,
-    ) -> SqlResult<
-        Vec<(
-            String,
-            u32,
-            i64,
-            String,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            u32,
-            Vec<u8>,
-            Vec<u8>,
-        )>,
-    > {
+    /// Unspent, unhooked notes with full fields for spend construction.
+    pub fn list_unspent_full(&self) -> SqlResult<Vec<SpendableNote>> {
         let is_unhooked = Self::sql_note_unhooked("");
         let query = format!(
-            "SELECT tx_hash, output_index, value_raw, token_id, coin_blind, value_blind, token_blind, \
-             spend_hook, spend_hook_bytes, user_data, leaf_position, commitment, owner_secret \
+            "SELECT value_raw, token_id, coin_blind, value_blind, token_blind, \
+             spend_hook, user_data, leaf_position, commitment, owner_secret \
              FROM notes WHERE spent = 0 AND leaf_position IS NOT NULL \
              AND commitment IS NOT NULL AND length(commitment) = 32 \
              AND owner_secret IS NOT NULL AND {is_unhooked} \
@@ -74,42 +29,41 @@ impl WalletDb {
         );
         let mut stmt = self.conn.prepare(&query)?;
         let rows = stmt.query_map([], |row| {
-            let hook_i: u8 = row.get::<_, Option<u8>>(7)?.unwrap_or(0);
-            let hook_bytes: Option<Vec<u8>> = row.get(8)?;
-            let spend_hook = match hook_bytes {
-                Some(b) if b.len() == 32 => b,
-                _ => {
-                    let mut b = vec![0u8; 32];
-                    b[0] = hook_i;
-                    b
-                }
-            };
-            let owner_stored: Vec<u8> = row.get(12)?;
+            // NULL is an unhooked note.
+            let spend_hook = row
+                .get::<_, Option<Vec<u8>>>(5)?
+                .unwrap_or_else(|| vec![0u8; 32]);
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
-                row.get::<_, Vec<u8>>(6)?,
-                spend_hook,
+                SpendableNote {
+                    value: row.get(0)?,
+                    token_id: row.get(1)?,
+                    coin_blind: row.get(2)?,
+                    value_blind: row.get(3)?,
+                    token_blind: row.get(4)?,
+                    spend_hook,
+                    user_data: row.get(6)?,
+                    leaf_position: row.get(7)?,
+                    commitment: row.get(8)?,
+                    owner_secret: Default::default(),
+                },
                 row.get::<_, Vec<u8>>(9)?,
-                row.get::<_, u32>(10)?,
-                row.get::<_, Vec<u8>>(11)?,
-                owner_stored,
             ))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (tx, idx, val, tok, cb, vb, tb, hook, ud, lpos, commitment, owner_stored) = row?;
-            let owner = crate::secret_wrap::unwrap_secret(&owner_stored, &self.wrap_key)
+        self.unwrap_note_owners(rows)
+    }
+
+    /// Unwrap each row's stored `owner_secret` into its [`SpendableNote`].
+    fn unwrap_note_owners(
+        &self,
+        rows: impl Iterator<Item = SqlResult<(SpendableNote, Vec<u8>)>>,
+    ) -> SqlResult<Vec<SpendableNote>> {
+        rows.map(|row| {
+            let (mut note, owner_stored) = row?;
+            note.owner_secret = crate::secret_wrap::unwrap_secret(&owner_stored, &self.wrap_key)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            out.push((
-                tx, idx, val, tok, cb, vb, tb, hook, ud, lpos, commitment, owner,
-            ));
-        }
-        Ok(out)
+            Ok(note)
+        })
+        .collect()
     }
 
     // =========================================================================
@@ -119,18 +73,14 @@ impl WalletDb {
     /// Get or create a dedicated random 32-byte key for the companion `BlockCache`
     /// stored wrapped under `wrap_key` inside `wallet_meta`.
     pub fn block_cache_key(&self) -> SqlResult<[u8; 32]> {
-        if let Some(mut existing) = self.get_wrapped_meta("block_cache_key")? {
-            if existing.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&existing);
-                existing.zeroize();
-                return Ok(key);
-            }
-            existing.zeroize();
+        if let Some(existing) = self.get_wrapped_meta("block_cache_key")?
+            && let Ok(key) = <[u8; 32]>::try_from(existing.as_slice())
+        {
+            return Ok(key);
         }
         let key = crate::secret_wrap::random_wrap_key();
-        self.set_wrapped_meta("block_cache_key", &key)?;
-        Ok(key)
+        self.set_wrapped_meta("block_cache_key", &*key)?;
+        Ok(*key)
     }
 
     /// Atomically persist `tree_state`, `tree_applied_height`, and `merkle_from_genesis`
@@ -193,7 +143,7 @@ impl WalletDb {
     }
 
     /// Retrieve and unwrap a sensitive metadata value (`MSK2`, fail-closed).
-    pub fn get_wrapped_meta(&self, key: &str) -> SqlResult<Option<Vec<u8>>> {
+    pub fn get_wrapped_meta(&self, key: &str) -> SqlResult<Option<Secret>> {
         let Some(stored) = self.get_meta(key)? else {
             return Ok(None);
         };
@@ -276,7 +226,7 @@ impl WalletDb {
     }
 
     /// Retrieve all address secret keys for trial decryption (default address first).
-    pub fn get_all_secrets(&self) -> SqlResult<Vec<Vec<u8>>> {
+    pub fn get_all_secrets(&self) -> SqlResult<Vec<Secret>> {
         let mut stmt = self
             .conn
             .prepare("SELECT secret_key FROM addresses ORDER BY is_default DESC, id ASC")?;
@@ -293,11 +243,11 @@ impl WalletDb {
 
     /// All wallet address secrets (default first) plus deduplicated DAO treasury `notes_secret` keys
     /// for trial decryption across every sync / rebuild path.
-    pub fn get_all_trial_decrypt_secrets(&self) -> SqlResult<Vec<Vec<u8>>> {
+    pub fn get_all_trial_decrypt_secrets(&self) -> SqlResult<Vec<Secret>> {
         let mut secrets = self.get_all_secrets()?;
         let dao_secrets = self.get_all_dao_notes_secrets().unwrap_or_default();
         for ds in dao_secrets {
-            if !secrets.iter().any(|sk| sk == &ds) {
+            if !secrets.iter().any(|sk| **sk == *ds) {
                 secrets.push(ds);
             }
         }
@@ -306,7 +256,7 @@ impl WalletDb {
 
     /// Retrieve addresses with secrets for multi-pubkey OMR (S17).
     /// Returns `(public_key_str, secret_key_bytes, is_default)` ordered by id.
-    pub fn get_all_address_keys(&self) -> SqlResult<Vec<(String, Vec<u8>, bool)>> {
+    pub fn get_all_address_keys(&self) -> SqlResult<Vec<(String, Secret, bool)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT public_key, secret_key, is_default FROM addresses ORDER BY id")?;
@@ -344,7 +294,7 @@ impl WalletDb {
         coin_blind: Option<&[u8]>,
         value_blind: Option<&[u8]>,
         token_blind: Option<&[u8]>,
-        spend_hook: Option<u8>,
+        spend_hook: Option<&[u8]>,
         user_data: Option<&[u8]>,
         leaf_position: Option<u32>,
         commitment: Option<&[u8]>,
@@ -381,7 +331,7 @@ impl WalletDb {
     /// Mark a note as spent when its **nullifier** appears on-chain.
     ///
     /// Release builds call [`Self::mark_note_spent_at`]. This wrapper stays for tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn mark_note_spent(&self, nullifier: &[u8]) -> SqlResult<usize> {
         self.mark_note_spent_at(nullifier, None)
     }
@@ -481,7 +431,7 @@ impl WalletDb {
     ///
     /// Callers reserve by commitment via [`Self::reserve_note_by_commitment`].
     /// This wrapper stays for tests and for a height-less spend.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn mark_note_spent_by_commitment(&self, commitment: &[u8]) -> SqlResult<usize> {
         let rows = self.conn.execute(
             "UPDATE notes SET spent = 1 WHERE commitment = ?1 AND spent = 0",
@@ -491,7 +441,7 @@ impl WalletDb {
     }
 
     /// Mark a note spent by wallet locator (`tx_hash` prefix + output index).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn mark_note_spent_by_loc(&self, tx_hash: &str, output_index: u32) -> SqlResult<usize> {
         let rows = self.conn.execute(
             "UPDATE notes SET spent = 1 WHERE spent = 0 AND output_index = ?1 \
@@ -509,7 +459,7 @@ impl WalletDb {
     pub fn recompute_owned_nullifiers(&self) -> SqlResult<u32> {
         use darkfi_money_contract::model::Coin;
         use darkfi_sdk::crypto::pasta_prelude::PrimeField;
-        use darkfi_sdk::crypto::{poseidon_hash, SecretKey};
+        use darkfi_sdk::crypto::{SecretKey, poseidon_hash};
 
         let mut stmt = self.conn.prepare(
             "SELECT id, commitment, owner_secret FROM notes \
@@ -548,22 +498,14 @@ impl WalletDb {
         Ok(n)
     }
 
-    /// SQL predicate: note has no spend hook.
-    ///
-    /// Compact-block sync stores `FuncId::none()` as a 32-byte zero blob. Older
-    /// filters only accepted NULL/empty `spend_hook_bytes`, which hid spendable
-    /// DRK (balance 0 while `coins list` still showed the note).
+    /// SQL predicate: note has no spend hook (`NULL` or the 32-byte zero `FuncId::none()`).
     pub(super) fn sql_note_unhooked(alias: &str) -> String {
         let p = if alias.is_empty() {
             String::new()
         } else {
             format!("{alias}.")
         };
-        format!(
-            "({p}spend_hook IS NULL OR {p}spend_hook = 0) AND \
-             ({p}spend_hook_bytes IS NULL OR length({p}spend_hook_bytes) = 0 OR \
-              {p}spend_hook_bytes = zeroblob(length({p}spend_hook_bytes)))"
-        )
+        format!("({p}spend_hook IS NULL OR {p}spend_hook = zeroblob(32))")
     }
 
     /// Hex form of a token id. Accepts `TokenId` base58 or the 32-byte hex
@@ -691,7 +633,7 @@ impl WalletDb {
     ) -> SqlResult<Vec<(String, u32, i64, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT tx_hash, output_index, value_raw, token_id FROM notes \
-             WHERE spent = 0 AND spend_hook_bytes = ?1 AND user_data = ?2 \
+             WHERE spent = 0 AND spend_hook = ?1 AND user_data = ?2 \
              ORDER BY block_height",
         )?;
         let rows = stmt.query_map(params![dao_spend_hook, dao_bulla], |row| {
@@ -706,7 +648,7 @@ impl WalletDb {
     }
 
     /// Retrieve notes secrets from all stored DAO records so SyncEngine can trial-decrypt treasury notes.
-    pub fn get_all_dao_notes_secrets(&self) -> SqlResult<Vec<Vec<u8>>> {
+    pub fn get_all_dao_notes_secrets(&self) -> SqlResult<Vec<Secret>> {
         use darkfi_sdk::crypto::pasta_prelude::PrimeField;
         let mut stmt = self.conn.prepare("SELECT params_toml FROM dao_records")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -715,22 +657,27 @@ impl WalletDb {
             let stored = r?;
             let toml_str = crate::secret_wrap::unwrap_secret_text(&stored, &self.wrap_key)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            if let Ok(value) = toml::from_str::<toml::Value>(&toml_str) {
-                if let Some(table) = value.as_table() {
-                    let sec = table
-                        .get("notes_secret")
-                        .or_else(|| table.get("notes_secret_key"))
-                        .and_then(|v| v.as_str());
-                    if let Some(raw) = sec {
-                        if let Ok(sk) = crate::dao_ops::sk_from_b58(raw) {
-                            secrets.push(sk.inner().to_repr().to_vec());
-                        } else if let Ok(bytes) = bs58::decode(raw).into_vec() {
-                            if bytes.len() >= 32 {
-                                secrets.push(bytes[..32].to_vec());
-                            }
-                        } else if let Ok(bytes) = hex::decode(raw.trim_start_matches("0x")) {
-                            if bytes.len() >= 32 {
-                                secrets.push(bytes[..32].to_vec());
+            if let Ok(value) = toml::from_str::<toml::Value>(&toml_str)
+                && let Some(table) = value.as_table()
+            {
+                let sec = table
+                    .get("notes_secret")
+                    .or_else(|| table.get("notes_secret_key"))
+                    .and_then(|v| v.as_str());
+                if let Some(raw) = sec {
+                    match crate::dao_ops::sk_from_b58(raw) {
+                        Ok(sk) => {
+                            secrets.push(Secret::new(sk.inner().to_repr().to_vec()));
+                        }
+                        _ => {
+                            if let Ok(bytes) = bs58::decode(raw).into_vec() {
+                                if bytes.len() >= 32 {
+                                    secrets.push(Secret::new(bytes[..32].to_vec()));
+                                }
+                            } else if let Ok(bytes) = hex::decode(raw.trim_start_matches("0x"))
+                                && bytes.len() >= 32
+                            {
+                                secrets.push(Secret::new(bytes[..32].to_vec()));
                             }
                         }
                     }
@@ -741,61 +688,37 @@ impl WalletDb {
     }
 
     /// Unspent DAO treasury coins with full spend fields (matching BOTH spend_hook and user_data).
-    #[allow(clippy::type_complexity)]
     pub fn list_unspent_dao_full(
         &self,
         dao_spend_hook: &[u8],
         dao_bulla: &[u8],
-    ) -> SqlResult<
-        Vec<(
-            String,
-            u32,
-            i64,
-            String,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            Vec<u8>,
-            u32,
-            Vec<u8>,
-            Vec<u8>,
-        )>,
-    > {
+    ) -> SqlResult<Vec<SpendableNote>> {
         let mut stmt = self.conn.prepare(
-            "SELECT tx_hash, output_index, value_raw, token_id, coin_blind, value_blind, token_blind, \
-             spend_hook_bytes, user_data, leaf_position, commitment, owner_secret \
-             FROM notes WHERE spent = 0 AND spend_hook_bytes = ?1 AND user_data = ?2 \
+            "SELECT value_raw, token_id, coin_blind, value_blind, token_blind, \
+             spend_hook, user_data, leaf_position, commitment, owner_secret \
+             FROM notes WHERE spent = 0 AND spend_hook = ?1 AND user_data = ?2 \
              AND leaf_position IS NOT NULL AND commitment IS NOT NULL AND length(commitment) = 32 \
              AND owner_secret IS NOT NULL \
              ORDER BY block_height",
         )?;
         let rows = stmt.query_map(params![dao_spend_hook, dao_bulla], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
-                row.get::<_, Vec<u8>>(6)?,
-                row.get::<_, Vec<u8>>(7)?,
-                row.get::<_, Vec<u8>>(8)?,
-                row.get::<_, u32>(9)?,
-                row.get::<_, Vec<u8>>(10)?,
-                row.get::<_, Vec<u8>>(11)?,
+                SpendableNote {
+                    value: row.get(0)?,
+                    token_id: row.get(1)?,
+                    coin_blind: row.get(2)?,
+                    value_blind: row.get(3)?,
+                    token_blind: row.get(4)?,
+                    spend_hook: row.get(5)?,
+                    user_data: row.get(6)?,
+                    leaf_position: row.get(7)?,
+                    commitment: row.get(8)?,
+                    owner_secret: Default::default(),
+                },
+                row.get::<_, Vec<u8>>(9)?,
             ))
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (tx, idx, val, tok, cb, vb, tb, hook, ud, lpos, commitment, owner_stored) = row?;
-            let owner = crate::secret_wrap::unwrap_secret(&owner_stored, &self.wrap_key)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            out.push((
-                tx, idx, val, tok, cb, vb, tb, hook, ud, lpos, commitment, owner,
-            ));
-        }
-        Ok(out)
+        self.unwrap_note_owners(rows)
     }
 
     /// Persist a DAO proposal (locally created or decrypted from `dao_calls`).
@@ -1096,15 +1019,15 @@ impl WalletDb {
                 )?;
             }
         }
-        if let Some(bytes) = prev_trial {
-            if bytes.len() == 4 {
-                let current = u32::from_le_bytes(bytes.as_slice().try_into().unwrap_or([0; 4]));
-                if current > height {
-                    tx.execute(
+        if let Some(bytes) = prev_trial
+            && bytes.len() == 4
+        {
+            let current = u32::from_le_bytes(bytes.as_slice().try_into().unwrap_or([0; 4]));
+            if current > height {
+                tx.execute(
                         "INSERT OR REPLACE INTO wallet_meta (key, value) VALUES ('trial_synced_height', ?1)",
                         params![height.to_le_bytes().as_slice()],
                     )?;
-                }
             }
         }
         tx.execute(

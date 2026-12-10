@@ -22,23 +22,23 @@ use darkfi::{
     zkas::ZkBinary,
 };
 use darkfi_money_contract::{
+    MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_FEE_NS_V1, MONEY_CONTRACT_ZKAS_MINT_NS_V1,
+    MoneyFunction,
     client::{
-        fee_v1::{create_fee_proof, FeeCallInput, FeeCallOutput},
-        transfer_v1::{TransferCallBuilder, TransferCallInput, TransferCallOutput},
         MoneyNote, OwnCoin,
+        fee_v1::{FeeCallInput, FeeCallOutput, create_fee_proof},
+        transfer_v1::{TransferCallBuilder, TransferCallInput, TransferCallOutput},
     },
-    model::{CoinAttributes, MoneyFeeParamsV1, MoneyTransferParamsV1, TokenId, DARK_TOKEN_ID},
-    MoneyFunction, MONEY_CONTRACT_ZKAS_BURN_NS_V1, MONEY_CONTRACT_ZKAS_FEE_NS_V1,
-    MONEY_CONTRACT_ZKAS_MINT_NS_V1,
+    model::{CoinAttributes, DARK_TOKEN_ID, MoneyFeeParamsV1, MoneyTransferParamsV1, TokenId},
 };
 use darkfi_sdk::bridgetree::Hashable;
 use darkfi_sdk::crypto::pasta_prelude::{Field, Group, PrimeField};
 use darkfi_sdk::{
-    crypto::{
-        contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, FuncId, Keypair, MerkleNode,
-        MerkleTree, PublicKey,
-    },
     crypto::{Blind, SecretKey},
+    crypto::{
+        FuncId, Keypair, MerkleNode, MerkleTree, PublicKey, contract_id::MONEY_CONTRACT_ID,
+        note::AeadEncryptedNote,
+    },
     pasta::pallas,
     tx::ContractCall,
 };
@@ -691,15 +691,15 @@ pub async fn build_transaction_extended(
             token_blind,
             signature_secret,
         )?;
-        if let Some(expected) = fee_src.expected_root {
-            if expected != public_inputs.merkle_root {
-                return Err(format!(
-                    "fee proof Merkle root {} != wallet tree root {}",
-                    hex::encode(public_inputs.merkle_root.to_bytes()),
-                    hex::encode(expected.to_bytes())
-                )
-                .into());
-            }
+        if let Some(expected) = fee_src.expected_root
+            && expected != public_inputs.merkle_root
+        {
+            return Err(format!(
+                "fee proof Merkle root {} != wallet tree root {}",
+                hex::encode(public_inputs.merkle_root.to_bytes()),
+                hex::encode(expected.to_bytes())
+            )
+            .into());
         }
 
         let note = MoneyNote {
@@ -785,7 +785,7 @@ pub async fn build_transaction_extended(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use darkfi_money_contract::model::{Output, DARK_TOKEN_ID};
+    use darkfi_money_contract::model::{DARK_TOKEN_ID, Output};
     use darkfi_sdk::crypto::pedersen::pedersen_commitment_u64;
 
     fn make_own_coin_at(value: u64, token_id: TokenId, spend_hook: FuncId, pos: u64) -> OwnCoin {

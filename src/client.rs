@@ -108,20 +108,18 @@ pub fn host_is_loopback(server_url: &str) -> bool {
         || host.eq_ignore_ascii_case("localhost")
 }
 
-/// Chunk detection-key bytes the way `GetUnifOmrDigest` and
-/// `RegisterDetectionKey` both expect. `start`/`end` are meaningful only for
-/// the digest RPC; registration ignores them.
+/// Chunk detection-key bytes the way `RegisterDetectionKey` expects. The
+/// header's height fields stay zero: the scan range travels later on
+/// `PoolDigestRequest`.
 fn detection_key_chunks(
     detection_keys: Vec<Vec<u8>>,
-    start: u32,
-    end: u32,
 ) -> impl futures::Stream<Item = proto::DetectionKeyChunk> {
     let chunk_size = 1024 * 1024;
     let num_keys = detection_keys.len() as u32;
     async_stream::stream! {
         yield proto::DetectionKeyChunk {
-            start_height: start,
-            end_height: end,
+            start_height: 0,
+            end_height: 0,
             num_keys,
             data: vec![],
             key_done: false,
@@ -173,6 +171,22 @@ trait AsyncIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncIo for T {}
 type BoxedIo = Box<dyn AsyncIo>;
 
+/// The `*ring*`-backed rustls provider without post-quantum groups.
+///
+/// rustls deprecated `ring::default_provider` because `*ring*` has no ML-KEM.
+/// Moonshine stays on `*ring*` (like blackhawk) so builds need no CMake/C
+/// toolchain for `aws-lc-rs`. Lightwalletd handshakes use
+/// [`blackhawk_pq::tls::arc_provider`], which adds X25519MLKEM768; this plain
+/// provider is the process default for Arti and verifies signatures.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Signature algorithms used to check the pinned server's handshake signature.
+static SIGNATURE_ALGORITHMS: std::sync::LazyLock<rustls::crypto::WebPkiSupportedAlgorithms> =
+    std::sync::LazyLock::new(|| ring_provider().signature_verification_algorithms);
+
 /// SHA-256 of leaf certificate DER — rejects non-matching certs (S8).
 #[derive(Debug)]
 struct PinnedVerifier {
@@ -205,12 +219,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &SIGNATURE_ALGORITHMS)
     }
 
     fn verify_tls13_signature(
@@ -219,23 +228,24 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &SIGNATURE_ALGORITHMS)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        SIGNATURE_ALGORITHMS.supported_schemes()
     }
 }
 
-/// Parse hex SHA-256 pin (64 hex chars) into 32 bytes.
+/// Parse a hex SHA-256 pin (64 hex chars) into 32 bytes. `:` separators and
+/// whitespace (as printed by `openssl` and `print_tls_pin.sh`) are allowed;
+/// any other character is an error rather than being silently dropped.
 pub fn parse_tls_pin_hex(hex_str: &str) -> Result<[u8; 32], Box<dyn Error>> {
+    if let Some(bad) = hex_str
+        .chars()
+        .find(|c| !c.is_ascii_hexdigit() && *c != ':' && !c.is_whitespace())
+    {
+        return Err(format!("tls_pin_sha256 contains a non-hex character '{bad}'").into());
+    }
     let cleaned: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if cleaned.len() != 64 {
         return Err(format!(
@@ -343,6 +353,15 @@ impl LightwalletClient {
         Ok(())
     }
 
+    /// Connected gRPC handle. Tonic clients share the underlying channel, so
+    /// the clone is cheap.
+    async fn rpc(&mut self) -> Result<DarkFiLightWalletClient<LwdService>, Box<dyn Error>> {
+        self.connect().await?;
+        self.client
+            .clone()
+            .ok_or_else(|| "lightwalletd client missing after connect".into())
+    }
+
     async fn connect_with_pin(
         &self,
         pin_hash: [u8; 32],
@@ -376,14 +395,15 @@ impl LightwalletClient {
                 let verifier = Arc::new(PinnedVerifier {
                     pinned_sha256: pin_hash,
                 });
-                let mut rustls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .map_err(std::io::Error::other)?
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
+                // Post-quantum X25519MLKEM768 first, falling back to X25519
+                // (same provider as the Nighthawk apps).
+                let mut rustls_config =
+                    rustls::ClientConfig::builder_with_provider(blackhawk_pq::tls::arc_provider())
+                        .with_safe_default_protocol_versions()
+                        .map_err(std::io::Error::other)?
+                        .dangerous()
+                        .with_custom_certificate_verifier(verifier)
+                        .with_no_client_auth();
                 rustls_config.alpn_protocols = vec![b"h2".to_vec()];
 
                 let tls = tokio_rustls::TlsConnector::from(Arc::new(rustls_config));
@@ -435,8 +455,7 @@ impl LightwalletClient {
 
     /// Fetch `GetLightInfo` (chain_name used for network guard).
     pub async fn get_light_info(&mut self) -> Result<proto::LightInfo, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client.get_light_info(proto::Empty {}).await?;
         let info = response.into_inner();
         if proto_major_mismatch(&info.proto_version, CLIENT_PROTO_VERSION) {
@@ -451,23 +470,8 @@ impl LightwalletClient {
 
     /// Fetch chain tip.
     pub async fn get_chain_tip(&mut self) -> Result<proto::ChainTip, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client.get_chain_tip(proto::Empty {}).await?;
-        Ok(response.into_inner())
-    }
-
-    /// Subscribe to chain-tip notices. Moonshine's `sync` command catches up
-    /// and exits; it does not park on this stream. The RPC is here so a later
-    /// idle loop can wait on `ChainTip` (including `prev_hash`) instead of
-    /// compact blocks.
-    #[allow(dead_code)]
-    pub async fn subscribe_blocks(
-        &mut self,
-    ) -> Result<tonic::Streaming<proto::ChainTip>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
-        let response = client.subscribe_blocks(proto::Empty {}).await?;
         Ok(response.into_inner())
     }
 
@@ -476,21 +480,18 @@ impl LightwalletClient {
         &mut self,
         height: u32,
     ) -> Result<proto::TreeState, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client.get_tree_state(proto::BlockHeight { height }).await?;
         Ok(response.into_inner())
     }
 
     /// Stream checkpoint snapshot chunks from lightwalletd for instant restore.
     /// Enforces a hard total byte and chunk cap to prevent OOM DoS.
-    #[allow(dead_code)]
     pub async fn get_checkpoint_snapshot(
         &mut self,
         preferred_height: u32,
     ) -> Result<Vec<proto::CheckpointSnapshot>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::CheckpointRequest { preferred_height };
         let response = client.get_checkpoint_snapshot(req).await?;
         let mut stream = response.into_inner();
@@ -514,8 +515,7 @@ impl LightwalletClient {
         extra_omr_clues: Vec<proto::OutputOmrClue>,
         omr_clue_output_index: u32,
     ) -> Result<proto::SendResponse, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::RawTransaction {
             data: raw_tx,
             omr_clue,
@@ -535,8 +535,7 @@ impl LightwalletClient {
         if tx_hash.len() != 32 {
             return Err(format!("tx_hash must be 32 bytes, got {}", tx_hash.len()).into());
         }
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         match client
             .get_transaction(proto::TxHash {
                 hash: tx_hash.to_vec(),
@@ -590,8 +589,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<tonic::Streaming<proto::CompactBlock>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BlockRange {
             start_height: start,
             end_height: end,
@@ -601,21 +599,16 @@ impl LightwalletClient {
         Ok(response.into_inner())
     }
 
-    /// Fetch a single compact block by height.
-    ///
-    /// Sync uses range and sparse fetches. This wrapper stays for a one-height call.
-    #[allow(dead_code)]
+    /// Fetch a single compact block by height (reorg anchor checks and
+    /// single-height repairs).
     pub async fn get_block(&mut self, height: u32) -> Result<proto::CompactBlock, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client.get_block(proto::BlockHeight { height }).await?;
         Ok(response.into_inner())
     }
 
-    /// Sparse fetch: compact blocks at specific heights.
-    ///
-    /// Prefers `GetCompactBlocksAtHeights`; falls back to N× `GetBlock` if the
-    /// RPC is unimplemented / unavailable.
+    /// Sparse fetch: compact blocks at specific heights via
+    /// `GetCompactBlocksAtHeights` (heights are sorted and de-duplicated).
     pub async fn get_compact_blocks_at_heights(
         &mut self,
         heights: &[u32],
@@ -623,8 +616,7 @@ impl LightwalletClient {
         if heights.is_empty() {
             return Ok(Vec::new());
         }
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
 
         let mut unique: Vec<u32> = heights.to_vec();
         unique.sort_unstable();
@@ -654,8 +646,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<tonic::Streaming<proto::NoteCommitmentUpdate>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BlockRange {
             start_height: start,
             end_height: end,
@@ -671,8 +662,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<tonic::Streaming<proto::NullifierUpdate>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BlockRange {
             start_height: start,
             end_height: end,
@@ -687,8 +677,7 @@ impl LightwalletClient {
         &mut self,
         contract_id: &str,
     ) -> Result<proto::ZkasResponse, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::ContractId {
             id: contract_id.to_string(),
         };
@@ -698,30 +687,8 @@ impl LightwalletClient {
 
     /// Fetch OMR capabilities from the server.
     pub async fn get_omr_capabilities(&mut self) -> Result<proto::OmrCapabilities, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client.get_omr_capabilities(proto::Empty {}).await?;
-        Ok(response.into_inner())
-    }
-
-    /// UnifOMR Round 1: linear AHE partial-decrypt digest (ePrint 2026/910).
-    ///
-    /// Pass one or more detection keys (cap 16 on server). Used when the
-    /// process has no pooled handle, and again after the server returns
-    /// `NOT_FOUND` for that handle. Sync currently goes through the pool RPC.
-    #[allow(dead_code)]
-    pub async fn get_unif_omr_digest(
-        &mut self,
-        detection_keys: Vec<Vec<u8>>,
-        start: u32,
-        end: u32,
-    ) -> Result<proto::OmrDigestResponse, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
-        let stream = detection_key_chunks(detection_keys, start, end);
-        let response = client
-            .get_unif_omr_digest(tonic::Request::new(stream))
-            .await?;
         Ok(response.into_inner())
     }
 
@@ -732,9 +699,8 @@ impl LightwalletClient {
         &mut self,
         detection_keys: Vec<Vec<u8>>,
     ) -> Result<proto::DetectionKeyHandle, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
-        let stream = detection_key_chunks(detection_keys, 0, 0);
+        let mut client = self.rpc().await?;
+        let stream = detection_key_chunks(detection_keys);
         let response = client
             .register_detection_key(tonic::Request::new(stream))
             .await?;
@@ -748,8 +714,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<proto::OmrDigestResponse, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client
             .get_unif_omr_digest_from_pool(proto::PoolDigestRequest {
                 handle: handle.to_vec(),
@@ -768,8 +733,7 @@ impl LightwalletClient {
         end: u32,
         limb_index: u32,
     ) -> Result<proto::BatchPirResponse, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BatchPirRequest {
             query_ciphertexts,
             start_height: start,
@@ -790,8 +754,7 @@ impl LightwalletClient {
         limb_index: u32,
         limb_count: u32,
     ) -> Result<Result<tonic::Streaming<proto::BatchPirChunk>, tonic::Status>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BatchPirRequest {
             query_ciphertexts,
             start_height: start,
@@ -811,8 +774,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<tonic::Streaming<proto::CompactOutputBody>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let req = proto::BlockRange {
             start_height: start,
             end_height: end,
@@ -829,8 +791,7 @@ impl LightwalletClient {
         end: u32,
         func_code: u32,
     ) -> Result<tonic::Streaming<proto::CompactOutputBody>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client
             .get_compact_outputs_by_func(proto::FuncBlockRange {
                 start_height: start,
@@ -847,8 +808,7 @@ impl LightwalletClient {
         start: u32,
         end: u32,
     ) -> Result<tonic::Streaming<proto::CompactDaoCall>, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client
             .get_compact_dao_calls(proto::BlockRange {
                 start_height: start,
@@ -873,8 +833,7 @@ impl LightwalletClient {
         ownership_proof: Vec<u8>,
         key_version: u64,
     ) -> Result<(), Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         client
             .register_clue_public_key(proto::CluePublicKeyRegistration {
                 payment_pubkey,
@@ -891,8 +850,7 @@ impl LightwalletClient {
         &mut self,
         payment_pubkey: Vec<u8>,
     ) -> Result<proto::CluePublicKey, Box<dyn Error>> {
-        self.connect().await?;
-        let mut client = self.client.clone().unwrap();
+        let mut client = self.rpc().await?;
         let response = client
             .get_clue_public_key(proto::PaymentPubkey { payment_pubkey })
             .await?;
@@ -940,6 +898,9 @@ mod tests {
         assert_eq!(parse_tls_pin_hex(colon_fmt).unwrap(), bytes);
         assert!(parse_tls_pin_hex("short").is_err());
         assert!(parse_tls_pin_hex(&format!("{valid}00")).is_err());
+        // A stray character is an error, not silently dropped.
+        assert!(parse_tls_pin_hex(&format!("{valid}z")).is_err());
+        assert!(parse_tls_pin_hex(&format!("sha256={valid}")).is_err());
     }
 
     #[test]

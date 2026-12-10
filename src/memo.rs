@@ -47,14 +47,14 @@ pub fn build_omr_memo(
     let clue_seed: [u8; 32] = hasher.finalize().into();
 
     let memo_text = user_memo.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(text) = memo_text {
-        if text.len() > MAX_PAYMENT_MEMO_BYTES {
-            return Err(format!(
-                "memo exceeds {} bytes (UTF-8 length {})",
-                MAX_PAYMENT_MEMO_BYTES,
-                text.len()
-            ));
-        }
+    if let Some(text) = memo_text
+        && text.len() > MAX_PAYMENT_MEMO_BYTES
+    {
+        return Err(format!(
+            "memo exceeds {} bytes (UTF-8 length {})",
+            MAX_PAYMENT_MEMO_BYTES,
+            text.len()
+        ));
     }
 
     let mut buf = Vec::with_capacity(36 + memo_text.map_or(0, |t| t.len()));
@@ -119,8 +119,8 @@ mod tests {
 
 #[cfg(test)]
 use darkfi_sdk::crypto::SecretKey;
-use darkfi_sdk::crypto::{note::AeadEncryptedNote, PublicKey};
-use darkfi_serial::{serialize, Decodable, Encodable};
+use darkfi_sdk::crypto::{PublicKey, note::AeadEncryptedNote};
+use darkfi_serial::{Decodable, Encodable, serialize};
 
 #[derive(Clone, Debug)]
 struct OmrMetadataBlob(Vec<u8>);

@@ -8,11 +8,9 @@ use crate::tx_status;
 use crate::wallet::Wallet;
 use crate::{contract_ops, dao_ops, token};
 use clap::Subcommand;
-use darkfi::zk::halo2::Field;
 use darkfi_money_contract::client::OwnCoin;
-use darkfi_sdk::bridgetree::Position;
 use darkfi_sdk::crypto::keypair::Address;
-use darkfi_sdk::crypto::{pasta_prelude::PrimeField, FuncId, PublicKey, SecretKey};
+use darkfi_sdk::crypto::{FuncId, PublicKey, SecretKey, pasta_prelude::PrimeField};
 use darkfi_sdk::pasta::pallas;
 use darkfi_serial::Decodable;
 use std::error::Error;
@@ -476,34 +474,37 @@ pub async fn run_dao(
             let Some(toml_str) = w.db.get_dao_toml(&name)? else {
                 return Err(format!("DAO '{name}' not found").into());
             };
-            if let Ok(dao) = dao_ops::parse_dao_params(&toml_str, &w.db) {
-                let dao_bulla = dao.to_bulla();
-                let dao_spend_hook = dao_ops::dao_spend_hook();
-                let network = Wallet::sdk_network(&config.network);
-                let std_addr = darkfi_sdk::crypto::keypair::Address::from(
-                    darkfi_sdk::crypto::keypair::StandardAddress::from_public(
-                        network,
-                        dao.notes_public_key,
-                    ),
-                );
-                println!("DAO: {name}");
-                println!("  Bulla:             {dao_bulla}");
-                println!("  Spend Hook:        {dao_spend_hook}");
-                println!("  Treasury Address:  {std_addr}");
-                println!("  Gov Token:         {}", dao.gov_token_id);
-                println!("  Proposer Limit:    {} atomic", dao.proposer_limit);
-                println!("  Quorum:            {} atomic", dao.quorum);
-                println!("  Early Exec Quorum: {} atomic", dao.early_exec_quorum);
-                println!(
-                    "  Approval Ratio:    {:.2}% ({}/{})",
-                    (dao.approval_ratio_quot as f64 / dao.approval_ratio_base as f64) * 100.0,
-                    dao.approval_ratio_quot,
-                    dao.approval_ratio_base
-                );
-            } else {
-                println!(
-                    "DAO '{name}' is stored in wallet (metadata could not be parsed cleanly)."
-                );
+            match dao_ops::parse_dao_params(&toml_str, &w.db) {
+                Ok(dao) => {
+                    let dao_bulla = dao.to_bulla();
+                    let dao_spend_hook = dao_ops::dao_spend_hook();
+                    let network = Wallet::sdk_network(&config.network);
+                    let std_addr = darkfi_sdk::crypto::keypair::Address::from(
+                        darkfi_sdk::crypto::keypair::StandardAddress::from_public(
+                            network,
+                            dao.notes_public_key,
+                        ),
+                    );
+                    println!("DAO: {name}");
+                    println!("  Bulla:             {dao_bulla}");
+                    println!("  Spend Hook:        {dao_spend_hook}");
+                    println!("  Treasury Address:  {std_addr}");
+                    println!("  Gov Token:         {}", dao.gov_token_id);
+                    println!("  Proposer Limit:    {} atomic", dao.proposer_limit);
+                    println!("  Quorum:            {} atomic", dao.quorum);
+                    println!("  Early Exec Quorum: {} atomic", dao.early_exec_quorum);
+                    println!(
+                        "  Approval Ratio:    {:.2}% ({}/{})",
+                        (dao.approval_ratio_quot as f64 / dao.approval_ratio_base as f64) * 100.0,
+                        dao.approval_ratio_quot,
+                        dao.approval_ratio_base
+                    );
+                }
+                _ => {
+                    println!(
+                        "DAO '{name}' is stored in wallet (metadata could not be parsed cleanly)."
+                    );
+                }
             }
             export_secret_dao_toml(&toml_str, show_secret, out, false)?;
         }
@@ -550,7 +551,10 @@ pub async fn run_dao(
                 };
                 let bulla_b58 = bs58::encode(&bulla).into_string();
                 let tx_hex = hex::encode(&tx);
-                println!("  [Block {h}] Kind: {kind_str:17} | Bulla: {bulla_b58} | TX: {tx_hex} (payload: {} bytes)", payload.len());
+                println!(
+                    "  [Block {h}] Kind: {kind_str:17} | Bulla: {bulla_b58} | TX: {tx_hex} (payload: {} bytes)",
+                    payload.len()
+                );
             }
         }
         DaoSubcommand::Mint { name, fee } => {
@@ -901,8 +905,8 @@ async fn visible_money_output_notes(
     tx: &darkfi::tx::Transaction,
 ) -> Result<Vec<(u32, darkfi_sdk::crypto::note::AeadEncryptedNote)>, Box<dyn Error>> {
     use darkfi_money_contract::{
-        model::{MoneyFeeParamsV1, MoneyTokenMintParamsV1, MoneyTransferParamsV1},
         MoneyFunction,
+        model::{MoneyFeeParamsV1, MoneyTokenMintParamsV1, MoneyTransferParamsV1},
     };
     use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
     use darkfi_serial::deserialize_async;
@@ -1028,14 +1032,7 @@ async fn broadcast_builder(
         let p_idx = (0..total_outputs)
             .find(|idx| !own_indexes.contains(idx))
             .unwrap_or(0);
-        let own_clue_pk = w.wallet_secret_bytes().ok().and_then(|sb| {
-            darkfi_lightwalletd::unifomr::clue_keypair_from_wallet(
-                &sb,
-                Wallet::network_byte(&config.network),
-            )
-            .ok()
-            .map(|(_sk, pk)| pk)
-        });
+        let own_clue_pk = w.own_clue_public_key(&config.network).ok();
         let primary = if let (Some(rpk), false) = (recipient_pk, own_indexes.contains(&p_idx)) {
             let net_byte = Wallet::network_byte(&config.network);
             let rpk_bytes = rpk.to_bytes();
@@ -1204,107 +1201,12 @@ fn pick_fee_coin(
             .ok_or("Money Merkle tree missing — run: moonshine sync --rebuild-merkle")?;
     let tree: darkfi_sdk::crypto::MerkleTree =
         Decodable::decode(&mut std::io::Cursor::new(&tree_bytes))?;
-    let unspent = w.db.list_unspent_full()?;
     let mut best: Option<OwnCoin> = None;
-    for (_tx, _idx, val, tok, cb, vb, tb, hook, ud, lpos, commitment, owner_secret) in unspent {
-        let Ok(val_u64) = u64::try_from(val) else {
-            continue;
-        };
-        if val_u64 < fee || !crate::db::WalletDb::is_drk_token(&tok) {
+    let drk = Some(*darkfi_money_contract::model::DARK_TOKEN_ID);
+    for coin in crate::coins::spendable_coins(&w.db.list_unspent_full()?, drk, true) {
+        if coin.note.value < fee {
             continue;
         }
-        if owner_secret.len() < 32 || cb.len() < 32 || vb.len() < 32 || tb.len() < 32 {
-            continue;
-        }
-        let mut sk_arr = [0u8; 32];
-        sk_arr.copy_from_slice(&owner_secret[..32]);
-        let Ok(secret) = SecretKey::from_bytes(sk_arr) else {
-            continue;
-        };
-        let Some(coin_blind) = ({
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&cb[..32]);
-            pallas::Base::from_repr(a).into_option()
-        }) else {
-            continue;
-        };
-        let Some(value_blind) = ({
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&vb[..32]);
-            pallas::Scalar::from_repr(a).into_option()
-        }) else {
-            continue;
-        };
-        let Some(token_blind) = ({
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&tb[..32]);
-            pallas::Base::from_repr(a).into_option()
-        }) else {
-            continue;
-        };
-        let token_id = if crate::db::WalletDb::is_drk_token(&tok) {
-            *darkfi_money_contract::model::DARK_TOKEN_ID
-        } else {
-            let Ok(decoded) = hex::decode(&tok) else {
-                continue;
-            };
-            let Ok(arr) = <[u8; 32]>::try_from(decoded.as_slice()) else {
-                continue;
-            };
-            let Ok(tid) = darkfi_money_contract::model::TokenId::from_bytes(arr) else {
-                continue;
-            };
-            tid
-        };
-        let mut hook_bytes = [0u8; 32];
-        if hook.len() == 32 {
-            hook_bytes.copy_from_slice(&hook);
-        } else if !hook.is_empty() {
-            hook_bytes[0] = hook[0];
-        }
-        let Ok(spend_hook) = FuncId::from_bytes(hook_bytes) else {
-            continue;
-        };
-        if spend_hook != FuncId::none() {
-            continue;
-        }
-        let user_data = if ud.len() == 32 {
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&ud);
-            pallas::Base::from_repr(a)
-                .into_option()
-                .unwrap_or(pallas::Base::ZERO)
-        } else {
-            pallas::Base::ZERO
-        };
-        let note = darkfi_money_contract::client::MoneyNote {
-            value: val_u64,
-            token_id,
-            coin_blind: darkfi_sdk::crypto::Blind(coin_blind),
-            value_blind: darkfi_sdk::crypto::Blind(value_blind),
-            token_blind: darkfi_sdk::crypto::Blind(token_blind),
-            spend_hook,
-            user_data,
-            memo: Vec::new(),
-        };
-        let derived = darkfi_money_contract::model::CoinAttributes {
-            public_key: PublicKey::from_secret(secret),
-            value: val_u64,
-            token_id,
-            spend_hook,
-            user_data,
-            blind: darkfi_sdk::crypto::Blind(coin_blind),
-        }
-        .to_coin();
-        if derived.to_bytes().as_slice() != commitment.as_slice() {
-            continue;
-        }
-        let coin = OwnCoin {
-            coin: derived,
-            note,
-            secret,
-            leaf_position: Position::from(lpos as u64),
-        };
         if crate::tx_builder::assert_witness_at_tip(
             &tree,
             darkfi_sdk::crypto::MerkleNode::from(coin.coin.inner()),
@@ -1314,7 +1216,7 @@ fn pick_fee_coin(
         {
             continue;
         }
-        if best.as_ref().map(|c| c.note.value).unwrap_or(0) < coin.note.value {
+        if best.as_ref().is_none_or(|c| c.note.value < coin.note.value) {
             best = Some(coin);
         }
     }
@@ -1355,24 +1257,24 @@ pub fn parse_user_data(s: &str) -> Result<pallas::Base, Box<dyn Error>> {
         return Ok(pallas::Base::from(n));
     }
     // Try base58 (standard encoding for Bullas in drk and deploy-a-dao guide)
-    if let Ok(bytes) = bs58::decode(s).into_vec() {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            if let Some(f) = pallas::Base::from_repr(arr).into_option() {
-                return Ok(f);
-            }
+    if let Ok(bytes) = bs58::decode(s).into_vec()
+        && bytes.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        if let Some(f) = pallas::Base::from_repr(arr).into_option() {
+            return Ok(f);
         }
     }
     // Try hex (with or without 0x prefix)
     let clean_hex = s.trim_start_matches("0x");
-    if let Ok(bytes) = hex::decode(clean_hex) {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            if let Some(f) = pallas::Base::from_repr(arr).into_option() {
-                return Ok(f);
-            }
+    if let Ok(bytes) = hex::decode(clean_hex)
+        && bytes.len() == 32
+    {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        if let Some(f) = pallas::Base::from_repr(arr).into_option() {
+            return Ok(f);
         }
     }
     Err("user_data must be u64 integer, 32-byte base58 bulla, or 32-byte hex".into())
@@ -1383,8 +1285,8 @@ mod tests {
     use super::*;
     use crate::db::WalletDb;
     use crate::wallet::Wallet;
-    use darkfi_sdk::crypto::pasta_prelude::PrimeField;
     use darkfi_sdk::crypto::Keypair;
+    use darkfi_sdk::crypto::pasta_prelude::{Field, PrimeField};
 
     #[test]
     fn collect_wallet_secrets_returns_all_derived_addresses() {
@@ -1409,12 +1311,12 @@ mod tests {
     #[tokio::test]
     async fn visible_money_output_notes_counts_token_mint_outputs() {
         use darkfi::tx::{ContractCallLeaf, Transaction, TransactionBuilder};
-        use darkfi_money_contract::client::MoneyNote;
-        use darkfi_money_contract::model::{Coin, MoneyTokenMintParamsV1, DARK_TOKEN_ID};
         use darkfi_money_contract::MoneyFunction;
+        use darkfi_money_contract::client::MoneyNote;
+        use darkfi_money_contract::model::{Coin, DARK_TOKEN_ID, MoneyTokenMintParamsV1};
+        use darkfi_sdk::crypto::Blind;
         use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
         use darkfi_sdk::crypto::note::AeadEncryptedNote;
-        use darkfi_sdk::crypto::Blind;
         use darkfi_sdk::pasta::pallas;
         use darkfi_serial::AsyncEncodable;
 

@@ -8,24 +8,24 @@ use darkfi::{
     zkas::ZkBinary,
 };
 use darkfi_money_contract::{
+    MONEY_CONTRACT_ZKAS_AUTH_TOKEN_FREEZE_NS_V1, MONEY_CONTRACT_ZKAS_AUTH_TOKEN_MINT_NS_V1,
+    MONEY_CONTRACT_ZKAS_TOKEN_MINT_NS_V1, MoneyFunction,
     client::{
         auth_token_freeze_v1::AuthTokenFreezeCallBuilder,
         auth_token_mint_v1::AuthTokenMintCallBuilder, token_mint_v1::TokenMintCallBuilder,
     },
     model::{CoinAttributes, TokenAttributes, TokenId},
-    MoneyFunction, MONEY_CONTRACT_ZKAS_AUTH_TOKEN_FREEZE_NS_V1,
-    MONEY_CONTRACT_ZKAS_AUTH_TOKEN_MINT_NS_V1, MONEY_CONTRACT_ZKAS_TOKEN_MINT_NS_V1,
 };
 use darkfi_sdk::{
     crypto::{
-        contract_id::MONEY_CONTRACT_ID, poseidon_hash, BaseBlind, Blind, FuncId, FuncRef, Keypair,
-        PublicKey, SecretKey,
+        BaseBlind, Blind, FuncId, FuncRef, Keypair, PublicKey, SecretKey,
+        contract_id::MONEY_CONTRACT_ID, poseidon_hash,
     },
     dark_tree::DarkTree,
     pasta::pallas,
     tx::ContractCall,
 };
-use darkfi_serial::{deserialize, serialize, AsyncEncodable};
+use darkfi_serial::{AsyncEncodable, deserialize, serialize};
 use rand_core::OsRng;
 use std::error::Error;
 use std::str::FromStr;
@@ -82,20 +82,20 @@ pub fn import_mint(
 }
 
 fn parse_secret(s: &str) -> Result<SecretKey, Box<dyn Error>> {
-    if let Ok(bytes) = bs58::decode(s).into_vec() {
-        if let Ok(sk) = deserialize::<SecretKey>(&bytes) {
-            return Ok(sk);
-        }
+    if let Ok(bytes) = bs58::decode(s).into_vec()
+        && let Ok(sk) = deserialize::<SecretKey>(&bytes)
+    {
+        return Ok(sk);
     }
     let bytes = hex::decode(s.trim_start_matches("0x"))?;
     Ok(deserialize(&bytes)?)
 }
 
 fn parse_base_blind(s: &str) -> Result<BaseBlind, Box<dyn Error>> {
-    if let Ok(bytes) = bs58::decode(s).into_vec() {
-        if let Ok(b) = deserialize::<BaseBlind>(&bytes) {
-            return Ok(b);
-        }
+    if let Ok(bytes) = bs58::decode(s).into_vec()
+        && let Ok(b) = deserialize::<BaseBlind>(&bytes)
+    {
+        return Ok(b);
     }
     let bytes = hex::decode(s.trim_start_matches("0x"))?;
     Ok(deserialize(&bytes)?)

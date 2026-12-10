@@ -455,7 +455,7 @@ if [ -f "$MOONSHINE_BIN" ]; then
     report PASS "moonshine doctor"
 
     # Cleanup test wallet
-    $MOONSHINE_BIN -w e2e_test wallet delete 2>&1 || true
+    $MOONSHINE_BIN -w e2e_test wallet delete --yes 2>&1 || true
     report PASS "moonshine wallet delete"
 else
     report SKIP "moonshine integration (binary not found)"

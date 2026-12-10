@@ -59,33 +59,33 @@ pub async fn jittered_sleep(base_secs: u64) {
     tokio::time::sleep(Duration::from_secs(total)).await;
 }
 
+/// Patterns stripped from user-visible errors, in order: URLs first so their
+/// hosts are not matched twice, then onion names, IPv6, IPv4 and `host:port`.
+static REDACTIONS: std::sync::LazyLock<[(regex_lite::Regex, &'static str); 5]> =
+    std::sync::LazyLock::new(|| {
+        let re = |p: &str| regex_lite::Regex::new(p).expect("static redaction regex");
+        [
+            (re(r"(https?|tcp(\+tls)?|grpc)://[^\s]+"), "[redacted-url]"),
+            (re(r"[a-zA-Z2-7]{16,56}\.onion(:\d+)?"), "[redacted-onion]"),
+            (re(r"\[[0-9a-fA-F:]+\](:\d+)?"), "[redacted-addr]"),
+            (
+                re(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?"),
+                "[redacted-addr]",
+            ),
+            (
+                re(r"\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)+:\d+\b"),
+                "[redacted-addr]",
+            ),
+        ]
+    });
+
 /// Redact sensitive information (URLs, IPs, IPv6, `.onion`, `host:port`) from error messages.
 pub fn redact_sync_error(msg: &str) -> String {
-    let mut result = msg.to_string();
-
-    let url_re = regex_lite::Regex::new(r"(https?|tcp(\+tls)?|grpc)://[^\s]+").unwrap();
-    result = url_re.replace_all(&result, "[redacted-url]").to_string();
-
-    let onion_re = regex_lite::Regex::new(r"[a-zA-Z2-7]{16,56}\.onion(:\d+)?").unwrap();
-    result = onion_re
-        .replace_all(&result, "[redacted-onion]")
-        .to_string();
-
-    let ipv6_re = regex_lite::Regex::new(r"\[[0-9a-fA-F:]+\](:\d+)?").unwrap();
-    result = ipv6_re.replace_all(&result, "[redacted-addr]").to_string();
-
-    let ip_re = regex_lite::Regex::new(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?").unwrap();
-    result = ip_re.replace_all(&result, "[redacted-addr]").to_string();
-
-    let hostport_re = regex_lite::Regex::new(
-        r"\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)+:\d+\b",
-    )
-    .unwrap();
-    result = hostport_re
-        .replace_all(&result, "[redacted-addr]")
-        .to_string();
-
-    result
+    REDACTIONS
+        .iter()
+        .fold(msg.to_string(), |acc, (re, replacement)| {
+            re.replace_all(&acc, *replacement).into_owned()
+        })
 }
 
 /// Result of a sync cycle.
@@ -125,10 +125,8 @@ pub struct DecryptedNote {
     pub coin_blind: Vec<u8>,
     pub value_blind: Vec<u8>,
     pub token_blind: Vec<u8>,
-    /// First byte of spend_hook field (matches `insert_note` `Option<u8>`).
-    pub spend_hook: u8,
     /// Full 32-byte `FuncId::to_repr()` — required for `CoinAttributes::to_coin()`.
-    pub spend_hook_bytes: Vec<u8>,
+    pub spend_hook: Vec<u8>,
     pub user_data: Vec<u8>,
 }
 
@@ -147,17 +145,17 @@ impl darkfi_serial::Decodable for RemainingBytes {
 pub(super) fn aead_note_candidates(
     encrypted_note: &[u8],
 ) -> Vec<darkfi_sdk::crypto::note::AeadEncryptedNote> {
-    use darkfi_sdk::crypto::note::AeadEncryptedNote;
     use darkfi_sdk::crypto::PublicKey;
+    use darkfi_sdk::crypto::note::AeadEncryptedNote;
     use darkfi_serial::Decodable;
     use std::io::Cursor;
 
     let mut out = Vec::new();
     let mut cursor = Cursor::new(encrypted_note);
-    if let Ok(n) = AeadEncryptedNote::decode(&mut cursor) {
-        if cursor.position() as usize == encrypted_note.len() {
-            out.push(n);
-        }
+    if let Ok(n) = AeadEncryptedNote::decode(&mut cursor)
+        && cursor.position() as usize == encrypted_note.len()
+    {
+        out.push(n);
     }
     if encrypted_note.len() >= 48 {
         let mut c = Cursor::new(encrypted_note);
@@ -230,8 +228,7 @@ pub(super) fn decrypted_from_money_note(
     let mut user_data = Vec::new();
     note.user_data.encode(&mut user_data).ok()?;
 
-    let spend_hook_bytes = note.spend_hook.inner().to_repr().to_vec();
-    let spend_hook = spend_hook_bytes.first().copied().unwrap_or(0);
+    let spend_hook = note.spend_hook.inner().to_repr().to_vec();
     let memo = {
         let raw = &note.memo;
         if raw.is_empty() {
@@ -252,7 +249,6 @@ pub(super) fn decrypted_from_money_note(
         value_blind,
         token_blind,
         spend_hook,
-        spend_hook_bytes,
         user_data,
     })
 }
@@ -269,7 +265,7 @@ pub fn derived_coin_from_note(note: &DecryptedNote, wallet_key: &[u8]) -> Option
         || note.token_id.len() != 32
         || note.coin_blind.len() != 32
         || note.user_data.len() != 32
-        || note.spend_hook_bytes.len() != 32
+        || note.spend_hook.len() != 32
     {
         return None;
     }
@@ -280,7 +276,7 @@ pub fn derived_coin_from_note(note: &DecryptedNote, wallet_key: &[u8]) -> Option
     tok.copy_from_slice(&note.token_id);
     let token_id = TokenId::from_bytes(tok).ok()?;
     let mut hook = [0u8; 32];
-    hook.copy_from_slice(&note.spend_hook_bytes);
+    hook.copy_from_slice(&note.spend_hook);
     let spend_hook = FuncId::from_bytes(hook).ok()?;
     let coin_blind = pallas::Base::decode(&mut Cursor::new(&note.coin_blind)).ok()?;
     let user_data = pallas::Base::decode(&mut Cursor::new(&note.user_data)).ok()?;
@@ -303,7 +299,7 @@ pub fn derived_coin_from_note(note: &DecryptedNote, wallet_key: &[u8]) -> Option
 /// supplemental blocks at the same height (e.g. `TOKEN_MINT` extra blocks)
 /// never collide with regular compact blocks.
 pub(super) type TrialHits =
-    std::collections::HashMap<(usize, usize, usize), (DecryptedNote, Vec<u8>)>;
+    std::collections::HashMap<(usize, usize, usize), (DecryptedNote, crate::db::Secret)>;
 
 /// Strip outputs from supplemental `TOKEN_MINT` blocks that are already present
 /// in `in_window` (matching `(height, tx_hash, coin)`), avoiding duplicate work
@@ -347,12 +343,12 @@ pub(super) const MONEY_FUNC_AUTH_TOKEN_FREEZE: u32 = 0x05;
 pub(super) const MONEY_FUNC_TOKEN_MINT: u32 = 0x06;
 
 pub(super) fn batch_open_blocks(
-    secrets: &[Vec<u8>],
+    secrets: &[crate::db::Secret],
     blocks: &[crate::client::proto::CompactBlock],
 ) -> TrialHits {
+    use darkfi_sdk::crypto::SecretKey;
     use darkfi_sdk::crypto::note::AeadEncryptedNote;
     use darkfi_sdk::crypto::util::fp_mod_fv;
-    use darkfi_sdk::crypto::SecretKey;
     use darkfi_serial::Decodable;
     use std::io::Cursor;
 
@@ -560,11 +556,7 @@ pub fn trial_decrypt_fail_reason(encrypted_note: &[u8], wallet_key: &[u8]) -> &'
             return "ok";
         }
     }
-    if aead_ok {
-        "note_parse"
-    } else {
-        "aead"
-    }
+    if aead_ok { "note_parse" } else { "aead" }
 }
 
 /// Ensure lightwalletd `chain_name` matches the configured wallet network name (`mainnet`, `testnet`, `localnet`).
@@ -615,7 +607,7 @@ pub fn ensure_chain_matches_network(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn compute_supplemental_heights(
     scan_start: u32,
     scan_end: u32,

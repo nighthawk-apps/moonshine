@@ -11,23 +11,24 @@ use darkfi::{
     zkas::ZkBinary,
 };
 use darkfi_money_contract::{
+    MONEY_CONTRACT_ZKAS_FEE_NS_V1, MoneyFunction,
     client::{
-        fee_v1::{create_fee_proof, FeeCallInput, FeeCallOutput},
-        money_call_nullifiers, MoneyNote, OwnCoin,
+        MoneyNote, OwnCoin,
+        fee_v1::{FeeCallInput, FeeCallOutput, create_fee_proof},
+        money_call_nullifiers,
     },
-    model::{MoneyFeeParamsV1, MoneyTransferParamsV1, Nullifier, DARK_TOKEN_ID},
-    MoneyFunction, MONEY_CONTRACT_ZKAS_FEE_NS_V1,
+    model::{DARK_TOKEN_ID, MoneyFeeParamsV1, MoneyTransferParamsV1, Nullifier},
 };
 use darkfi_sdk::{
     crypto::pasta_prelude::PrimeField,
     crypto::{
-        contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, poseidon_hash, Blind, FuncId,
-        MerkleNode, MerkleTree, PublicKey, SecretKey,
+        Blind, FuncId, MerkleNode, MerkleTree, PublicKey, SecretKey,
+        contract_id::MONEY_CONTRACT_ID, note::AeadEncryptedNote, poseidon_hash,
     },
     pasta::pallas,
     tx::ContractCall,
 };
-use darkfi_serial::{deserialize, AsyncEncodable, Encodable};
+use darkfi_serial::{AsyncEncodable, Encodable, deserialize};
 use std::error::Error;
 
 /// Append a fee call and sign. Returns the tx plus spent fee nullifier/commitment.
@@ -63,32 +64,33 @@ pub async fn finish_with_native_fee(
 
     let spent_nullifiers = collect_spent_nullifiers(&mut tx_builder).await?;
 
-    let (coin, fee_tree, is_tx_local) = if let Some((coin, local_tree)) =
-        mark_tx_local_output_for_fee(
-            &mut tx_builder,
-            wallet_secrets,
-            &spent_nullifiers,
-            fee,
-            change_output_idx,
-        )? {
-        (coin, local_tree, true)
-    } else {
-        let coin = fee_coin
-            .ok_or("Not enough native tokens to pay for fee (need leftover DRK or change ≥ fee)")?;
-        let tree = tree.ok_or("Money Merkle tree missing for fee coin")?;
-        if coin.note.token_id != *DARK_TOKEN_ID {
-            return Err("fee coin must be native DRK".into());
+    let (coin, fee_tree, is_tx_local) = match mark_tx_local_output_for_fee(
+        &mut tx_builder,
+        wallet_secrets,
+        &spent_nullifiers,
+        fee,
+        change_output_idx,
+    )? {
+        Some((coin, local_tree)) => (coin, local_tree, true),
+        _ => {
+            let coin = fee_coin.ok_or(
+                "Not enough native tokens to pay for fee (need leftover DRK or change ≥ fee)",
+            )?;
+            let tree = tree.ok_or("Money Merkle tree missing for fee coin")?;
+            if coin.note.token_id != *DARK_TOKEN_ID {
+                return Err("fee coin must be native DRK".into());
+            }
+            if coin.note.spend_hook != FuncId::none() {
+                return Err("refusing to spend contract-hooked coin for fee".into());
+            }
+            if coin.note.value < fee {
+                return Err("fee coin too small".into());
+            }
+            if spent_nullifiers.contains(&coin.nullifier()) {
+                return Err("fee coin already spent in this transaction".into());
+            }
+            (coin, tree.clone(), false)
         }
-        if coin.note.spend_hook != FuncId::none() {
-            return Err("refusing to spend contract-hooked coin for fee".into());
-        }
-        if coin.note.value < fee {
-            return Err("fee coin too small".into());
-        }
-        if spent_nullifiers.contains(&coin.nullifier()) {
-            return Err("fee coin already spent in this transaction".into());
-        }
-        (coin, tree.clone(), false)
     };
 
     let expected_root = if is_tx_local {
@@ -137,15 +139,15 @@ pub async fn finish_with_native_fee(
         token_blind,
         signature_secret,
     )?;
-    if let Some(expected) = expected_root {
-        if expected != public_inputs.merkle_root {
-            return Err(format!(
-                "fee proof Merkle root mismatch: {} vs {}",
-                hex::encode(public_inputs.merkle_root.to_bytes()),
-                hex::encode(expected.to_bytes())
-            )
-            .into());
-        }
+    if let Some(expected) = expected_root
+        && expected != public_inputs.merkle_root
+    {
+        return Err(format!(
+            "fee proof Merkle root mismatch: {} vs {}",
+            hex::encode(public_inputs.merkle_root.to_bytes()),
+            hex::encode(expected.to_bytes())
+        )
+        .into());
     }
 
     let note = MoneyNote {
@@ -215,10 +217,10 @@ async fn collect_spent_nullifiers(
         if call.data.is_money_fee() {
             return Err("Fee call already exists".into());
         }
-        if call.data.contract_id == *MONEY_CONTRACT_ID {
-            if let Ok(nullifiers) = money_call_nullifiers(&call.data).await {
-                spent.extend(nullifiers);
-            }
+        if call.data.contract_id == *MONEY_CONTRACT_ID
+            && let Ok(nullifiers) = money_call_nullifiers(&call.data).await
+        {
+            spent.extend(nullifiers);
         }
     }
     Ok(spent)
@@ -412,14 +414,16 @@ mod tests {
         assert_eq!(shuffled.2.value, 15_000_000);
 
         // No tagged change: do not spend a payment that landed at idx >= 1.
-        assert!(select_tx_local_fee_candidate(
-            &[change2.clone(), payment_tail.clone()],
-            &[kp.secret],
-            &[],
-            5_000_000,
-            None,
-        )
-        .is_none());
+        assert!(
+            select_tx_local_fee_candidate(
+                &[change2.clone(), payment_tail.clone()],
+                &[kp.secret],
+                &[],
+                5_000_000,
+                None,
+            )
+            .is_none()
+        );
         // The tag is the change output, even when a larger payment sits in front of it.
         let tagged_tail = select_tx_local_fee_candidate(
             &[payment_tail.clone(), change2.clone()],
@@ -434,24 +438,28 @@ mod tests {
 
         // A change output that is too small must not fall through to a later payment.
         let tiny = mk_out(&kp, 1, FuncId::none(), vec![]);
-        assert!(select_tx_local_fee_candidate(
-            &[tiny, payment_tail],
-            &[kp.secret],
-            &[],
-            5_000_000,
-            Some(0),
-        )
-        .is_none());
+        assert!(
+            select_tx_local_fee_candidate(
+                &[tiny, payment_tail],
+                &[kp.secret],
+                &[],
+                5_000_000,
+                Some(0),
+            )
+            .is_none()
+        );
 
         // Single memoized payment output must not be selected, even when tagged.
-        assert!(select_tx_local_fee_candidate(
-            std::slice::from_ref(&pay0),
-            &[kp.secret],
-            &[],
-            5_000_000,
-            Some(0)
-        )
-        .is_none());
+        assert!(
+            select_tx_local_fee_candidate(
+                std::slice::from_ref(&pay0),
+                &[kp.secret],
+                &[],
+                5_000_000,
+                Some(0)
+            )
+            .is_none()
+        );
         assert!(
             select_tx_local_fee_candidate(&[pay0], &[kp.secret], &[], 5_000_000, None).is_none()
         );
@@ -479,13 +487,15 @@ mod tests {
             kp.secret.inner(),
             spent_change.coin.inner(),
         ]));
-        assert!(select_tx_local_fee_candidate(
-            &[spent_change],
-            &[kp.secret],
-            &[spent_nf],
-            5_000_000,
-            Some(0),
-        )
-        .is_none());
+        assert!(
+            select_tx_local_fee_candidate(
+                &[spent_change],
+                &[kp.secret],
+                &[spent_nf],
+                5_000_000,
+                Some(0),
+            )
+            .is_none()
+        );
     }
 }

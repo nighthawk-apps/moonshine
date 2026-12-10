@@ -390,7 +390,7 @@ fn batch_open_and_trial_decrypt_multi_output_and_extra_token_mint_no_collision()
     let engine = SyncEngine::new(
         db,
         "http://127.0.0.1:9067",
-        vec![sk_bytes],
+        vec![sk_bytes.into()],
         None,
         0x01,
         false,
@@ -474,7 +474,7 @@ fn batch_open_blocks_enforces_trailing_byte_check_and_falls_back() {
         }],
     };
 
-    let hits = batch_open_blocks(&[sk_bytes], &[block]);
+    let hits = batch_open_blocks(&[sk_bytes.into()], &[block]);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits.get(&(0, 0, 0)).unwrap().0.value, 123_456);
 }

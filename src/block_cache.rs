@@ -26,11 +26,11 @@
 //! This is a light-wallet cache only — not a darkfid block store.
 
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit},
 };
 use rand::RngCore;
-use rusqlite::{params, Connection, Result as SqlResult};
+use rusqlite::{Connection, Result as SqlResult, params};
 use std::path::Path;
 use zeroize::Zeroize;
 
@@ -103,10 +103,10 @@ impl BlockCache {
     /// Open or create the block cache database using an unwrapped 32-byte key
     /// from the wallet database (never derived directly from raw passphrase).
     pub fn open(path: &str, mut key: [u8; 32]) -> SqlResult<Self> {
-        if let Some(parent) = Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                crate::secret_wrap::ensure_dir_0700(parent).map_err(sql_err)?;
-            }
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::secret_wrap::ensure_dir_0700(parent).map_err(sql_err)?;
         }
         let conn = Connection::open(path)?;
         crate::secret_wrap::set_file_mode_0600(Path::new(path)).map_err(sql_err)?;
@@ -267,7 +267,7 @@ impl BlockCache {
     }
 
     /// Prune blocks below a given height.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn prune_below(&self, height: u32) -> SqlResult<usize> {
         let rows = self.conn.execute(
             "DELETE FROM compact_blocks WHERE height < ?1",

@@ -33,10 +33,15 @@ pub fn emit_fail(reason: &str) {
         slot.take()
     };
     if let Some((kind, phase)) = active {
-        emit(
-            kind, phase, "fail", "failed", "", None, "", None, "", reason,
-        );
+        emit_failure(kind, phase, "", reason);
     }
+}
+
+/// Print a failure line for `kind` at `phase` (no amount or token).
+pub fn emit_failure(kind: &str, phase: &str, hash: &str, reason: &str) {
+    emit(
+        kind, phase, "fail", "failed", hash, None, "", None, "", reason,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,11 +119,7 @@ pub fn stored_state(height: u32) -> &'static str {
 }
 
 fn blank(value: &str) -> &str {
-    if value.is_empty() {
-        "-"
-    } else {
-        value
-    }
+    if value.is_empty() { "-" } else { value }
 }
 
 fn field(key: &str, value: &str) -> String {

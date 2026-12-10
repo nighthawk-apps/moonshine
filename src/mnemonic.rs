@@ -44,10 +44,9 @@ use std::str::FromStr;
 use hmac::Hmac;
 use num_bigint::BigUint;
 use num_traits::identities::{One, Zero};
-use pbkdf2::pbkdf2;
 use sha2::Sha512;
 use thiserror::Error;
-use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use zeroize::Zeroize;
 
 /// Blake3 KDF context — must match `blackhawk/crates/blackhawk/src/mnemonic.rs`
@@ -118,9 +117,6 @@ pub enum MnemonicError {
     InvalidWord(String),
     #[error("Cannot extract same entropy from mnemonic!")]
     EntropyMismatch,
-    #[allow(dead_code)]
-    #[error("Other error: {0}")]
-    Other(String),
 }
 
 #[repr(u8)]
@@ -213,7 +209,7 @@ impl DarkfiMnemonic {
     ///
     /// Salt = "darkfi" + passphrase, 2048 rounds of HMAC-SHA512.
     /// This matches the mobile FFI exactly.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn mnemonic_to_seed(mnemonic: &str, passphrase: Option<&str>) -> [u8; 64] {
         const PBKDF_ROUNDS: u32 = 2048;
         let mnemonic = normalize_text(mnemonic);
@@ -223,8 +219,12 @@ impl DarkfiMnemonic {
         salt.push_str(&passphrase);
 
         let mut key = [0u8; 64];
-        let _ =
-            pbkdf2::<Hmac<Sha512>>(mnemonic.as_bytes(), salt.as_bytes(), PBKDF_ROUNDS, &mut key);
+        let _ = pbkdf2::pbkdf2::<Hmac<Sha512>>(
+            mnemonic.as_bytes(),
+            salt.as_bytes(),
+            PBKDF_ROUNDS,
+            &mut key,
+        );
         key
     }
 

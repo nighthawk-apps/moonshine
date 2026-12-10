@@ -72,13 +72,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Moonshine's data folder, `~/.config/moonshine`: config, wallets and Tor state.
+    pub fn data_dir() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        Path::new(&home).join(".config").join("moonshine")
+    }
+
     /// Get the path of the config file.
     pub fn config_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        Path::new(&home)
-            .join(".config")
-            .join("moonshine")
-            .join("config.toml")
+        Self::data_dir().join("config.toml")
     }
 
     /// Load the configuration file, creating a default one if it doesn't exist.
