@@ -44,10 +44,9 @@
 //! - Jittered sleep between requests (anti-fingerprinting)
 //! - Error redaction (strips IPs/URLs from error messages)
 //! - TLS + cert pin required for non-localhost HTTPS
-//! - Compact blocks in the local cache are encrypted (`NHC1`) and deleted
-//!   as soon as trial decrypt applies them
+//! - UnifOMR Round 2 is fixed-shape PIR: the same request whether or not
+//!   anything matched
 
-use crate::block_cache::BlockCache;
 use crate::client::LightwalletClient;
 use crate::db::WalletDb;
 use darkfi_sdk::crypto::{MerkleNode, MerkleTree};
@@ -110,31 +109,16 @@ pub fn snapshot_integrity_hash(height: u32, tree_data: &[u8], nullifier_index: &
     *hasher.finalize().as_bytes()
 }
 
-/// Shared lightwalletd preflight: checks proto major version (`get_light_info`),
-/// TOFU directory attestation pin (when a wallet DB is supplied), and `chain_name`
-/// network alignment before any write/spend/rebuild operation.
-pub async fn preflight_server_opt(
+/// Shared lightwalletd preflight: checks the proto major version
+/// (`get_light_info`) and that `chain_name` matches the configured network
+/// before any write, spend or rebuild.
+pub async fn preflight_server(
     client: &mut LightwalletClient,
-    db: Option<&WalletDb>,
-    server_url: &str,
     network: &str,
 ) -> Result<crate::client::proto::LightInfo, Box<dyn std::error::Error>> {
     let info = client.get_light_info().await?;
-    if let Some(db) = db {
-        crate::wallet::check_directory_attest_pin(db, server_url, &info.directory_attest_pubkey)?;
-    }
     ensure_chain_matches_network_name(&info.chain_name, network)?;
     Ok(info)
-}
-
-/// Shared lightwalletd preflight with wallet DB attestation pinning.
-pub async fn preflight_server(
-    client: &mut LightwalletClient,
-    db: &WalletDb,
-    server_url: &str,
-    network: &str,
-) -> Result<crate::client::proto::LightInfo, Box<dyn std::error::Error>> {
-    preflight_server_opt(client, Some(db), server_url, network).await
 }
 
 /// Target height when chain tip drops below `last_synced`.

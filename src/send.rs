@@ -278,19 +278,18 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         .try_into()
         .map_err(|_| "recipient public key must be 32 bytes")?;
 
-    // Preflight lightwalletd (proto major version, TOFU attest pin, chain/network).
+    // Preflight lightwalletd (proto major version, chain/network).
     let mut client =
         crate::client::LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
             .with_tor(config.use_tor);
-    let preflight_info =
-        sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-            .await
-            .map_err(|e| {
-                format!(
-                    "Lightwalletd preflight failed: {}",
-                    sync::redact_sync_error(&e.to_string())
-                )
-            })?;
+    sync::preflight_server(&mut client, &config.network)
+        .await
+        .map_err(|e| {
+            format!(
+                "Lightwalletd preflight failed: {}",
+                sync::redact_sync_error(&e.to_string())
+            )
+        })?;
 
     let network_byte = wallet::Wallet::network_byte(&config.network);
     let omr_clue = if no_omr || !config.experimental_unifomr {
@@ -299,32 +298,33 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         }
         Vec::new()
     } else {
-        // UnifOMR: the attestation proves only that this lightwalletd vouches
-        // for the key. Decoys for unregistered recipients verify the same way,
-        // so a clue may still be undetectable by the recipient; they must keep
-        // trial decryption on (the default) to be sure of receiving it.
+        // UnifOMR: look the recipient up by directory bucket (the server
+        // learns only the bucket) and accept only a key the recipient signed
+        // with their payment key. A separate circuit from SendTransaction.
         let mut lookup = crate::client::LightwalletClient::new(
             &config.server_url,
             config.tls_pin_sha256.clone(),
         )
         .with_tor(config.use_tor);
-        match lookup.get_clue_public_key(recipient_pk.to_vec()).await {
-            Ok(resp) => match verified_unifomr_clue(
-                network_byte,
-                &recipient_pk,
-                &resp,
-                &preflight_info.directory_attest_pubkey,
-            ) {
+        match lookup.lookup_clue_key(&recipient_pk).await {
+            Ok(Some(entry)) => match verified_unifomr_clue(network_byte, &recipient_pk, &entry) {
                 Ok(clue) => clue,
                 Err(e) => {
                     return Err(format!(
-                        "UnifOMR clue rejected ({e}). \
+                        "UnifOMR clue key rejected ({e}). \
                          Use `tx send --no-omr`; the recipient receives \
                          it through trial decryption."
                     )
                     .into());
                 }
             },
+            Ok(None) => {
+                println!(
+                    "Recipient has no UnifOMR clue key on this server; sending without a clue \
+                     (they receive it through trial decryption)."
+                );
+                Vec::new()
+            }
             Err(e) => {
                 return Err(format!(
                     "UnifOMR clue PK lookup failed: {}",
@@ -367,7 +367,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             m.chars().take(32).collect::<String>()
         );
     }
-    if no_omr || !config.experimental_unifomr {
+    if omr_clue.is_empty() {
         println!("║  OMR:     none (trial-decrypt receive)        ║");
     } else {
         println!("║  OMR:     UnifOMR (0x05) ✓                    ║");
@@ -402,7 +402,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             network_byte,
             false,
             true,
-            None,
             config.use_tor,
         )
         .with_network(&config.network);
@@ -752,28 +751,21 @@ fn self_change_clues(
         .collect()
 }
 
-/// Verify the `GetCluePublicKey` directory attestation, then build a UnifOMR clue.
+/// Verify the recipient's own ownership proof on a directory entry (their
+/// payment key signed this clue key), then build a UnifOMR clue to it.
 pub(crate) fn verified_unifomr_clue(
     network_byte: u8,
     recipient_pk: &[u8; 32],
-    resp: &client::proto::CluePublicKey,
-    attest_pk: &[u8],
+    entry: &client::proto::ClueKeyEntry,
 ) -> Result<Vec<u8>, String> {
-    if resp.clue_public_key.is_empty() {
-        return Err("empty clue public key".into());
-    }
-    if attest_pk.len() != 32 {
-        return Err("GetLightInfo missing directory_attest_pubkey; upgrade lightwalletd".into());
-    }
-    darkfi_lightwalletd::unifomr::verify_directory_attestation(
-        attest_pk,
+    darkfi_lightwalletd::unifomr::verify_clue_pk_ownership(
         network_byte,
-        resp.key_version,
+        entry.key_version,
         recipient_pk,
-        &resp.clue_public_key,
-        &resp.ownership_proof,
+        &entry.clue_public_key,
+        &entry.ownership_proof,
     )?;
-    let pk = darkfi_lightwalletd::unifomr::deserialize_public_key(&resp.clue_public_key)
+    let pk = darkfi_lightwalletd::unifomr::deserialize_public_key(&entry.clue_public_key)
         .map_err(|e| format!("invalid UnifOMR clue public key: {e}"))?;
     Ok(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk))
 }

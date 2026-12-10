@@ -225,4 +225,44 @@ mod tests {
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].note.value, 9);
     }
+
+    /// The largest note and OMR metadata Moonshine sends (a 255-byte memo)
+    /// fit a Round-2 PIR entry, so a pertinent output is always retrievable.
+    #[test]
+    fn max_memo_note_and_metadata_fit_a_pir_entry() {
+        use darkfi_sdk::crypto::note::AeadEncryptedNote;
+        use darkfi_sdk::crypto::{Keypair, PublicKey};
+        let kp = Keypair::random(&mut rand_core::OsRng);
+        let memo = "m".repeat(crate::memo::MAX_PAYMENT_MEMO_BYTES);
+        let note = MoneyNote {
+            value: u64::MAX,
+            token_id: *DARK_TOKEN_ID,
+            coin_blind: Blind::random(&mut rand_core::OsRng),
+            value_blind: Blind::random(&mut rand_core::OsRng),
+            token_blind: Blind::random(&mut rand_core::OsRng),
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            memo: memo.as_bytes().to_vec(),
+        };
+        let enc = AeadEncryptedNote::encrypt(&note, &kp.public, &mut rand_core::OsRng).unwrap();
+        let note_len = darkfi_serial::serialize(&enc).len();
+        assert!(
+            note_len <= darkfi_lightwalletd::unifomr::MAX_PIR_NOTE_BYTES,
+            "note {note_len} B"
+        );
+        let metadata = crate::memo::build_omr_memo(
+            &[7u8; 32],
+            &PublicKey::from_secret(kp.secret).to_bytes(),
+            Some(&memo),
+            Some(crate::memo::SCHEME_UNIFOMR),
+        )
+        .unwrap();
+        let meta_len = crate::memo::encrypt_omr_metadata(&metadata, &kp.public)
+            .unwrap()
+            .len();
+        assert!(
+            meta_len <= darkfi_lightwalletd::unifomr::MAX_PIR_METADATA_BYTES,
+            "metadata {meta_len} B"
+        );
+    }
 }

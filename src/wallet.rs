@@ -60,57 +60,6 @@ pub fn sign_clue_pk_ownership(
     serialize(&sig)
 }
 
-const DIRECTORY_ATTEST_PIN_PREFIX: &str = "directory_attest_pin:";
-
-fn directory_attest_pin_key(server_url: &str) -> String {
-    let url = server_url.trim().trim_end_matches('/');
-    format!("{DIRECTORY_ATTEST_PIN_PREFIX}{url}")
-}
-
-/// Pin `pubkey` for `server_url` on first use. A later different key is refused.
-pub fn check_directory_attest_pin(
-    db: &WalletDb,
-    server_url: &str,
-    pubkey: &[u8],
-) -> Result<(), String> {
-    let key = directory_attest_pin_key(server_url);
-    let pinned = db
-        .get_meta(&key)
-        .map_err(|e| format!("read directory attestation pin: {e}"))?;
-    if pubkey.len() != 32 {
-        if pinned.is_some() {
-            return Err(format!(
-                "Directory attestation key for {server_url} changed: this server omitted the 32-byte key. \
-                 Refusing to continue. If you intentionally reset that lightwalletd, run: \
-                 moonshine --server {server_url} reset-attest-pin"
-            ));
-        }
-        return Ok(());
-    }
-    match pinned {
-        None => {
-            db.set_meta(&key, pubkey)
-                .map_err(|e| format!("store directory attestation pin: {e}"))?;
-            Ok(())
-        }
-        Some(stored) if stored.as_slice() == pubkey => Ok(()),
-        Some(stored) => Err(format!(
-            "Directory attestation key for {server_url} changed (pinned {}, server now {}). \
-             This is not the server this wallet pinned, or its cache was reset. \
-             Refusing to continue. To accept the new key, run: \
-             moonshine --server {server_url} reset-attest-pin",
-            hex::encode(stored),
-            hex::encode(pubkey)
-        )),
-    }
-}
-
-pub fn reset_directory_attest_pin(db: &WalletDb, server_url: &str) -> Result<(), String> {
-    let key = directory_attest_pin_key(server_url);
-    db.delete_meta(&key)
-        .map_err(|e| format!("clear directory attestation pin: {e}"))
-}
-
 /// Clue-key version on every registration.
 ///
 /// The clue key is derived from the wallet secret and does not rotate, so
@@ -213,7 +162,7 @@ pub fn mark_clue_registered(server_url: &str, network: u8, pay_pk: &[u8; 32], cl
 /// Wallet-DB meta key for a durable UnifOMR registration mark (survives CLI restarts).
 fn clue_reg_meta_key(server_url: &str, network: u8, pay_pk: &[u8; 32], clue_pk: &[u8]) -> String {
     let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
-    format!("clue_reg_v2:{}", hex::encode(id))
+    format!("clue_reg_v3:{}", hex::encode(id))
 }
 
 /// Session cache **or** durable wallet meta — each `moonshine` CLI process is fresh,
@@ -764,25 +713,7 @@ impl Wallet {
                 "Invalid wallet name '{name}': use only ASCII letters, digits, '.', '_', '-' (not '.' or '..')"
             ));
         }
-        // `<x>.db.blocks` would open `<x>.db.blocks.db`, which is wallet `<x>`'s
-        // block cache. Case-insensitive because macOS volumes usually are.
-        let reserved = BLOCK_CACHE_SUFFIX.trim_end_matches(".db");
-        if name.len() >= reserved.len()
-            && name[name.len() - reserved.len()..].eq_ignore_ascii_case(reserved)
-        {
-            return Err(format!(
-                "Invalid wallet name '{name}': names ending in '{reserved}' are reserved for block caches"
-            ));
-        }
         Ok(())
-    }
-
-    /// Sync block cache beside the wallet database.
-    pub fn block_cache_path(name: &str) -> String {
-        // `db_path` already ends in `.db`; only the part after it is appended.
-        let db_path = Self::db_path(name);
-        let stem = db_path.strip_suffix(".db").unwrap_or(&db_path);
-        format!("{stem}{BLOCK_CACHE_SUFFIX}")
     }
 
     /// Get wallet database path.
@@ -826,9 +757,6 @@ impl Wallet {
             db_path.clone(),
             format!("{db_path}-wal"),
             format!("{db_path}-shm"),
-            Self::block_cache_path(name),
-            format!("{}-wal", Self::block_cache_path(name)),
-            format!("{}-shm", Self::block_cache_path(name)),
             Self::last_tx_path(name).to_string_lossy().into_owned(),
         ];
         for path in extras {
@@ -858,14 +786,9 @@ impl Wallet {
     }
 }
 
-/// Appended to a wallet's database path for its sync block cache.
-const BLOCK_CACHE_SUFFIX: &str = ".db.blocks.db";
-
-/// Wallet names from the files in the wallets folder: one per `<name>.db`,
-/// skipping block caches (`<name>.db.blocks.db`), which also end in `.db`.
+/// Wallet names from the files in the wallets folder: one per `<name>.db`.
 fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut names: Vec<String> = files
-        .filter(|file| !file.ends_with(BLOCK_CACHE_SUFFIX))
         .filter_map(|file| file.strip_suffix(".db"))
         .filter(|name| !name.is_empty())
         .map(str::to_string)
@@ -877,19 +800,6 @@ fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn block_cache_sits_beside_wallet_db() {
-        let db = Wallet::db_path("main");
-        assert_eq!(Wallet::block_cache_path("main"), format!("{db}.blocks.db"));
-        assert!(Wallet::block_cache_path("main").ends_with("/main.db.blocks.db"));
-        assert_eq!(
-            wallet_names_from_files(
-                [Wallet::block_cache_path("main").rsplit('/').next().unwrap()].into_iter()
-            ),
-            Vec::<String>::new()
-        );
-    }
 
     #[test]
     fn checkpoint_birthday_is_last_thousand_strictly_behind_tip() {
@@ -1042,11 +952,10 @@ mod tests {
     }
 
     #[test]
-    fn wallet_list_skips_block_caches_and_sidecar_files() {
+    fn wallet_list_skips_sidecar_files() {
         let files = [
             "main.db",
-            "main.db.blocks.db",
-            "main.db.blocks.db-wal",
+            "main.db-wal",
             "main.db-shm",
             "main.db.last-tx.hex",
             "alice.db",
@@ -1070,8 +979,6 @@ mod tests {
         assert!(Wallet::validate_wallet_name("..").is_err());
         assert!(Wallet::validate_wallet_name("").is_err());
         assert!(Wallet::validate_wallet_name("bad name").is_err());
-        assert!(Wallet::validate_wallet_name("main.db.blocks").is_err());
-        assert!(Wallet::validate_wallet_name("main.DB.Blocks").is_err());
         assert!(Wallet::validate_wallet_name("main.blocks").is_ok());
         assert!(Wallet::validate_wallet_name("main.db").is_ok());
         assert!(Wallet::open("../evil").is_err());
@@ -1115,21 +1022,5 @@ mod tests {
         let addr1 = wallet.generate_address().unwrap();
         let addr2 = wallet.generate_address().unwrap();
         assert_ne!(addr1, addr2, "Addresses must be unique");
-    }
-
-    #[test]
-    fn directory_attest_pin_is_tofu_per_server() {
-        let db = WalletDb::in_memory().unwrap();
-        let url = "https://lwd.example";
-        let first = [1u8; 32];
-        let second = [2u8; 32];
-        check_directory_attest_pin(&db, url, &first).unwrap();
-        check_directory_attest_pin(&db, url, &first).unwrap();
-        let err = check_directory_attest_pin(&db, url, &second).unwrap_err();
-        assert!(err.contains("changed"), "{err}");
-        assert!(err.contains("reset-attest-pin"), "{err}");
-        check_directory_attest_pin(&db, "https://other.example", &second).unwrap();
-        reset_directory_attest_pin(&db, url).unwrap();
-        check_directory_attest_pin(&db, url, &second).unwrap();
     }
 }

@@ -242,8 +242,7 @@ pub async fn run_token(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
@@ -273,8 +272,7 @@ pub async fn run_token(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
@@ -562,8 +560,7 @@ pub async fn run_dao(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::DAO_CONTRACT_ID.to_string())
@@ -609,8 +606,7 @@ pub async fn run_dao(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let dao_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::DAO_CONTRACT_ID.to_string())
@@ -671,8 +667,7 @@ pub async fn run_dao(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let dao_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::DAO_CONTRACT_ID.to_string())
@@ -717,8 +712,7 @@ pub async fn run_dao(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let dao_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::DAO_CONTRACT_ID.to_string())
@@ -826,8 +820,7 @@ pub async fn run_contract(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let money_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
@@ -854,8 +847,7 @@ pub async fn run_contract(
             let mut client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            crate::sync::preflight_server(&mut client, &w.db, &config.server_url, &config.network)
-                .await?;
+            crate::sync::preflight_server(&mut client, &config.network).await?;
             let money_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
@@ -1039,37 +1031,17 @@ async fn broadcast_builder(
             let mut lookup_client =
                 LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
                     .with_tor(config.use_tor);
-            match (
-                lookup_client.get_light_info().await,
-                lookup_client.get_clue_public_key(rpk_bytes.to_vec()).await,
-            ) {
-                (Ok(info), Ok(resp))
-                    if info.directory_attest_pubkey.len() == 32
-                        && crate::wallet::check_directory_attest_pin(
-                            &w.db,
-                            &config.server_url,
-                            &info.directory_attest_pubkey,
-                        )
-                        .is_ok() =>
-                {
-                    match darkfi_lightwalletd::unifomr::verify_directory_attestation(
-                        &info.directory_attest_pubkey,
-                        net_byte,
-                        resp.key_version,
-                        &rpk_bytes,
-                        &resp.clue_public_key,
-                        &resp.ownership_proof,
-                    )
-                    .and_then(|_| {
-                        darkfi_lightwalletd::unifomr::deserialize_public_key(&resp.clue_public_key)
-                    }) {
-                        Ok(pk) => darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk),
+            match lookup_client.lookup_clue_key(&rpk_bytes).await {
+                Ok(Some(entry)) => {
+                    match crate::send::verified_unifomr_clue(net_byte, &rpk_bytes, &entry) {
+                        Ok(clue) => clue,
                         Err(e) => {
                             eprintln!("Warning: skipping recipient UnifOMR clue ({e})");
                             Vec::new()
                         }
                     }
                 }
+                // Unregistered or unreachable: no clue; trial decryption finds it.
                 _ => Vec::new(),
             }
         } else if own_indexes.contains(&p_idx) {

@@ -194,6 +194,12 @@ impl WalletDb {
                 lock_height INTEGER
             );
 
+            -- Built UnifOMR detection keys (~30 MiB each), reused across syncs.
+            CREATE TABLE IF NOT EXISTS detection_keys (
+                key_id BLOB PRIMARY KEY,
+                det_key BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS dao_proposals (
                 proposal_bulla TEXT PRIMARY KEY,
                 dao_bulla TEXT NOT NULL,
