@@ -43,7 +43,7 @@ pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
     server_major != client_major
 }
 
-/// UnifOMR v2 Param2 detection keys are ~30.03 MiB on the wire (D=4096, n=1024,
+/// UnifOMR detection keys are ~30.03 MiB on the wire (D=4096, n=1024,
 /// single 60-bit Q_0). Keep headroom for digest responses.
 const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 
@@ -687,37 +687,38 @@ impl LightwalletClient {
 
     /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
     /// Returns every limb's stripe responses (`[limb][stripe]`), always
-    /// `PIR_MESSAGE_LIMBS` of them, in order.
+    /// `PIR_MESSAGE_LIMBS` of them, in order, with one bounded ciphertext per
+    /// query stripe. `expected_end_hash` is the Round-1 `window_end_hash`:
+    /// lightwalletd answers ABORTED if the window's chain changed since.
     pub async fn fetch_pir_messages(
         &mut self,
         query_ciphertexts: Vec<Vec<u8>>,
         start: u32,
         end: u32,
+        expected_end_hash: Option<[u8; 32]>,
     ) -> Result<Vec<Vec<Vec<u8>>>, Box<dyn Error>> {
+        let stripes = query_ciphertexts.len();
+        check_pir_stripe_count(stripes)?;
         let mut client = self.rpc().await?;
+        client = client.max_decoding_message_size(pir_chunk_max_bytes(stripes));
         let mut stream = client
             .fetch_pir_messages(proto::PirMessagesRequest {
                 start_height: start,
                 end_height: end,
                 query_ciphertexts,
+                expected_end_hash: expected_end_hash.map(|h| h.to_vec()).unwrap_or_default(),
             })
             .await?
             .into_inner();
         let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
-        let mut responses = Vec::with_capacity(limbs);
+        let mut chunks = Vec::with_capacity(limbs);
         while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-            let chunk = chunk?;
-            if chunk.limb_index as usize != responses.len() || responses.len() >= limbs {
-                return Err(format!(
-                    "FetchPirMessages sent limb {} out of order (have {})",
-                    chunk.limb_index,
-                    responses.len()
-                )
-                .into());
+            if chunks.len() >= limbs {
+                return Err(format!("FetchPirMessages sent more than {limbs} limbs").into());
             }
-            responses.push(chunk.payload_ciphertexts);
+            chunks.push(chunk?);
         }
-        Ok(responses)
+        assemble_pir_responses(&chunks, stripes).map_err(Into::into)
     }
 
     /// Stream compact output bodies for a padded block range (trial decrypt / PIR fallback).
@@ -805,16 +806,161 @@ impl LightwalletClient {
         payment_pubkey: &[u8; 32],
     ) -> Result<Option<proto::ClueKeyEntry>, Box<dyn Error>> {
         let mut client = self.rpc().await?;
-        let bucket = darkfi_lightwalletd::clue_ownership::clue_key_bucket(payment_pubkey);
+        client = client.max_decoding_message_size(clue_bucket_max_bytes());
+        let bucket = darkfi_lightwalletd::unifomr::clue_key_bucket(payment_pubkey);
         let response = client
             .get_clue_key_bucket(proto::ClueKeyBucketRequest { bucket })
             .await?
             .into_inner();
-        Ok(response
-            .entries
-            .into_iter()
-            .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
+        select_clue_key_entry(bucket, response.entries, payment_pubkey).map_err(Into::into)
     }
+}
+
+/// `FetchPirMessages` sends one query per stripe, and at most
+/// [`darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES`].
+pub(crate) fn check_pir_stripe_count(stripes: usize) -> Result<(), String> {
+    let max = darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES;
+    if stripes == 0 || stripes > max {
+        return Err(format!(
+            "FetchPirMessages needs 1..={max} stripe queries, got {stripes}"
+        ));
+    }
+    Ok(())
+}
+
+/// gRPC decode cap for one `PirMessagesChunk` of `stripes` ciphertexts.
+pub(crate) fn pir_chunk_max_bytes(stripes: usize) -> usize {
+    let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+    stripes.saturating_mul(max + 8) + 16
+}
+
+/// One streamed `FetchPirMessages` chunk: the next limb, exactly one
+/// ciphertext per query stripe, none empty and none over
+/// [`darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES`].
+pub(crate) fn validate_pir_chunk(
+    chunk: &proto::PirMessagesChunk,
+    have: usize,
+    stripes: usize,
+) -> Result<(), String> {
+    let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
+    if have >= limbs {
+        return Err(format!("FetchPirMessages sent more than {limbs} limbs"));
+    }
+    if chunk.limb_index as usize != have {
+        return Err(format!(
+            "FetchPirMessages sent limb {} out of order (expected {have})",
+            chunk.limb_index
+        ));
+    }
+    if chunk.payload_ciphertexts.len() != stripes {
+        return Err(format!(
+            "FetchPirMessages limb {have} has {} ciphertexts (expected {stripes})",
+            chunk.payload_ciphertexts.len()
+        ));
+    }
+    let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+    if let Some(ct) = chunk
+        .payload_ciphertexts
+        .iter()
+        .find(|ct| ct.is_empty() || ct.len() > max)
+    {
+        return Err(format!(
+            "FetchPirMessages limb {have} ciphertext is {} bytes (1..={max})",
+            ct.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Assemble a finished limb stream. Fewer or more than
+/// [`darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS`] chunks is an error.
+pub(crate) fn assemble_pir_responses(
+    chunks: &[proto::PirMessagesChunk],
+    stripes: usize,
+) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    check_pir_stripe_count(stripes)?;
+    let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
+    let mut responses = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        validate_pir_chunk(chunk, responses.len(), stripes)?;
+        responses.push(chunk.payload_ciphertexts.clone());
+    }
+    if responses.len() != limbs {
+        return Err(format!(
+            "FetchPirMessages ended after {} of {limbs} limbs",
+            responses.len()
+        ));
+    }
+    Ok(responses)
+}
+
+/// Most bytes one serialized clue-key entry may take on the wire, rounded up.
+const MAX_CLUE_KEY_ENTRY_WIRE_BYTES: usize = 4 * 1024;
+
+/// gRPC decode cap for `GetClueKeyBucket`.
+pub(crate) fn clue_bucket_max_bytes() -> usize {
+    darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES * MAX_CLUE_KEY_ENTRY_WIRE_BYTES
+}
+
+/// `GetClueKeyBucket` before a sender uses an entry: at most
+/// [`darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES`] rows, each a
+/// 32-byte payment key in `bucket`, a fixed-length clue key, `key_version >= 1`,
+/// and no payment key twice.
+pub(crate) fn validate_clue_key_bucket(
+    bucket: u32,
+    entries: &[proto::ClueKeyEntry],
+) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let max = darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES;
+    if entries.len() > max {
+        return Err(format!(
+            "GetClueKeyBucket returned {} entries (max {max})",
+            entries.len()
+        ));
+    }
+    let wire = darkfi_lightwalletd::unifomr::CLUE_PK_WIRE_LEN;
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let pk = <[u8; 32]>::try_from(entry.payment_pubkey.as_slice()).map_err(|_| {
+            format!(
+                "GetClueKeyBucket entry {i}: payment_pubkey is {} bytes (expected 32)",
+                entry.payment_pubkey.len()
+            )
+        })?;
+        if entry.key_version == 0 {
+            return Err(format!("GetClueKeyBucket entry {i}: key_version is 0"));
+        }
+        if entry.clue_public_key.len() != wire {
+            return Err(format!(
+                "GetClueKeyBucket entry {i}: clue_public_key is {} bytes (expected {wire})",
+                entry.clue_public_key.len()
+            ));
+        }
+        if darkfi_lightwalletd::unifomr::clue_key_bucket(&pk) != bucket {
+            return Err(format!(
+                "GetClueKeyBucket entry {i} belongs to another bucket"
+            ));
+        }
+        if !seen.insert(pk) {
+            return Err(format!(
+                "GetClueKeyBucket entry {i} repeats a payment_pubkey"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The entry for `payment_pubkey` after [`validate_clue_key_bucket`].
+pub(crate) fn select_clue_key_entry(
+    bucket: u32,
+    entries: Vec<proto::ClueKeyEntry>,
+    payment_pubkey: &[u8; 32],
+) -> Result<Option<proto::ClueKeyEntry>, String> {
+    validate_clue_key_bucket(bucket, &entries)?;
+    Ok(entries
+        .into_iter()
+        .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
 }
 
 #[cfg(test)]
@@ -882,5 +1028,99 @@ mod tests {
             check_checkpoint_chunk_budget(&mut total, &mut count, &huge).is_err(),
             "oversized checkpoint snapshot stream must be rejected"
         );
+    }
+
+    fn pir_chunk(limb_index: u32, stripes: usize, ct_len: usize) -> proto::PirMessagesChunk {
+        proto::PirMessagesChunk {
+            limb_index,
+            payload_ciphertexts: vec![vec![0x11; ct_len]; stripes],
+        }
+    }
+
+    #[test]
+    fn pir_stream_rejects_bad_limb_truncation_and_oversize() {
+        let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
+        let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
+        assert!(check_pir_stripe_count(0).is_err());
+        assert!(check_pir_stripe_count(darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES + 1).is_err());
+        check_pir_stripe_count(1).unwrap();
+
+        let err = validate_pir_chunk(&pir_chunk(1, 1, 8), 0, 1).unwrap_err();
+        assert!(err.contains("out of order"), "{err}");
+        let err = validate_pir_chunk(&pir_chunk(0, 3, 8), 0, 1).unwrap_err();
+        assert!(err.contains("3 ciphertexts"), "{err}");
+        let err = validate_pir_chunk(&pir_chunk(0, 1, max + 1), 0, 1).unwrap_err();
+        assert!(err.contains("ciphertext is"), "{err}");
+        let err = validate_pir_chunk(&pir_chunk(0, 1, 0), 0, 1).unwrap_err();
+        assert!(err.contains("ciphertext is 0"), "{err}");
+
+        let err = assemble_pir_responses(&[pir_chunk(0, 1, 4)], 1).unwrap_err();
+        assert!(err.contains("ended after 1"), "{err}");
+
+        let full: Vec<_> = (0..limbs).map(|i| pir_chunk(i as u32, 1, 4)).collect();
+        assert_eq!(assemble_pir_responses(&full, 1).unwrap().len(), limbs);
+        let mut extra = full.clone();
+        extra.push(pir_chunk(limbs as u32, 1, 4));
+        assert!(assemble_pir_responses(&extra, 1).is_err());
+    }
+
+    fn payment_keys_in_bucket(bucket: u32, n: usize) -> Vec<[u8; 32]> {
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0u32;
+        while out.len() < n {
+            let mut pk = [0u8; 32];
+            pk[..4].copy_from_slice(&i.to_le_bytes());
+            if darkfi_lightwalletd::unifomr::clue_key_bucket(&pk) == bucket {
+                out.push(pk);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn clue_entry(payment_pubkey: [u8; 32]) -> proto::ClueKeyEntry {
+        proto::ClueKeyEntry {
+            payment_pubkey: payment_pubkey.to_vec(),
+            clue_public_key: vec![0x5A; darkfi_lightwalletd::unifomr::CLUE_PK_WIRE_LEN],
+            key_version: 1,
+            ownership_proof: vec![0x01; 64],
+        }
+    }
+
+    #[test]
+    fn clue_bucket_rejects_over_cap_duplicate_and_version_zero() {
+        let bucket = 3u32;
+        let max = darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES;
+        assert_eq!(max, 1024);
+        let keys = payment_keys_in_bucket(bucket, max + 1);
+        let mut entries: Vec<_> = keys.into_iter().map(clue_entry).collect();
+        let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
+        assert!(err.contains("1025 entries"), "{err}");
+        entries.pop();
+        validate_clue_key_bucket(bucket, &entries).unwrap();
+
+        let dup_keys = payment_keys_in_bucket(bucket, 2);
+        let mut substitute = clue_entry(dup_keys[0]);
+        substitute.key_version = 2;
+        let err = validate_clue_key_bucket(
+            bucket,
+            &[clue_entry(dup_keys[0]), clue_entry(dup_keys[1]), substitute],
+        )
+        .unwrap_err();
+        assert!(err.contains("repeats a payment_pubkey"), "{err}");
+
+        let mut zero = clue_entry(dup_keys[1]);
+        zero.key_version = 0;
+        let err = validate_clue_key_bucket(bucket, &[clue_entry(dup_keys[0]), zero]).unwrap_err();
+        assert!(err.contains("key_version is 0"), "{err}");
+
+        let found = select_clue_key_entry(
+            bucket,
+            vec![clue_entry(dup_keys[0]), clue_entry(dup_keys[1])],
+            &dup_keys[1],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.payment_pubkey, dup_keys[1]);
     }
 }

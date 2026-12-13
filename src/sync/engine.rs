@@ -71,11 +71,7 @@ impl SyncEngine {
         if let Some(ref net) = self.network_name {
             ensure_chain_matches_network_name(&info.chain_name, net)?;
         } else {
-            if let Some(ref net) = self.network_name {
-                ensure_chain_matches_network_name(&info.chain_name, net)?;
-            } else {
-                ensure_chain_matches_network(&info.chain_name, self.network_byte)?;
-            }
+            ensure_chain_matches_network(&info.chain_name, self.network_byte)?;
         }
 
         let tip = client.get_chain_tip().await?;
@@ -228,14 +224,10 @@ impl SyncEngine {
                     let covered_end = found.covered_end;
                     detection = Some(found);
                     // Server truncated at its DoS cap: clamp the scan cursor to the
-                    // covered end so the dropped tail heights are re-requested next
-                    // cycle instead of being skipped. Never regress below scan_start
-                    // (guarantees forward progress and avoids a u32 underflow).
-                    if let Some(c) = covered_end
-                        && c < scan_end
-                    {
-                        scan_end = c.max(scan_start);
-                    }
+                    // covered end so the dropped tail is re-requested next cycle.
+                    // A covered end before `scan_start` did not include the block
+                    // we would otherwise mark synced. Fail closed.
+                    scan_end = scan_end_after_digest(scan_start, scan_end, covered_end)?;
                     let filtered: Vec<u32> = heights
                         .into_iter()
                         .filter(|h| *h >= scan_start && *h <= scan_end)
@@ -504,6 +496,15 @@ impl SyncEngine {
             tip.hash.as_slice() == expected_hash.as_slice()
         } else if tip.height == last_synced.saturating_add(1) && tip.prev_hash.len() == 32 {
             tip.prev_hash.as_slice() == expected_hash.as_slice()
+        } else if self.strict_omr {
+            // GetCompactOutputBodies is the trial-decrypt download. Strict
+            // UnifOMR must not put that traffic on the wire to probe one
+            // height. Continuity of the digest window is the Round-1
+            // `window_end_hash`, checked again on each PIR message.
+            tracing::debug!(
+                "strict UnifOMR: skipping compact-output reorg probe at height {last_synced}"
+            );
+            return Ok(None);
         } else {
             // Check continuity using a padded window fetch rather than an unpadded
             // GetBlock(last_synced), which would reveal the wallet's exact cursor.
@@ -1409,7 +1410,7 @@ impl SyncEngine {
             darkfi_lightwalletd::unifomr::BatchPirClient::from_wallet(&secret, self.network_byte)?;
         let queries = pir.message_queries(&detection.slots, detection.message_count)?;
         let responses = client
-            .fetch_pir_messages(queries, window_start, window_end)
+            .fetch_pir_messages(queries, window_start, window_end, detection.window_end_hash)
             .await?;
         let messages = pir
             .decode_messages(&responses, &detection.slots, detection.message_count)
@@ -1418,7 +1419,13 @@ impl SyncEngine {
             "UnifOMR Round 2: {} pertinent outputs via fixed-shape PIR",
             messages.len()
         );
-        Ok(blocks_from_pir_messages(&messages))
+        blocks_from_pir_messages(
+            &messages,
+            &detection.slots,
+            &detection.slot_heights,
+            detection.window_end_hash.map(|hash| (window_end, hash)),
+        )
+        .map_err(Into::into)
     }
 
     pub(super) async fn fetch_outputs_by_func(
@@ -1683,9 +1690,10 @@ impl SyncEngine {
     /// Attempt UnifOMR detection via the server (scheme 0x05 only).
     ///
     /// `covered_end` is `Some(h)` when the server truncated the digest at its
-    /// DoS cap (`complete == false`) and only covered heights up to `h`; the
-    /// caller must clamp its scan window to `h` so the dropped tail is
-    /// re-requested next cycle.
+    /// DoS cap (`complete == false`) and only covered heights up to `h`.
+    /// The caller clamps its scan window to `h`, and refuses the window when
+    /// `h` is before the block it still has to scan. `window_end_hash` is the
+    /// chain Round 2 must read.
     pub(super) async fn try_omr_detect(
         &self,
         client: &mut LightwalletClient,
@@ -1745,6 +1753,7 @@ impl SyncEngine {
         let digest = self
             .pooled_unif_omr_digest(client, &clients, start, end)
             .await?;
+        let window_end_hash = optional_block_hash(&digest.window_end_hash)?;
         let slot_heights = darkfi_lightwalletd::unifomr::unpack_slot_heights(&digest.slot_heights)?;
         // Truncated at a whole-height boundary: the covered end is the highest
         // mapped height.
@@ -1773,6 +1782,8 @@ impl SyncEngine {
             slots,
             message_count: slot_heights.len(),
             covered_end,
+            slot_heights,
+            window_end_hash,
         })
     }
 
@@ -1794,7 +1805,7 @@ impl SyncEngine {
                 h.finalize().as_bytes().to_vec()
             };
             let key = match self.db.get_detection_key(&cache_id)? {
-                Some(k) => k,
+                Some(k) => k.as_slice().to_vec(),
                 None => {
                     let k = client_crypto.build_detection_key(net)?;
                     if let Err(e) = self.db.put_detection_key(&cache_id, &k) {

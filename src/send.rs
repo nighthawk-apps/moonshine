@@ -478,7 +478,8 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     let recipient_pubkey = darkfi_sdk::crypto::PublicKey::from_bytes(recipient_pk)
         .map_err(|e| format!("Invalid recipient public key: {e:?}"))?;
     // Change/output signing key: default address secret (not seed_hash).
-    let wallet_secret = darkfi_sdk::crypto::SecretKey::from_bytes(w.wallet_secret_bytes()?)
+    let wallet_secret_bytes = w.wallet_secret_bytes()?;
+    let wallet_secret = darkfi_sdk::crypto::SecretKey::from_bytes(*wallet_secret_bytes)
         .map_err(|e| format!("Invalid wallet secret: {e:?}"))?;
 
     // Build OMR metadata (plaintext) and encrypt for the recipient.
@@ -578,13 +579,19 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         .with_tor(config.use_tor);
         let payment_index =
             payment_index_from_self(&built.self_output_indices, built.total_outputs);
-        let extra_omr_clues = self_change_clues(
-            &config.network,
-            &w,
-            &omr_clue,
-            payment_index,
-            &built.self_output_indices,
-        );
+        // Change and fee stay discoverable by this wallet's own clue even when
+        // the recipient has no directory entry (`omr_clue` empty). `--no-omr`
+        // and a wallet that is not on UnifOMR attach nothing.
+        let extra_omr_clues = if config.experimental_unifomr && !no_omr {
+            self_change_clues(
+                &config.network,
+                &w,
+                payment_index,
+                &built.self_output_indices,
+            )
+        } else {
+            Vec::new()
+        };
         match broadcast_client
             .send_transaction(
                 tx_data.clone(),
@@ -723,18 +730,15 @@ fn payment_index_from_self(self_indexes: &[u32], total_outputs: u32) -> u32 {
         .unwrap_or(0)
 }
 
-/// Clues for the sender's own change and fee outputs; the payment output
-/// keeps the recipient's clue.
+/// Clues for the sender's own change and fee outputs. The payment output
+/// keeps the recipient's clue (or none, when the recipient is unregistered).
+/// Called only when UnifOMR is enabled, including when `payment_clue` is empty.
 fn self_change_clues(
     network: &str,
     w: &wallet::Wallet,
-    payment_clue: &[u8],
     payment_index: u32,
     indices: &[u32],
 ) -> Vec<crate::client::proto::OutputOmrClue> {
-    if payment_clue.is_empty() {
-        return Vec::new();
-    }
     let Ok(pk) = w.own_clue_public_key(network) else {
         return Vec::new();
     };
@@ -772,6 +776,8 @@ pub(crate) fn verified_unifomr_clue(
 
 #[cfg(test)]
 mod broadcast_helper_tests {
+    use darkfi_sdk::crypto::pasta_prelude::PrimeField;
+
     use super::*;
 
     #[test]
@@ -784,5 +790,70 @@ mod broadcast_helper_tests {
         assert_eq!(payment_index_from_self(&[0, 1], 2), 0);
         // No self outputs -> payment at 0.
         assert_eq!(payment_index_from_self(&[], 1), 0);
+    }
+
+    #[test]
+    fn verified_unifomr_clue_rejects_forged_and_malformed() {
+        use darkfi_sdk::crypto::{Keypair, PublicKey};
+        let kp = Keypair::random(&mut rand_core::OsRng);
+        let pay = PublicKey::from_secret(kp.secret).to_bytes();
+        let network = 0x01u8;
+        let secret = kp.secret.inner().to_repr();
+        let (_sk, pk) =
+            darkfi_lightwalletd::unifomr::clue_keypair_for_address(secret.as_ref(), network, &pay)
+                .unwrap();
+        let clue_pk = darkfi_lightwalletd::unifomr::serialize_public_key(&pk);
+        let proof = crate::wallet::sign_clue_pk_ownership(&kp.secret, network, 1, &pay, &clue_pk);
+        let entry = crate::client::proto::ClueKeyEntry {
+            payment_pubkey: pay.to_vec(),
+            clue_public_key: clue_pk,
+            key_version: 1,
+            ownership_proof: proof,
+        };
+        assert!(
+            !verified_unifomr_clue(network, &pay, &entry)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut forged = entry.clone();
+        forged.ownership_proof[8] ^= 0x5a;
+        assert!(verified_unifomr_clue(network, &pay, &forged).is_err());
+        assert!(verified_unifomr_clue(0x00, &pay, &entry).is_err());
+
+        let other = Keypair::random(&mut rand_core::OsRng);
+        let other_pay = PublicKey::from_secret(other.secret).to_bytes();
+        assert!(verified_unifomr_clue(network, &other_pay, &entry).is_err());
+
+        let garbage = vec![1u8, 2, 3, 4];
+        let garbage_proof =
+            crate::wallet::sign_clue_pk_ownership(&kp.secret, network, 1, &pay, &garbage);
+        let malformed = crate::client::proto::ClueKeyEntry {
+            payment_pubkey: pay.to_vec(),
+            clue_public_key: garbage,
+            key_version: 1,
+            ownership_proof: garbage_proof,
+        };
+        let err = verified_unifomr_clue(network, &pay, &malformed).unwrap_err();
+        assert!(err.contains("clue public key"), "{err}");
+    }
+
+    #[test]
+    fn self_change_clues_attach_when_recipient_is_unregistered() {
+        use darkfi_sdk::crypto::Keypair;
+        let kp = Keypair::random(&mut rand_core::OsRng);
+        let secret = kp.secret.inner().to_repr();
+        let db = crate::db::WalletDb::in_memory().unwrap();
+        db.insert_address("addr", secret.as_ref()).unwrap();
+        let w = crate::wallet::Wallet {
+            name: "change-clue".into(),
+            db,
+        };
+        // `payment_clue` is empty when the recipient has no directory entry.
+        // Change sits at output 1; the payment output is not given a self clue.
+        let clues = self_change_clues("testnet", &w, 0, &[0, 1]);
+        assert_eq!(clues.len(), 1);
+        assert_eq!(clues[0].output_index, 1);
+        assert!(!clues[0].omr_clue.is_empty());
     }
 }

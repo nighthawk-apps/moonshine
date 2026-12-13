@@ -256,7 +256,7 @@ enum TxSubcommand {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Decode a serialized tx (hex file or `$TMPDIR/moonshine-last-tx.hex`).
+    /// Decode a serialized tx hex file, or this wallet's last-tx hex.
     Inspect {
         #[arg(long)]
         file: Option<std::path::PathBuf>,
@@ -292,6 +292,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 wallet::Wallet::precheck_create(&name)?;
                 // Resolve the birthday before generating a seed so an unreachable
                 // lightwalletd never leaves a new wallet that rescans from genesis.
+                // Preflight (proto + chain) runs before the tip read.
                 let height = match birthday {
                     Some(height) => height,
                     None => {
@@ -300,6 +301,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             config.tls_pin_sha256.clone(),
                         )
                         .with_tor(config.use_tor);
+                        sync::preflight_server(&mut client, &config.network)
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "Lightwalletd preflight failed: {}. No wallet was created.",
+                                    sync::redact_sync_error(&e.to_string())
+                                )
+                            })?;
                         let tip = client.get_chain_tip().await.map_err(|e| {
                             format!(
                                 "Could not read the chain tip from {} to set the wallet birthday: {e}. \
@@ -319,32 +328,37 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 stdin,
                 birthday,
             } => {
-                let words = if stdin {
-                    use std::io::Read;
+                let words = {
                     use zeroize::Zeroizing;
-                    let mut input = Zeroizing::new(String::new());
-                    std::io::stdin().read_to_string(&mut input)?;
-                    input
-                        .split_whitespace()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-                } else if !arg_words.is_empty() {
-                    arg_words
-                } else {
-                    // Interactive paste: require a TTY unless `--stdin` is explicitly passed.
-                    if !std::io::stdin().is_terminal() {
-                        return Err("Refusing non-interactive mnemonic import from stdin without `--stdin`. \
+                    Zeroizing::new(if stdin {
+                        use std::io::Read;
+                        let mut input = Zeroizing::new(String::new());
+                        std::io::stdin().read_to_string(&mut input)?;
+                        input
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    } else if !arg_words.is_empty() {
+                        arg_words
+                    } else {
+                        // Interactive paste: require a TTY unless `--stdin` is explicitly passed.
+                        if !std::io::stdin().is_terminal() {
+                            return Err("Refusing non-interactive mnemonic import from stdin without `--stdin`. \
                              Pass `--stdin`, pass words as arguments, or run in a TTY."
-                            .into());
-                    }
-                    println!(
-                        "Import wallet '{}' — enter your 21-22 word DarkFi mnemonic:",
-                        name
-                    );
-                    println!("(Paste all words on one line, separated by spaces)");
-                    let mut input = zeroize::Zeroizing::new(String::new());
-                    std::io::stdin().read_line(&mut input)?;
-                    input.split_whitespace().map(|s| s.to_string()).collect()
+                                .into());
+                        }
+                        println!(
+                            "Import wallet '{}' — enter your 21-22 word DarkFi mnemonic:",
+                            name
+                        );
+                        println!("(Paste all words on one line, separated by spaces)");
+                        let mut input = Zeroizing::new(String::new());
+                        std::io::stdin().read_line(&mut input)?;
+                        input
+                            .split_whitespace()
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    })
                 };
                 if !(21..=22).contains(&words.len()) {
                     return Err(format!(
@@ -781,14 +795,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             TxSubcommand::Inspect { file, verify } => {
-                let path = file.unwrap_or_else(|| {
-                    let scoped = wallet::Wallet::last_tx_path(&args.wallet_name);
-                    if scoped.exists() {
-                        scoped
-                    } else {
-                        std::env::temp_dir().join("moonshine-last-tx.hex")
-                    }
-                });
+                let path = file.unwrap_or_else(|| wallet::Wallet::last_tx_path(&args.wallet_name));
                 let hex_str = std::fs::read_to_string(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))?;
                 let raw = hex::decode(hex_str.trim()).map_err(|e| format!("hex decode: {e}"))?;
@@ -838,7 +845,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             if strict_omr {
                 // Publish a per-address UnifOMR clue PK for every payment address
                 // (one wallet clue secret, unlinkable public keys).
-                // Fail closed: if registration fails for any address, senders would GetClue decoys.
+                // Each address is registered on its own client. With Tor, every
+                // dial uses `isolated_client()`, so the sub-addresses do not
+                // share a circuit. Fail closed if any registration fails.
                 let pay_pks = w.recipient_pubkeys_for_omr().map_err(|e| {
                     format!("payment pubkeys required for RegisterCluePublicKey: {e}")
                 })?;
@@ -860,7 +869,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     let pk = darkfi_sdk::crypto::PublicKey::from_secret(sk).to_bytes();
                     sk_by_pk.insert(pk, sk);
                 }
-                let mut reg = preflight_client;
                 let mut ok = 0usize;
                 let mut last_err: Option<String> = None;
                 let key_version = wallet::CLUE_KEY_VERSION;
@@ -889,6 +897,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         &pk_pay,
                         &clue_pk,
                     );
+                    // Fresh client → fresh Tor dial (`tor::connect` isolates the circuit).
+                    let mut reg = client::LightwalletClient::new(
+                        &config.server_url,
+                        config.tls_pin_sha256.clone(),
+                    )
+                    .with_tor(config.use_tor);
                     match reg
                         .register_clue_public_key(
                             pk_pay.to_vec(),
@@ -1332,9 +1346,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             println!(
                 "  Sync Scheme:  Padded trial decryption (default) / UnifOMR (0x05, experimental)"
             );
-            println!(
-                "  Privacy:      Block range padding, jitter, error redaction, ephemeral block cache"
-            );
+            println!("  Privacy:      Block range padding, jitter, error redaction");
             let backend = match blackhawk_scan::backend() {
                 blackhawk_scan::Backend::Zakura => "Zakura batch-affine (blackhawk-scan)",
                 blackhawk_scan::Backend::Glv => {

@@ -10,6 +10,39 @@ pub struct OmrDetection {
     pub message_count: usize,
     /// `Some(h)` when the server truncated the digest and covered only up to `h`.
     pub covered_end: Option<u32>,
+    /// Digest slot → block height. `slots[k]` names the slot of decoded message `k`.
+    pub slot_heights: Vec<u32>,
+    /// Round-1 hash of the block at the digest window's end height.
+    pub window_end_hash: Option<[u8; 32]>,
+}
+
+/// A 32-byte block hash, or `None` when the field was left empty.
+pub(super) fn optional_block_hash(bytes: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    <[u8; 32]>::try_from(bytes)
+        .map(Some)
+        .map_err(|_| format!("block hash is {} bytes (expected 32)", bytes.len()))
+}
+
+/// Scan cursor after a truncated UnifOMR digest.
+///
+/// `covered_end < scan_start` means the server did not cover the block the
+/// wallet still has to scan. Clamping the cursor up to `scan_start` would
+/// mark that block synced. That is an error.
+pub(super) fn scan_end_after_digest(
+    scan_start: u32,
+    scan_end: u32,
+    covered_end: Option<u32>,
+) -> Result<u32, String> {
+    match covered_end {
+        Some(covered) if covered < scan_start => Err(format!(
+            "UnifOMR digest covered only through height {covered}, before scan start {scan_start}; refusing to skip the uncovered block"
+        )),
+        Some(covered) if covered < scan_end => Ok(covered),
+        _ => Ok(scan_end),
+    }
 }
 
 /// Decrypt UnifOMR Round-1 digest(s) and collect the matching message slots.
@@ -53,17 +86,92 @@ pub(super) fn decrypt_unif_omr_slots(
     Ok(slots.into_iter().collect())
 }
 
-/// Partial compact blocks holding only the PIR-retrieved outputs, each at its
-/// position in its transaction (earlier positions are empty placeholders that
-/// trial decryption skips). Blocks and transactions keep first-seen order.
+/// Partial compact blocks holding only the PIR-retrieved outputs.
+///
+/// `messages[k]` is the entry for digest slot `slots[k]`, and its height must
+/// be `slot_heights[slots[k]]`. A transaction lists only the outputs that were
+/// actually retrieved, in slot order. There is no placeholder for a missing
+/// output: a dense `resize` to `output_index` would allocate `u32::MAX` slots.
+/// Blocks and transactions keep first-seen order.
+///
+/// Fails closed on a repeated `(height, tx_hash, output_index)` or coin, on
+/// two different block or parent hashes for one height, on an `output_index`
+/// past [`darkfi_lightwalletd::unifomr::MAX_PIR_OUTPUT_INDEX`], and, when
+/// `window_end` is `Some((height, hash))`, on an entry at that height whose
+/// block hash is not the Round-1 hash.
 pub(super) fn blocks_from_pir_messages(
     messages: &[darkfi_lightwalletd::unifomr::PirMessage],
-) -> Vec<crate::client::proto::CompactBlock> {
+    slots: &[usize],
+    slot_heights: &[u32],
+    window_end: Option<(u32, [u8; 32])>,
+) -> Result<Vec<crate::client::proto::CompactBlock>, String> {
+    use std::collections::{HashMap, HashSet};
+
     use crate::client::proto::{CompactBlock, CompactOutput, CompactTx};
+
+    if messages.len() != slots.len() {
+        return Err(format!(
+            "PIR returned {} messages for {} selected slots",
+            messages.len(),
+            slots.len()
+        ));
+    }
     let mut blocks: Vec<CompactBlock> = Vec::new();
-    for m in messages {
-        let block_idx = match blocks.iter().position(|b| b.height == m.height) {
-            Some(i) => i,
+    let mut block_at: HashMap<u32, usize> = HashMap::new();
+    let mut tx_at: HashMap<(u32, [u8; 32]), usize> = HashMap::new();
+    let mut outputs_seen: HashSet<(u32, [u8; 32], u32)> = HashSet::new();
+    let mut coins_seen: HashSet<[u8; 32]> = HashSet::new();
+    for (m, &slot) in messages.iter().zip(slots) {
+        let expected = *slot_heights.get(slot).ok_or_else(|| {
+            format!(
+                "PIR slot {slot} is outside the {}-message window",
+                slot_heights.len()
+            )
+        })?;
+        if m.height != expected {
+            return Err(format!(
+                "PIR message for slot {slot} is at height {} (digest says {expected})",
+                m.height
+            ));
+        }
+        if m.output_index > darkfi_lightwalletd::unifomr::MAX_PIR_OUTPUT_INDEX {
+            return Err(format!(
+                "PIR message at height {} has output_index {} (max {})",
+                m.height,
+                m.output_index,
+                darkfi_lightwalletd::unifomr::MAX_PIR_OUTPUT_INDEX
+            ));
+        }
+        if let Some((end_height, end_hash)) = window_end
+            && m.height == end_height
+            && m.block_hash != end_hash
+        {
+            return Err(format!(
+                "PIR message at height {end_height} is not on the Round-1 chain"
+            ));
+        }
+        if !outputs_seen.insert((m.height, m.tx_hash, m.output_index)) {
+            return Err(format!(
+                "PIR returned output {} of one transaction twice at height {}",
+                m.output_index, m.height
+            ));
+        }
+        if !coins_seen.insert(m.coin) {
+            return Err(format!("PIR returned one coin twice (height {})", m.height));
+        }
+        let block_idx = match block_at.get(&m.height) {
+            Some(&i) => {
+                let block = &blocks[i];
+                if block.hash.as_slice() != m.block_hash.as_slice()
+                    || block.prev_hash.as_slice() != m.prev_hash.as_slice()
+                {
+                    return Err(format!(
+                        "PIR messages disagree on the block at height {}",
+                        m.height
+                    ));
+                }
+                i
+            }
             None => {
                 blocks.push(CompactBlock {
                     height: m.height,
@@ -71,34 +179,27 @@ pub(super) fn blocks_from_pir_messages(
                     prev_hash: m.prev_hash.to_vec(),
                     ..Default::default()
                 });
+                block_at.insert(m.height, blocks.len() - 1);
                 blocks.len() - 1
             }
         };
         let block = &mut blocks[block_idx];
-        let tx_idx = match block.txs.iter().position(|t| t.tx_hash == m.tx_hash) {
-            Some(i) => i,
-            None => {
-                block.txs.push(CompactTx {
-                    tx_hash: m.tx_hash.to_vec(),
-                    ..Default::default()
-                });
-                block.txs.len() - 1
-            }
-        };
-        let outputs = &mut block.txs[tx_idx].outputs;
-        let at = m.output_index as usize;
-        if outputs.len() <= at {
-            outputs.resize(at + 1, CompactOutput::default());
-        }
-        outputs[at] = CompactOutput {
+        let tx_idx = *tx_at.entry((m.height, m.tx_hash)).or_insert_with(|| {
+            block.txs.push(CompactTx {
+                tx_hash: m.tx_hash.to_vec(),
+                ..Default::default()
+            });
+            block.txs.len() - 1
+        });
+        block.txs[tx_idx].outputs.push(CompactOutput {
             coin: m.coin.to_vec(),
             encrypted_note: m.encrypted_note.clone(),
             omr_metadata_enc: m.omr_metadata_enc.clone(),
             func_code: u32::from(m.func_code),
             ..Default::default()
-        };
+        });
     }
-    blocks
+    Ok(blocks)
 }
 
 /// True when `height` is inside the inclusive scan window.
@@ -259,7 +360,11 @@ pub(super) fn rebuild_detection_keys(
 
 /// The live detection-key pool handle for this server and network, from the
 /// wallet DB, or `None` when absent or expired.
-pub(super) fn detection_pool_handle(db: &WalletDb, server: &str, network: u8) -> Option<Vec<u8>> {
+pub(super) fn detection_pool_handle(
+    db: &WalletDb,
+    server: &str,
+    network: u8,
+) -> Option<crate::db::Secret> {
     let (handle, expires_unix) = db.omr_pool_handle(server, network).ok().flatten()?;
     if pool_handle_usable(expires_unix, unix_now()) {
         Some(handle)

@@ -63,8 +63,7 @@ pub fn sign_clue_pk_ownership(
 /// Clue-key version on every registration.
 ///
 /// The clue key is derived from the wallet secret and does not rotate, so
-/// this stays 1. A timestamp would distinguish real directory rows from decoys
-/// (lightwalletd `decoy_key_version = 1`).
+/// this stays 1.
 pub const CLUE_KEY_VERSION: u64 = 1;
 
 /// Session-scoped clue-registration ids. Oldest insert is dropped at `cap`.
@@ -220,6 +219,8 @@ impl Wallet {
     /// bootstrapping Tor) so a typo or an existing wallet fails fast.
     pub fn precheck_create(name: &str) -> Result<(), Box<dyn Error>> {
         Self::validate_wallet_name(name)?;
+        // Before any lightwalletd dial (and the Tor bootstrap that dial does).
+        crate::secret_wrap::load_passphrase()?;
         // Refuse before opening the DB so a failed TTY check cannot leave an
         // unrecoverable wallet whose seed was never displayed.
         if !std::io::stderr().is_terminal()
@@ -520,7 +521,7 @@ impl Wallet {
     pub fn derive_unifomr_detection_key(&self, network: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         let secret = self.wallet_secret_bytes()?;
         let net = Self::network_byte(network);
-        let client = darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(&secret, net)?;
+        let client = darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(&*secret, net)?;
         Ok(client.build_detection_key(net)?)
     }
 
@@ -534,7 +535,7 @@ impl Wallet {
         network: &str,
         payment_pubkey: &[u8; 32],
     ) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, Box<dyn Error>> {
-        let secret = zeroize::Zeroizing::new(self.wallet_secret_bytes()?);
+        let secret = self.wallet_secret_bytes()?;
         let net = Self::network_byte(network);
         let (_sk, pk) =
             darkfi_lightwalletd::unifomr::clue_keypair_for_address(&*secret, net, payment_pubkey)?;
@@ -613,7 +614,8 @@ impl Wallet {
     }
 
     /// First wallet secret key bytes (32) used for UnifOMR KDF.
-    pub fn wallet_secret_bytes(&self) -> Result<[u8; 32], Box<dyn Error>> {
+    /// Zeroized on drop.
+    pub fn wallet_secret_bytes(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, Box<dyn Error>> {
         let secret_bytes = self
             .db
             .get_all_secrets()?
@@ -623,7 +625,7 @@ impl Wallet {
         if secret_bytes.len() < 32 {
             return Err("Wallet secret too short".into());
         }
-        let mut arr = [0u8; 32];
+        let mut arr = zeroize::Zeroizing::new([0u8; 32]);
         arr.copy_from_slice(&secret_bytes[..32]);
         Ok(arr)
     }
@@ -633,7 +635,7 @@ impl Wallet {
         use darkfi_sdk::crypto::{PublicKey, SecretKey};
 
         let secret_bytes = self.wallet_secret_bytes()?;
-        let sk = SecretKey::from_bytes(secret_bytes)
+        let sk = SecretKey::from_bytes(*secret_bytes)
             .map_err(|e| -> Box<dyn Error> { format!("Invalid secret key: {e:?}").into() })?;
         Ok(PublicKey::from_secret(sk).to_bytes())
     }
@@ -757,6 +759,7 @@ impl Wallet {
             db_path.clone(),
             format!("{db_path}-wal"),
             format!("{db_path}-shm"),
+            format!("{db_path}.blocks.db"),
             Self::last_tx_path(name).to_string_lossy().into_owned(),
         ];
         for path in extras {
@@ -789,6 +792,7 @@ impl Wallet {
 /// Wallet names from the files in the wallets folder: one per `<name>.db`.
 fn wallet_names_from_files<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut names: Vec<String> = files
+        .filter(|file| !file.ends_with(".db.blocks.db"))
         .filter_map(|file| file.strip_suffix(".db"))
         .filter(|name| !name.is_empty())
         .map(str::to_string)
@@ -958,6 +962,7 @@ mod tests {
             "main.db-wal",
             "main.db-shm",
             "main.db.last-tx.hex",
+            "main.db.blocks.db",
             "alice.db",
             "notes.db.db",
             ".db",

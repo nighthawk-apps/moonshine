@@ -9,6 +9,18 @@ impl WalletDb {
     pub fn open(path: &str) -> SqlResult<Self> {
         let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
         let passphrase = crate::secret_wrap::load_passphrase().map_err(to_sql)?;
+        Self::open_with_passphrase(path, &passphrase)
+    }
+
+    /// Open or create `path`, SQLCipher-encrypted under `passphrase`.
+    ///
+    /// A new database is stamped `SCHEMA_VERSION` and given a fresh wrap key.
+    /// An existing database must already be at that version. Rows in
+    /// `addresses`, `notes`, `token_mints`, or `dao_records` without a wrap
+    /// key are an error: generating one would leave those secrets undecryptable
+    /// and the wallet would show a zero balance.
+    pub(crate) fn open_with_passphrase(path: &str, passphrase: &str) -> SqlResult<Self> {
+        let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
         if let Some(parent) = Path::new(path).parent()
             && !parent.as_os_str().is_empty()
         {
@@ -20,7 +32,7 @@ impl WalletDb {
         // already explains it.
         let _ = conn.pragma_update(None, "cipher_log_level", "NONE");
         // SQLCipher: unlock / encrypt the database with the wallet passphrase.
-        conn.pragma_update(None, "key", passphrase.as_str())?;
+        conn.pragma_update(None, "key", passphrase)?;
         // The key is only checked on first read. Turn SQLite's "file is not a
         // database" into an error that names the likely cause.
         if let Err(e) = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
@@ -36,6 +48,10 @@ impl WalletDb {
             conn,
             wrap_key: [0u8; 32],
         };
+        // Refuse a mismatched schema before CREATE/ALTER writes, and before
+        // any wrap-key decision. A pre-version file that already holds notes
+        // must not be stamped or given a new key.
+        db.refuse_incompatible_schema()?;
         db.initialize()?;
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-wal")));
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-shm")));
@@ -44,15 +60,23 @@ impl WalletDb {
         let salt = db.get_meta(crate::secret_wrap::META_PASS_SALT)?;
         let wrap_key = match (stored, salt) {
             (Some(stored), Some(salt)) => {
-                crate::secret_wrap::unwrap_meta_wrap_key(&stored, &passphrase, &salt)
+                crate::secret_wrap::unwrap_meta_wrap_key(&stored, passphrase, &salt)
                     .map_err(to_sql)?
             }
             (None, _) => {
+                if db.sensitive_row_count()? > 0 {
+                    return Err(to_sql(
+                        "wallet database already has addresses, notes, token mints, or DAO \
+                         records but no wrap_key. Refusing to generate a new wrap key: existing \
+                         secrets would not decrypt and the wallet would show a zero balance."
+                            .into(),
+                    ));
+                }
                 let wrap_key = crate::secret_wrap::random_wrap_key();
                 crate::secret_wrap::store_wrap_key_in_meta(
                     |k, v| db.set_meta(k, v).map_err(|e| e.to_string()),
                     &wrap_key,
-                    &passphrase,
+                    passphrase,
                     &crate::secret_wrap::random_pass_salt(),
                 )
                 .map_err(to_sql)?;
@@ -77,6 +101,53 @@ impl WalletDb {
         };
         db.initialize()?;
         Ok(db)
+    }
+
+    /// `user_version` must be [`SCHEMA_VERSION`], or 0 on a database that does
+    /// not yet hold wallet rows (a file this process is about to create).
+    fn refuse_incompatible_schema(&self) -> SqlResult<()> {
+        let version = self.user_version()?;
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version == 0 && self.sensitive_row_count()? == 0 {
+            return Ok(());
+        }
+        Err(rusqlite::Error::ToSqlConversionFailure(
+            format!(
+                "wallet database schema version {version} does not match {SCHEMA_VERSION}. \
+                 Refusing to open it or replace wrap_key (that would hide funds as a zero balance)."
+            )
+            .into(),
+        ))
+    }
+
+    fn user_version(&self) -> SqlResult<i32> {
+        self.conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+    }
+
+    /// Rows whose secrets are wrapped under `wrap_key`. Missing tables count as 0
+    /// so a brand-new file (no schema yet) is not treated as an existing wallet.
+    fn sensitive_row_count(&self) -> SqlResult<i64> {
+        let mut total = 0i64;
+        for table in ["addresses", "notes", "token_mints", "dao_records"] {
+            let present: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            if present == 0 {
+                continue;
+            }
+            let count: i64 =
+                self.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                        row.get(0)
+                    })?;
+            total = total.saturating_add(count);
+        }
+        Ok(total)
     }
 
     /// Create all tables if they don't exist.
@@ -212,6 +283,16 @@ impl WalletDb {
             );
         ",
         )?;
+        let version = self.user_version()?;
+        if version == 0 {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if version != SCHEMA_VERSION {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                format!("wallet database schema version {version} does not match {SCHEMA_VERSION}")
+                    .into(),
+            ));
+        }
         Ok(())
     }
 

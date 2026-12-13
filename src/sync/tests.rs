@@ -478,31 +478,98 @@ fn batch_open_blocks_enforces_trailing_byte_check_and_falls_back() {
     assert_eq!(hits.get(&(0, 0, 0)).unwrap().0.value, 123_456);
 }
 
-/// PIR entries become partial blocks: grouped by height and transaction, each
-/// output at its position (earlier positions empty), with the block hashes.
-#[test]
-fn pir_messages_rebuild_partial_blocks() {
-    use darkfi_lightwalletd::unifomr::PirMessage;
-    let entry = |height: u32, tx: u8, output_index: u32| PirMessage {
+fn pir_entry(height: u32, tx: u8, output_index: u32) -> darkfi_lightwalletd::unifomr::PirMessage {
+    darkfi_lightwalletd::unifomr::PirMessage {
         height,
         block_hash: [height as u8; 32],
-        prev_hash: [height as u8 - 1; 32],
+        prev_hash: [height.wrapping_sub(1) as u8; 32],
         tx_hash: [tx; 32],
         output_index,
         func_code: 3,
-        coin: [output_index as u8 + 1; 32],
+        coin: [tx
+            .wrapping_mul(16)
+            .wrapping_add((output_index as u8).wrapping_add(1)); 32],
         encrypted_note: vec![0xAA; 8],
         omr_metadata_enc: Vec::new(),
-    };
-    let blocks = blocks_from_pir_messages(&[entry(10, 1, 2), entry(10, 1, 0), entry(12, 7, 1)]);
+    }
+}
+
+/// Digest slots where `messages[k]` sits in slot `k`.
+fn rebuild_pir(
+    messages: &[darkfi_lightwalletd::unifomr::PirMessage],
+) -> Result<Vec<crate::client::proto::CompactBlock>, String> {
+    let slots: Vec<usize> = (0..messages.len()).collect();
+    let heights: Vec<u32> = messages.iter().map(|m| m.height).collect();
+    blocks_from_pir_messages(messages, &slots, &heights, None)
+}
+
+/// PIR entries become partial blocks: only retrieved outputs, in slot order,
+/// grouped by height and transaction. No placeholder outputs.
+#[test]
+fn pir_messages_rebuild_partial_blocks() {
+    let blocks = rebuild_pir(&[
+        pir_entry(10, 1, 2),
+        pir_entry(10, 1, 0),
+        pir_entry(12, 7, 1),
+    ])
+    .unwrap();
     assert_eq!(blocks.len(), 2);
     assert_eq!(blocks[0].height, 10);
     assert_eq!(blocks[0].hash, vec![10u8; 32]);
     assert_eq!(blocks[0].txs.len(), 1);
     let outputs = &blocks[0].txs[0].outputs;
-    assert_eq!(outputs.len(), 3);
-    assert_eq!(outputs[0].coin, vec![1u8; 32]);
-    assert!(outputs[1].encrypted_note.is_empty(), "placeholder");
-    assert_eq!(outputs[2].coin, vec![3u8; 32]);
-    assert_eq!(blocks[1].txs[0].outputs.len(), 2);
+    assert_eq!(outputs.len(), 2, "no placeholder for the missing output");
+    assert_eq!(outputs[0].coin, pir_entry(10, 1, 2).coin.to_vec());
+    assert_eq!(outputs[1].coin, pir_entry(10, 1, 0).coin.to_vec());
+    assert_eq!(blocks[1].txs[0].outputs.len(), 1);
+}
+
+#[test]
+fn pir_messages_reject_huge_output_index_without_allocating() {
+    use darkfi_lightwalletd::unifomr::MAX_PIR_OUTPUT_INDEX;
+    let err = rebuild_pir(&[pir_entry(10, 1, u32::MAX)]).unwrap_err();
+    assert!(err.contains("output_index"), "{err}");
+    let err = rebuild_pir(&[pir_entry(10, 1, MAX_PIR_OUTPUT_INDEX + 1)]).unwrap_err();
+    assert!(err.contains("output_index"), "{err}");
+    let blocks = rebuild_pir(&[pir_entry(10, 1, MAX_PIR_OUTPUT_INDEX)]).unwrap();
+    assert_eq!(blocks[0].txs[0].outputs.len(), 1);
+}
+
+#[test]
+fn pir_messages_reject_duplicate_output_and_conflicting_hashes() {
+    let mut again = pir_entry(10, 1, 2);
+    again.coin = [0xEE; 32];
+    let err = rebuild_pir(&[pir_entry(10, 1, 2), again]).unwrap_err();
+    assert!(err.contains("twice"), "{err}");
+
+    let mut fork = pir_entry(10, 2, 0);
+    fork.block_hash = [0xF0; 32];
+    let err = rebuild_pir(&[pir_entry(10, 1, 0), fork]).unwrap_err();
+    assert!(err.contains("disagree"), "{err}");
+
+    let mut fork = pir_entry(10, 2, 0);
+    fork.prev_hash = [0xF1; 32];
+    let err = rebuild_pir(&[pir_entry(10, 1, 0), fork]).unwrap_err();
+    assert!(err.contains("disagree"), "{err}");
+}
+
+#[test]
+fn pir_messages_reject_slot_height_mismatch() {
+    let messages = [pir_entry(10, 1, 0), pir_entry(12, 2, 0)];
+    let slot_heights = [10u32, 11, 12];
+    let err = blocks_from_pir_messages(&messages, &[0, 1], &slot_heights, None).unwrap_err();
+    assert!(err.contains("digest says 11"), "{err}");
+    assert!(blocks_from_pir_messages(&messages, &[0, 2], &slot_heights, None).is_ok());
+    let err = blocks_from_pir_messages(&messages, &[0, 3], &slot_heights, None).unwrap_err();
+    assert!(err.contains("outside"), "{err}");
+}
+
+#[test]
+fn truncated_digest_before_scan_start_is_an_error() {
+    let err = scan_end_after_digest(100, 200, Some(99)).unwrap_err();
+    assert!(err.contains("before scan start"), "{err}");
+    assert_eq!(scan_end_after_digest(100, 200, Some(100)).unwrap(), 100);
+    assert_eq!(scan_end_after_digest(100, 200, Some(150)).unwrap(), 150);
+    assert_eq!(scan_end_after_digest(100, 200, Some(200)).unwrap(), 200);
+    assert_eq!(scan_end_after_digest(100, 200, None).unwrap(), 200);
 }

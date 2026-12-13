@@ -1522,7 +1522,6 @@ dependencies = [
 name = "darkfi-lightwalletd"
 version = "0.3.21"
 dependencies = [
- "async-stream",
  "bincode 1.3.3",
  "blackhawk-unifomr",
  "blake3",

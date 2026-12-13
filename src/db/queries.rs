@@ -71,12 +71,13 @@ impl WalletDb {
     // =========================================================================
 
     /// A cached UnifOMR detection key (~30 MiB), by cache id.
-    pub fn get_detection_key(&self, key_id: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+    /// The buffer is zeroized on drop.
+    pub fn get_detection_key(&self, key_id: &[u8]) -> SqlResult<Option<Secret>> {
         self.conn
             .query_row(
                 "SELECT det_key FROM detection_keys WHERE key_id = ?1",
                 params![key_id],
-                |r| r.get(0),
+                |r| r.get::<_, Vec<u8>>(0).map(zeroize::Zeroizing::new),
             )
             .map(Some)
             .or_else(|e| match e {
@@ -103,11 +104,14 @@ impl WalletDb {
     }
 
     /// The stored detection-key pool handle and its expiry for a server.
+    /// The handle is a bearer credential: it stays wrapped at rest (`MSK2`)
+    /// and the unwrapped copy is zeroized on drop. A row that is not valid
+    /// `MSK2` is an error, not an empty handle.
     pub fn omr_pool_handle(
         &self,
         server_url: &str,
         network: u8,
-    ) -> SqlResult<Option<(Vec<u8>, u64)>> {
+    ) -> SqlResult<Option<(Secret, u64)>> {
         let Some(stored) = self.get_wrapped_meta(&Self::omr_pool_meta_key(server_url, network))?
         else {
             return Ok(None);
@@ -116,7 +120,10 @@ impl WalletDb {
             return Ok(None);
         }
         let expires = u64::from_le_bytes(stored[..8].try_into().expect("8 bytes"));
-        Ok(Some((stored[8..].to_vec(), expires)))
+        Ok(Some((
+            zeroize::Zeroizing::new(stored[8..].to_vec()),
+            expires,
+        )))
     }
 
     /// Store a pool handle (a bearer credential, so wrapped at rest).

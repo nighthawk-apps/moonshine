@@ -7,6 +7,11 @@ fn test_db_initialize() {
     let (height, birthday) = db.get_sync_state().unwrap();
     assert_eq!(height, 0);
     assert_eq!(birthday, 0);
+    let version: i32 = db
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
 }
 
 #[test]
@@ -1191,4 +1196,166 @@ fn reservation_height_falls_back_to_last_seen_tip() {
     // Tip read failed after broadcast: still stamped at the newest known tip.
     assert_eq!(db.reservation_height(None), 5_000);
     assert_eq!(db.reservation_height(Some(5_010)), 5_010);
+}
+
+#[test]
+fn detection_key_roundtrip_is_zeroizing_buffer() {
+    let db = WalletDb::in_memory().unwrap();
+    assert!(db.get_detection_key(b"cache-id").unwrap().is_none());
+    db.put_detection_key(b"cache-id", &[9, 8, 7, 6]).unwrap();
+    let got = db.get_detection_key(b"cache-id").unwrap().unwrap();
+    assert_eq!(got.as_slice(), &[9, 8, 7, 6]);
+}
+
+#[test]
+fn omr_pool_handle_is_msk2_and_fails_closed() {
+    let db = WalletDb::in_memory().unwrap();
+    db.set_omr_pool_handle("https://lwd.example/", 1, &[0xAB; 16], 42)
+        .unwrap();
+    let key: String = db
+        .conn
+        .query_row(
+            "SELECT key FROM wallet_meta WHERE key LIKE 'omr_pool_handle:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let raw: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT value FROM wallet_meta WHERE key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw.starts_with(b"MSK2"), "pool handle must be wrapped");
+    let (handle, expires) = db
+        .omr_pool_handle("https://lwd.example", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.as_slice(), &[0xAB; 16]);
+    assert_eq!(expires, 42);
+    db.set_meta(&key, b"not-msk2").unwrap();
+    assert!(
+        db.omr_pool_handle("https://lwd.example", 1).is_err(),
+        "a forged pool-handle blob must not unwrap"
+    );
+}
+
+#[test]
+fn pre_user_version_db_with_rows_does_not_replace_wrap_key() {
+    // A private directory: open chmods the parent to 0700, which the system
+    // temp directory does not allow.
+    let dir = std::env::temp_dir().join(format!(
+        "moonshine-schema-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pre.db");
+    let path_str = path.to_string_lossy().into_owned();
+    let original_wrap = b"original-wrap-key-must-stay".to_vec();
+    {
+        let conn = super::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE wallet_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+             CREATE TABLE addresses (
+                id INTEGER PRIMARY KEY,
+                public_key TEXT NOT NULL,
+                secret_key BLOB NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wallet_meta (key, value) VALUES ('wrap_key', ?1)",
+            params![original_wrap.clone()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO addresses (public_key, secret_key) VALUES ('addr', ?1)",
+            params![vec![0x11u8; 40]],
+        )
+        .unwrap();
+    }
+
+    let err = match WalletDb::open_with_passphrase(&path_str, crate::secret_wrap::test_passphrase())
+    {
+        Err(e) => e,
+        Ok(_) => panic!("opening a pre-version wallet with rows must fail"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("schema version"),
+        "open must fail closed, got {msg}"
+    );
+    assert!(
+        !msg.contains("0 DRK") && msg.contains("zero balance"),
+        "the error must say why, got {msg}"
+    );
+
+    let conn = super::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+        .unwrap();
+    let stored: Vec<u8> = conn
+        .query_row(
+            "SELECT value FROM wallet_meta WHERE key = 'wrap_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, original_wrap, "wrap_key must not be overwritten");
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 0, "a rejected file must not be stamped");
+    drop(conn);
+
+    // Version matches, rows exist, wrap_key is gone: do not mint a new one.
+    let fresh = dir.join("fresh.db");
+    let fresh_str = fresh.to_string_lossy().into_owned();
+    {
+        let db = WalletDb::open_with_passphrase(&fresh_str, crate::secret_wrap::test_passphrase())
+            .unwrap();
+        db.insert_address("addr", &[0x22u8; 32]).unwrap();
+    }
+    {
+        let conn = super::Connection::open(&fresh).unwrap();
+        conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+            .unwrap();
+        conn.execute(
+            "DELETE FROM wallet_meta WHERE key IN ('wrap_key', 'pass_salt')",
+            [],
+        )
+        .unwrap();
+    }
+    let err =
+        match WalletDb::open_with_passphrase(&fresh_str, crate::secret_wrap::test_passphrase()) {
+            Err(e) => e,
+            Ok(_) => panic!("a versioned wallet with rows and no wrap_key must fail"),
+        };
+    assert!(
+        err.to_string().contains("wrap_key"),
+        "missing wrap_key over existing rows must fail, got {err}"
+    );
+    let conn = super::Connection::open(&fresh).unwrap();
+    conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+        .unwrap();
+    let still_missing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM wallet_meta WHERE key = 'wrap_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        still_missing, 0,
+        "open must not insert a replacement wrap_key"
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
 }

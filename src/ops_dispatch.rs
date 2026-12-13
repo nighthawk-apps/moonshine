@@ -886,7 +886,8 @@ fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> 
         }
     }
     if secrets.is_empty() {
-        let primary = SecretKey::from_bytes(w.wallet_secret_bytes()?)
+        let primary_bytes = w.wallet_secret_bytes()?;
+        let primary = SecretKey::from_bytes(*primary_bytes)
             .map_err(|e| format!("Invalid wallet secret: {e:?}"))?;
         secrets.push(primary);
     }
@@ -1036,13 +1037,23 @@ async fn broadcast_builder(
                     match crate::send::verified_unifomr_clue(net_byte, &rpk_bytes, &entry) {
                         Ok(clue) => clue,
                         Err(e) => {
-                            eprintln!("Warning: skipping recipient UnifOMR clue ({e})");
-                            Vec::new()
+                            return Err(format!(
+                                "UnifOMR clue key rejected ({e}). \
+                                 The recipient receives it through trial decryption \
+                                 only when UnifOMR is turned off for this send."
+                            )
+                            .into());
                         }
                     }
                 }
-                // Unregistered or unreachable: no clue; trial decryption finds it.
-                _ => Vec::new(),
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    return Err(format!(
+                        "UnifOMR clue PK lookup failed: {}",
+                        crate::sync::redact_sync_error(&e.to_string())
+                    )
+                    .into());
+                }
             }
         } else if own_indexes.contains(&p_idx) {
             own_clue_pk

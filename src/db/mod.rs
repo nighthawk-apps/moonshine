@@ -60,6 +60,11 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
+/// SQLite `user_version` stamped on every wallet this build creates.
+/// A file at any other version is refused. No wallet has shipped, so there
+/// is no upgrade path that would mint a new `wrap_key` over existing rows.
+pub const SCHEMA_VERSION: i32 = 1;
+
 /// An unspent note with every field needed to spend it, from
 /// [`WalletDb::list_unspent_full`] or [`WalletDb::list_unspent_dao_full`].
 ///
@@ -71,7 +76,7 @@ pub struct SpendableNote {
     pub coin_blind: Vec<u8>,
     pub value_blind: Vec<u8>,
     pub token_blind: Vec<u8>,
-    /// Always 32 bytes: legacy one-byte hooks are widened on read.
+    /// 32-byte spend hook. Missing or all zeros means unhooked.
     pub spend_hook: Vec<u8>,
     pub user_data: Vec<u8>,
     pub leaf_position: u32,
