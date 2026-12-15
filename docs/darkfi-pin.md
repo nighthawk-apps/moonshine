@@ -18,7 +18,7 @@ Cargo git deps inside the pin (mirrors at the revisions upstream locks; F-Droid 
 | RandomX `0e31d5a` | `https://codeberg.org/darkrenaissance/RandomX` |
 | `rust-url` branch `v258` | `https://github.com/darkrenaissance/rust-url` |
 
-Current pin: `8d2a24c484dc1a4f1d45321d9b4a47583a0dbda3` (`nighthawk-testnet`, "net: move Tor to Arti 0.49"). It is the previous pin `ad255f5f8` plus the Arti 0.48 → 0.49 move (Arti 0.49 returns stream ports as `NonZero<u16>`). Moonshine passes the recipient memo into the transfer builder, so plain git.dark.fi master fails with `E0061` (13 arguments, 14 supplied). The crates path-depend on `../darkfi-nighthawk-testnet`, so this is the checkout those builds use, not a git `rev`. CI pins the same commit (`DARKFI_PIN` in `.github/workflows/ci.yml`).
+Current pin: `679d20f5421ec08b11de6dc6014346ed0824423a` (`nighthawk-testnet`, "deps: take zstd-safe 7.4.2 so drk builds next to Arti 0.49's zstd-sys 2.2"). It is the previous pin `8d2a24c48` (Arti 0.49) with upstream git.dark.fi `master` `0cd5c5d66` merged in, plus `zstd-safe` 7.4.2: Arti 0.49 needs `zstd-sys` 2.2, which `zstd-safe` 7.2.4 (turso via `drk`) does not build against. Moonshine passes the recipient memo into the transfer builder, so plain git.dark.fi master fails with `E0061` (13 arguments, 14 supplied). The crates path-depend on `../darkfi-nighthawk-testnet`, so this is the checkout those builds use, not a git `rev`. CI pins the same commit (`DARKFI_PIN` in `.github/workflows/ci.yml`).
 
 ## Wallet crypto note
 
