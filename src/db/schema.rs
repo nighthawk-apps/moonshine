@@ -16,9 +16,10 @@ impl WalletDb {
     ///
     /// A new database is stamped `SCHEMA_VERSION` and given a fresh wrap key.
     /// An existing database must already be at that version. Rows in
-    /// `addresses`, `notes`, `token_mints`, or `dao_records` without a wrap
-    /// key are an error: generating one would leave those secrets undecryptable
-    /// and the wallet would show a zero balance.
+    /// `addresses`, `notes`, `token_mints`, `dao_records`, `deploy_auths`, or
+    /// wrapped `wallet_meta` (`derivation_seed`, `omr_pool_handle:*`) without a
+    /// wrap key are an error: generating one would leave those secrets
+    /// undecryptable and the wallet would show a zero balance.
     pub(crate) fn open_with_passphrase(path: &str, passphrase: &str) -> SqlResult<Self> {
         let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
         if let Some(parent) = Path::new(path).parent()
@@ -66,8 +67,9 @@ impl WalletDb {
             (None, _) => {
                 if db.sensitive_row_count()? > 0 {
                     return Err(to_sql(
-                        "wallet database already has addresses, notes, token mints, or DAO \
-                         records but no wrap_key. Refusing to generate a new wrap key: existing \
+                        "wallet database already has wrapped secrets (addresses, notes, token \
+                         mints, DAO records, deploy auths, derivation_seed, or an OMR pool \
+                         handle) but no wrap_key. Refusing to generate a new wrap key: existing \
                          secrets would not decrypt and the wallet would show a zero balance."
                             .into(),
                     ));
@@ -129,9 +131,21 @@ impl WalletDb {
 
     /// Rows whose secrets are wrapped under `wrap_key`. Missing tables count as 0
     /// so a brand-new file (no schema yet) is not treated as an existing wallet.
+    ///
+    /// `deploy_auths` and the wrapped `wallet_meta` keys are included so a fresh
+    /// wrap key is never minted over a database that already holds them.
+    /// `wrap_key` and `pass_salt` themselves are not counted: this runs only
+    /// when `wrap_key` is absent, and a lone salt is the crash window before
+    /// that row is written.
     fn sensitive_row_count(&self) -> SqlResult<i64> {
         let mut total = 0i64;
-        for table in ["addresses", "notes", "token_mints", "dao_records"] {
+        for table in [
+            "addresses",
+            "notes",
+            "token_mints",
+            "dao_records",
+            "deploy_auths",
+        ] {
             let present: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 [table],
@@ -146,6 +160,21 @@ impl WalletDb {
                         row.get(0)
                     })?;
             total = total.saturating_add(count);
+        }
+        let meta_present: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'wallet_meta'",
+            [],
+            |row| row.get(0),
+        )?;
+        if meta_present > 0 {
+            // `instr` so the underscore in `omr_pool_handle` is not a LIKE wildcard.
+            let wrapped_meta: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM wallet_meta \
+                 WHERE key = 'derivation_seed' OR instr(key, 'omr_pool_handle:') = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            total = total.saturating_add(wrapped_meta);
         }
         Ok(total)
     }

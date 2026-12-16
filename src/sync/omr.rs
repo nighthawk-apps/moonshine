@@ -26,6 +26,29 @@ pub(super) fn optional_block_hash(bytes: &[u8]) -> Result<Option<[u8; 32]>, Stri
         .map_err(|_| format!("block hash is {} bytes (expected 32)", bytes.len()))
 }
 
+/// Round-1 `window_end_hash` for a digest.
+///
+/// An empty window may omit the hash: Round 2 has no messages to bind.
+/// A window with messages (`slot_heights` non-empty) must carry exactly 32
+/// bytes. An empty or short hash is a stripped Round-2 binding, not a downgrade
+/// the client can ignore.
+pub(super) fn require_window_end_hash(
+    bytes: &[u8],
+    slot_heights: &[u32],
+) -> Result<Option<[u8; 32]>, String> {
+    if slot_heights.is_empty() {
+        return optional_block_hash(bytes);
+    }
+    let hash: [u8; 32] = bytes.try_into().map_err(|_| {
+        format!(
+            "UnifOMR digest lists {} messages but window_end_hash is {} bytes (expected 32); refusing an unbound Round 2",
+            slot_heights.len(),
+            bytes.len()
+        )
+    })?;
+    Ok(Some(hash))
+}
+
 /// Scan cursor after a truncated UnifOMR digest.
 ///
 /// `covered_end < scan_start` means the server did not cover the block the

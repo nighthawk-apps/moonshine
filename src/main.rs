@@ -848,7 +848,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 // Each address is registered on its own client. With Tor, every
                 // dial uses `isolated_client()`, so the sub-addresses do not
                 // share a circuit. Fail closed if any registration fails.
-                let pay_pks = w.recipient_pubkeys_for_omr().map_err(|e| {
+                let mut pay_pks = w.recipient_pubkeys_for_omr().map_err(|e| {
                     format!("payment pubkeys required for RegisterCluePublicKey: {e}")
                 })?;
                 // Map each payment pubkey → owning SecretKey for ownership proofs.
@@ -872,6 +872,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 let mut ok = 0usize;
                 let mut last_err: Option<String> = None;
                 let key_version = wallet::CLUE_KEY_VERSION;
+                // Fixed order and back-to-back RPCs let lightwalletd group
+                // sub-addresses from one wallet. Shuffle, then wait between
+                // the isolated-circuit registrations that actually hit the wire.
+                shuffle_payment_pubkeys(&mut pay_pks, &mut rand::rng());
+                let mut paced = false;
                 for pk_pay in pay_pks {
                     let clue_pk = w
                         .unifomr_clue_public_key(&config.network, &pk_pay)
@@ -897,6 +902,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         &pk_pay,
                         &clue_pk,
                     );
+                    if paced {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            clue_registration_gap_ms(&mut rand::rng()),
+                        ))
+                        .await;
+                    }
+                    paced = true;
                     // Fresh client → fresh Tor dial (`tor::connect` isolates the circuit).
                     let mut reg = client::LightwalletClient::new(
                         &config.server_url,
@@ -1465,6 +1477,19 @@ fn plan_detection_key_export(
     )
 }
 
+/// Random pause between isolated-circuit clue registrations.
+///
+/// 150–600 ms, so lightwalletd cannot group sub-addresses by a fixed gap
+/// or by back-to-back bursts. The address list is shuffled separately.
+fn clue_registration_gap_ms(rng: &mut impl rand::Rng) -> u64 {
+    rng.random_range(150..=600)
+}
+
+fn shuffle_payment_pubkeys(keys: &mut [[u8; 32]], rng: &mut impl rand::Rng) {
+    use rand::seq::SliceRandom;
+    keys.shuffle(rng);
+}
+
 #[cfg(test)]
 mod detection_key_export_tests {
     use super::{DetectionKeyExport, plan_detection_key_export};
@@ -1499,5 +1524,37 @@ mod detection_key_export_tests {
             DetectionKeyExport::WriteFile(path)
         );
         assert!(plan_detection_key_export(false, false, Some(std::path::PathBuf::new())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod clue_registration_order_tests {
+    use super::{clue_registration_gap_ms, shuffle_payment_pubkeys};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    #[test]
+    fn registration_gap_stays_inside_150_to_600_ms() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let ms = clue_registration_gap_ms(&mut rng);
+            assert!((150..=600).contains(&ms), "{ms}");
+            seen.insert(ms);
+        }
+        assert!(seen.len() > 1, "the gap must not be a fixed delay");
+    }
+
+    #[test]
+    fn shuffle_keeps_every_payment_key_and_can_reorder() {
+        let original: Vec<[u8; 32]> = (0..8u8).map(|i| [i; 32]).collect();
+        let mut keys = original.clone();
+        shuffle_payment_pubkeys(&mut keys, &mut StdRng::seed_from_u64(1));
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        let mut expect = original.clone();
+        expect.sort_unstable();
+        assert_eq!(sorted, expect);
+        assert_ne!(keys, original);
     }
 }

@@ -497,14 +497,13 @@ impl SyncEngine {
         } else if tip.height == last_synced.saturating_add(1) && tip.prev_hash.len() == 32 {
             tip.prev_hash.as_slice() == expected_hash.as_slice()
         } else if self.strict_omr {
-            // GetCompactOutputBodies is the trial-decrypt download. Strict
-            // UnifOMR must not put that traffic on the wire to probe one
-            // height. Continuity of the digest window is the Round-1
-            // `window_end_hash`, checked again on each PIR message.
-            tracing::debug!(
-                "strict UnifOMR: skipping compact-output reorg probe at height {last_synced}"
-            );
-            return Ok(None);
+            // `window_end_hash` only binds Round 1 to Round 2 inside the new
+            // window. It says nothing about the hash stored at `last_synced`.
+            // GetCompactOutputBodies and GetBlock would reveal outputs or the
+            // exact cursor. GetTreeState carries the public tree and block hash.
+            return self
+                .strict_tree_state_reorg(client, last_synced, expected_hash, &anchors)
+                .await;
         } else {
             // Check continuity using a padded window fetch rather than an unpadded
             // GetBlock(last_synced), which would reveal the wallet's exact cursor.
@@ -551,6 +550,240 @@ impl SyncEngine {
         Ok(Some(0))
     }
 
+    /// Strict-UnifOMR continuity when the tip is more than one block ahead.
+    ///
+    /// `darkfi-lightwalletd`'s `get_tree_state` (`src/server/rpc.rs`) fills
+    /// `TreeState.block_hash` from the compact-block cache only when `height`
+    /// is the chain tip or a retained snapshot (every
+    /// [`darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL`] blocks, including
+    /// 0). Any other height is `FAILED_PRECONDITION` and returns no tree. The
+    /// message has no per-block outputs or tx indices.
+    ///
+    /// A 32-byte hash equal to the stored anchor is continuity (`Ok(None)`).
+    /// A different hash, or a height the server will not serve, does not return
+    /// `Ok(None)`: the wallet rewinds to the highest confirmed snapshot anchor,
+    /// or to that snapshot floor when the cursor itself cannot be checked, so
+    /// notes above an unverified height are not kept. An empty or short
+    /// `block_hash` on a successful response is an error.
+    async fn strict_tree_state_reorg(
+        &self,
+        client: &mut LightwalletClient,
+        last_synced: u32,
+        expected_hash: [u8; 32],
+        anchors: &[(u32, [u8; 32])],
+    ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+        let mut known = Vec::new();
+        let cap = anchors.len() + 3;
+        let ancestor = loop {
+            if known.len() > cap {
+                return Err(
+                    "strict UnifOMR reorg check requested more GetTreeState heights than it has anchors"
+                        .into(),
+                );
+            }
+            match strict_reorg_step(last_synced, expected_hash, anchors, &known)? {
+                StrictReorgStep::Done(found) => break found,
+                StrictReorgStep::Need(height) => {
+                    if known.iter().any(|(h, _)| *h == height) {
+                        return Err(format!(
+                            "strict UnifOMR reorg check repeated GetTreeState({height})"
+                        )
+                        .into());
+                    }
+                    known.push((height, tree_state_block_hash(client, height).await?));
+                }
+            }
+        };
+        let Some(rewind_to) = ancestor else {
+            return Ok(None);
+        };
+        let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
+        if matches!(
+            served_at(&known, last_synced),
+            Some(ServedBlockHash::NotServed)
+        ) {
+            tracing::warn!(
+                "strict UnifOMR: GetTreeState does not serve block_hash at {last_synced} \
+                 (only the chain tip and {interval}-block snapshots carry one); \
+                 rewinding to {rewind_to} so the unverified suffix is rescanned"
+            );
+        } else {
+            tracing::warn!(
+                "strict UnifOMR: GetTreeState block_hash at {last_synced} does not match \
+                 the stored anchor; rewinding to {rewind_to}"
+            );
+        }
+        // Persist a served hash we actually accepted (it matched the stored
+        // anchor, or we had none). Do not overwrite an anchor the server just
+        // disagreed with — that would bless the fork before the rewind.
+        if let Some(ServedBlockHash::Hash(hash)) = served_at(&known, rewind_to) {
+            let stored = anchors
+                .iter()
+                .find(|(h, _)| *h == rewind_to)
+                .map(|(_, stored)| *stored);
+            if stored.is_none_or(|stored| stored == hash) {
+                let _ = self.db.record_synced_block_hash(rewind_to, &hash);
+            }
+        }
+        Ok(Some(rewind_to))
+    }
+}
+
+/// `GetTreeState` answer used by [`strict_reorg_step`].
+///
+/// `NotServed` is `FAILED_PRECONDITION` or `NOT_FOUND`: this server only
+/// fills `block_hash` for the tip and for snapshot heights. `Unbound` is a
+/// successful response whose `block_hash` is not 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServedBlockHash {
+    Hash([u8; 32]),
+    Unbound(usize),
+    NotServed,
+}
+
+/// Next `GetTreeState` to issue, or the rewind decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StrictReorgStep {
+    Need(u32),
+    /// `None` means the stored cursor hash is still on the served chain.
+    Done(Option<u32>),
+}
+
+/// Classify a successful `GetTreeState` body. A height mismatch is not a hash.
+pub(super) fn classify_tree_state_hash(
+    requested: u32,
+    state_height: u32,
+    block_hash: &[u8],
+) -> Result<ServedBlockHash, String> {
+    if state_height != requested {
+        return Err(format!(
+            "strict UnifOMR: GetTreeState({requested}) returned height {state_height}; refusing to skip reorg detection"
+        ));
+    }
+    if block_hash.len() == 32 {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(block_hash);
+        return Ok(ServedBlockHash::Hash(hash));
+    }
+    Ok(ServedBlockHash::Unbound(block_hash.len()))
+}
+
+async fn tree_state_block_hash(
+    client: &mut LightwalletClient,
+    height: u32,
+) -> Result<ServedBlockHash, Box<dyn std::error::Error>> {
+    match client.get_tree_state(height).await {
+        Ok(state) => {
+            classify_tree_state_hash(height, state.height, &state.block_hash).map_err(Into::into)
+        }
+        Err(e)
+            if grpc_code_is(e.as_ref(), tonic::Code::FailedPrecondition)
+                || grpc_code_is(e.as_ref(), tonic::Code::NotFound) =>
+        {
+            Ok(ServedBlockHash::NotServed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn served_at(known: &[(u32, ServedBlockHash)], height: u32) -> Option<ServedBlockHash> {
+    known
+        .iter()
+        .find(|(h, _)| *h == height)
+        .map(|(_, served)| *served)
+}
+
+fn snapshot_interval() -> u32 {
+    darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL
+}
+
+/// True when lightwalletd will answer `GetTreeState` for `height` without
+/// it being the chain tip. Anchors below a cursor that is already behind
+/// the tip are not the tip, so only snapshot boundaries can confirm them.
+fn anchor_tree_state_servable(height: u32) -> bool {
+    height.is_multiple_of(snapshot_interval())
+}
+
+fn unbound_tree_state(height: u32, len: usize) -> String {
+    format!(
+        "strict UnifOMR: GetTreeState({height}) returned a {len}-byte block_hash; refusing to skip reorg detection"
+    )
+}
+
+/// One step of strict reorg detection. `known` holds `GetTreeState` results
+/// already fetched. `Done(None)` only when `last_synced` itself was served
+/// and the hash matches the stored anchor.
+pub(super) fn strict_reorg_step(
+    last_synced: u32,
+    expected_hash: [u8; 32],
+    anchors: &[(u32, [u8; 32])],
+    known: &[(u32, ServedBlockHash)],
+) -> Result<StrictReorgStep, String> {
+    let Some(at_cursor) = served_at(known, last_synced) else {
+        return Ok(StrictReorgStep::Need(last_synced));
+    };
+    match at_cursor {
+        ServedBlockHash::Hash(got) if got == expected_hash => Ok(StrictReorgStep::Done(None)),
+        ServedBlockHash::Hash(_) => walk_snapshot_anchors(last_synced, anchors, known),
+        ServedBlockHash::Unbound(n) => Err(unbound_tree_state(last_synced, n)),
+        ServedBlockHash::NotServed => unserved_cursor(last_synced, anchors, known),
+    }
+}
+
+/// The cursor height is not a snapshot and is not the tip, so its stored
+/// hash cannot be checked. Rewind to the snapshot floor when that floor's
+/// served hash agrees with what we stored (or we had nothing stored there).
+/// A floor that itself moved is a reorg: keep walking older snapshots.
+fn unserved_cursor(
+    last_synced: u32,
+    anchors: &[(u32, [u8; 32])],
+    known: &[(u32, ServedBlockHash)],
+) -> Result<StrictReorgStep, String> {
+    let floor = last_synced - last_synced % snapshot_interval();
+    if floor >= last_synced {
+        return walk_snapshot_anchors(last_synced, anchors, known);
+    }
+    let Some(at_floor) = served_at(known, floor) else {
+        return Ok(StrictReorgStep::Need(floor));
+    };
+    match at_floor {
+        ServedBlockHash::Unbound(n) => Err(unbound_tree_state(floor, n)),
+        ServedBlockHash::NotServed => walk_snapshot_anchors(last_synced, anchors, known),
+        ServedBlockHash::Hash(got) => match anchors.iter().find(|(h, _)| *h == floor) {
+            Some((_, stored)) if *stored == got => Ok(StrictReorgStep::Done(Some(floor))),
+            Some(_) => walk_snapshot_anchors(floor, anchors, known),
+            None => Ok(StrictReorgStep::Done(Some(floor))),
+        },
+    }
+}
+
+/// Highest snapshot anchor strictly below `below` whose served hash matches
+/// the stored one. Non-snapshot anchors are not requested. None confirmed
+/// means the fork is deeper than every checkable anchor: rewind to 0.
+fn walk_snapshot_anchors(
+    below: u32,
+    anchors: &[(u32, [u8; 32])],
+    known: &[(u32, ServedBlockHash)],
+) -> Result<StrictReorgStep, String> {
+    for &(height, stored) in anchors.iter().rev() {
+        if height >= below || !anchor_tree_state_servable(height) {
+            continue;
+        }
+        let Some(served) = served_at(known, height) else {
+            return Ok(StrictReorgStep::Need(height));
+        };
+        match served {
+            ServedBlockHash::Hash(got) if got == stored => {
+                return Ok(StrictReorgStep::Done(Some(height)));
+            }
+            ServedBlockHash::Hash(_) | ServedBlockHash::NotServed => continue,
+            ServedBlockHash::Unbound(n) => return Err(unbound_tree_state(height, n)),
+        }
+    }
+    Ok(StrictReorgStep::Done(Some(0)))
+}
+
+impl SyncEngine {
     pub(super) async fn apply_note_commitments(
         &self,
         client: &mut LightwalletClient,
@@ -1753,8 +1986,10 @@ impl SyncEngine {
         let digest = self
             .pooled_unif_omr_digest(client, &clients, start, end)
             .await?;
-        let window_end_hash = optional_block_hash(&digest.window_end_hash)?;
         let slot_heights = darkfi_lightwalletd::unifomr::unpack_slot_heights(&digest.slot_heights)?;
+        // A window that contains messages must bind Round 2 to this hash.
+        // An empty or short field would let the server strip that check.
+        let window_end_hash = require_window_end_hash(&digest.window_end_hash, &slot_heights)?;
         // Truncated at a whole-height boundary: the covered end is the highest
         // mapped height.
         let covered_end = if digest.complete {

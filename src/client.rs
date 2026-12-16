@@ -1123,4 +1123,31 @@ mod tests {
         .unwrap();
         assert_eq!(found.payment_pubkey, dup_keys[1]);
     }
+
+    #[test]
+    fn clue_bucket_rejects_wrong_bucket_bad_clue_key_and_short_payment_key() {
+        let bucket = 3u32;
+        let keys = payment_keys_in_bucket(bucket, 1);
+        let other = payment_keys_in_bucket(bucket.wrapping_add(1), 1);
+        let err = validate_clue_key_bucket(bucket, &[clue_entry(other[0])]).unwrap_err();
+        assert!(err.contains("another bucket"), "{err}");
+
+        let mut bad_len = clue_entry(keys[0]);
+        bad_len.clue_public_key.pop();
+        let err = validate_clue_key_bucket(bucket, &[bad_len]).unwrap_err();
+        assert!(err.contains("clue_public_key"), "{err}");
+        assert!(err.contains("expected"), "{err}");
+
+        let mut short_pay = clue_entry(keys[0]);
+        short_pay.payment_pubkey.pop();
+        let err = validate_clue_key_bucket(bucket, &[short_pay]).unwrap_err();
+        assert!(err.contains("payment_pubkey"), "{err}");
+        assert!(err.contains("31 bytes"), "{err}");
+
+        let mut long_pay = clue_entry(keys[0]);
+        long_pay.payment_pubkey.push(0xFF);
+        let err = validate_clue_key_bucket(bucket, &[long_pay]).unwrap_err();
+        assert!(err.contains("payment_pubkey"), "{err}");
+        assert!(err.contains("33 bytes"), "{err}");
+    }
 }

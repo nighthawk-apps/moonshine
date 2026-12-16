@@ -536,6 +536,47 @@ fn pir_messages_reject_huge_output_index_without_allocating() {
 }
 
 #[test]
+fn round1_window_end_hash_rejected_when_messages_exist() {
+    assert!(require_window_end_hash(&[], &[]).unwrap().is_none());
+    let err = require_window_end_hash(&[], &[10, 11]).unwrap_err();
+    assert!(err.contains("window_end_hash"), "{err}");
+    assert!(err.contains("0 bytes"), "{err}");
+    assert!(err.contains("unbound Round 2"), "{err}");
+    let err = require_window_end_hash(&[0u8; 16], &[10]).unwrap_err();
+    assert!(err.contains("16 bytes"), "{err}");
+    let hash = [0xABu8; 32];
+    assert_eq!(require_window_end_hash(&hash, &[10]).unwrap(), Some(hash));
+    // A wrong-length hash is still an error on an empty window.
+    assert!(require_window_end_hash(&[1, 2, 3], &[]).is_err());
+}
+
+#[test]
+fn pir_messages_reject_window_end_hash_mismatch() {
+    let end = [0xEEu8; 32];
+    let on_end = pir_entry(10, 1, 0);
+    let err = blocks_from_pir_messages(&[on_end], &[0], &[10], Some((10, end))).unwrap_err();
+    assert!(err.contains("Round-1"), "{err}");
+
+    let on_end = pir_entry(10, 1, 0);
+    blocks_from_pir_messages(&[on_end], &[0], &[10], Some((10, [10u8; 32]))).unwrap();
+    // A message at another height is not the window-end block.
+    blocks_from_pir_messages(&[pir_entry(8, 1, 0)], &[0], &[8], Some((10, end))).unwrap();
+}
+
+#[test]
+fn pir_messages_reject_duplicate_coin_at_distinct_locations() {
+    let first = pir_entry(10, 1, 0);
+    let mut second = pir_entry(11, 2, 3);
+    assert_ne!(
+        (first.height, first.tx_hash, first.output_index),
+        (second.height, second.tx_hash, second.output_index)
+    );
+    second.coin = first.coin;
+    let err = rebuild_pir(&[first, second]).unwrap_err();
+    assert!(err.contains("one coin twice"), "{err}");
+}
+
+#[test]
 fn pir_messages_reject_duplicate_output_and_conflicting_hashes() {
     let mut again = pir_entry(10, 1, 2);
     again.coin = [0xEE; 32];
@@ -562,6 +603,127 @@ fn pir_messages_reject_slot_height_mismatch() {
     assert!(blocks_from_pir_messages(&messages, &[0, 2], &slot_heights, None).is_ok());
     let err = blocks_from_pir_messages(&messages, &[0, 3], &slot_heights, None).unwrap_err();
     assert!(err.contains("outside"), "{err}");
+}
+
+#[test]
+fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
+    use super::engine::{
+        ServedBlockHash, StrictReorgStep, classify_tree_state_hash, strict_reorg_step,
+    };
+
+    fn drive(
+        last_synced: u32,
+        expected: [u8; 32],
+        anchors: &[(u32, [u8; 32])],
+        script: &[(u32, ServedBlockHash)],
+    ) -> (Result<Option<u32>, String>, Vec<u32>) {
+        let mut known = Vec::new();
+        let mut requested = Vec::new();
+        for _ in 0..64 {
+            match strict_reorg_step(last_synced, expected, anchors, &known) {
+                Err(e) => return (Err(e), requested),
+                Ok(StrictReorgStep::Done(found)) => return (Ok(found), requested),
+                Ok(StrictReorgStep::Need(height)) => {
+                    requested.push(height);
+                    let served = script
+                        .iter()
+                        .find(|(h, _)| *h == height)
+                        .map(|(_, served)| *served)
+                        .unwrap_or_else(|| panic!("no scripted GetTreeState for {height}"));
+                    known.push((height, served));
+                }
+            }
+        }
+        panic!("reorg step did not finish");
+    }
+
+    let cursor = 5000u32;
+    let stored = [0x11u8; 32];
+    let fork = [0x22u8; 32];
+    let floor = 4096u32;
+    let floor_hash = [0x33u8; 32];
+    let older = 2048u32;
+    let older_hash = [0x44u8; 32];
+
+    // Served hash matches: stay put. This is the only Ok(None).
+    let (found, requested) = drive(
+        cursor,
+        stored,
+        &[(floor, floor_hash), (cursor, stored)],
+        &[(cursor, ServedBlockHash::Hash(stored))],
+    );
+    assert_eq!(found.unwrap(), None);
+    assert_eq!(requested, vec![cursor]);
+
+    // Served hash disagrees. Walk snapshot anchors; skip the non-snapshot one.
+    let (found, requested) = drive(
+        cursor,
+        stored,
+        &[(older, older_hash), (4500, [0x55; 32]), (cursor, stored)],
+        &[
+            (cursor, ServedBlockHash::Hash(fork)),
+            (older, ServedBlockHash::Hash(older_hash)),
+        ],
+    );
+    assert_eq!(found.unwrap(), Some(older));
+    assert_eq!(requested, vec![cursor, older]);
+
+    // Nothing checkable matches: rewind to genesis, not Ok(None).
+    let (found, _) = drive(
+        cursor,
+        stored,
+        &[(cursor, stored)],
+        &[(cursor, ServedBlockHash::Hash(fork))],
+    );
+    assert_eq!(found.unwrap(), Some(0));
+
+    // Cursor is not a snapshot. GetTreeState does not serve it. Do not skip.
+    let (found, requested) = drive(
+        cursor,
+        stored,
+        &[(floor, floor_hash), (cursor, stored)],
+        &[
+            (cursor, ServedBlockHash::NotServed),
+            (floor, ServedBlockHash::Hash(floor_hash)),
+        ],
+    );
+    assert_eq!(found.unwrap(), Some(floor));
+    assert_eq!(requested, vec![cursor, floor]);
+
+    // No stored floor anchor: still rewind to the floor, do not pretend continuity.
+    let (found, _) = drive(
+        cursor,
+        stored,
+        &[(cursor, stored)],
+        &[
+            (cursor, ServedBlockHash::NotServed),
+            (floor, ServedBlockHash::Hash(floor_hash)),
+        ],
+    );
+    assert_eq!(found.unwrap(), Some(floor));
+
+    // Floor itself moved: keep walking to the older snapshot that still matches.
+    let (found, requested) = drive(
+        cursor,
+        stored,
+        &[(older, older_hash), (floor, floor_hash), (cursor, stored)],
+        &[
+            (cursor, ServedBlockHash::NotServed),
+            (floor, ServedBlockHash::Hash(fork)),
+            (older, ServedBlockHash::Hash(older_hash)),
+        ],
+    );
+    assert_eq!(found.unwrap(), Some(older));
+    assert_eq!(requested, vec![cursor, floor, older]);
+
+    // Empty block_hash on a successful GetTreeState is not continuity.
+    let unbound = classify_tree_state_hash(cursor, cursor, &[]).unwrap();
+    assert_eq!(unbound, ServedBlockHash::Unbound(0));
+    let err =
+        strict_reorg_step(cursor, stored, &[(cursor, stored)], &[(cursor, unbound)]).unwrap_err();
+    assert!(err.contains("0-byte"), "{err}");
+    assert!(err.contains("refusing to skip"), "{err}");
+    assert!(classify_tree_state_hash(cursor, floor, &[9u8; 32]).is_err());
 }
 
 #[test]

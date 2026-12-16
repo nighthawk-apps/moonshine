@@ -1359,3 +1359,85 @@ fn pre_user_version_db_with_rows_does_not_replace_wrap_key() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_wrap_key_rejects_deploy_auth_and_wrapped_meta() {
+    fn reopen_without_wrap_key_fails(label: &str, insert: impl FnOnce(&super::Connection)) {
+        let dir = std::env::temp_dir().join(format!(
+            "moonshine-wrap-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallet.db");
+        let path_str = path.to_string_lossy().into_owned();
+        WalletDb::open_with_passphrase(&path_str, crate::secret_wrap::test_passphrase()).unwrap();
+        {
+            let conn = super::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+                .unwrap();
+            conn.execute(
+                "DELETE FROM wallet_meta WHERE key IN ('wrap_key', 'pass_salt')",
+                [],
+            )
+            .unwrap();
+            let addresses: i64 = conn
+                .query_row("SELECT COUNT(*) FROM addresses", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(addresses, 0, "fixture must not depend on address rows");
+            insert(&conn);
+        }
+        let err = match WalletDb::open_with_passphrase(
+            &path_str,
+            crate::secret_wrap::test_passphrase(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("{label}: open must not mint a wrap key over existing secrets"),
+        };
+        assert!(
+            err.to_string().contains("wrap_key"),
+            "{label}: missing wrap_key must fail, got {err}"
+        );
+        let conn = super::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "key", crate::secret_wrap::test_passphrase())
+            .unwrap();
+        let wraps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM wallet_meta WHERE key = 'wrap_key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            wraps, 0,
+            "{label}: open must not insert a replacement wrap_key"
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    reopen_without_wrap_key_fails("deploy-auth", |conn| {
+        conn.execute(
+            "INSERT INTO deploy_auths (contract_id, secret_key, is_locked) VALUES ('cid', ?1, 0)",
+            params![vec![0xABu8; 40]],
+        )
+        .unwrap();
+    });
+    reopen_without_wrap_key_fails("derivation-seed", |conn| {
+        conn.execute(
+            "INSERT INTO wallet_meta (key, value) VALUES ('derivation_seed', ?1)",
+            params![b"MSK2-seed".to_vec()],
+        )
+        .unwrap();
+    });
+    reopen_without_wrap_key_fails("omr-pool-handle", |conn| {
+        conn.execute(
+            "INSERT INTO wallet_meta (key, value) VALUES ('omr_pool_handle:1:https://lwd.example', ?1)",
+            params![b"MSK2-handle".to_vec()],
+        )
+        .unwrap();
+    });
+}
