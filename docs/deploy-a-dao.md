@@ -14,7 +14,7 @@ under DAO control, vote, and pay those funds out early.
 The long command log below is from a real `drk` run on 31 October 2026 against
 `darkfid` built from `nighthawk24/darkfi` `nighthawk-testnet` at
 `9d7ceaf77da7ccfd29ead3ba168fab284decd8c8`. The current Moonshine pin is
-`679d20f5421ec08b11de6dc6014346ed0824423a`. See [darkfi-pin.md](darkfi-pin.md). A Moonshine 3.1.6 localnet path (token mint → DAO
+`4567ceb9b858e7d80847a20154c71b76038806ea`. See [darkfi-pin.md](darkfi-pin.md). A Moonshine 3.1.6 localnet path (token mint → DAO
 mint → Deployooor deploy/lock through `darkfi-lightwalletd`) was verified on
 7 November 2026.
 

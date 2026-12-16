@@ -12,9 +12,9 @@ env:
   # path-dependency DarkFi tree, which has upstream warnings. Moonshine denies
   # its own warnings via [lints.rust].
   # Sibling path deps. DARKFI_PIN must match docs/darkfi-pin.md.
-  DARKFI_PIN: 679d20f5421ec08b11de6dc6014346ed0824423a
-  LIGHTWALLETD_PIN: 6390e8985d807d631c3e0f7841cb3aceb9b36fd8
-  BLACKHAWK_PIN: 40e540c9e573b9e343eea5e87212e304e8047538
+  DARKFI_PIN: 4567ceb9b858e7d80847a20154c71b76038806ea
+  LIGHTWALLETD_PIN: 584db8d18ce80d986cb82c28c0ae6fe4dd6ac4a9
+  BLACKHAWK_PIN: 7ff2d3a88a8d3ef792e7f69e9c0cc7c0ccc2bb3f
 
 # Path deps expect siblings:
 #   darkfi-nighthawk-testnet/  ← nighthawk24 pin (not git.dark.fi master)

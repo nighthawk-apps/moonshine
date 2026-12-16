@@ -2,7 +2,7 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.2.10** · `darkfi-lightwalletd` `0.3.21` (proto `3.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.4` · `blackhawk-scan` `0.4.5` · `blackhawk-pq` `0.1.0` · DarkFi pin `679d20f54` (Arti 0.49) · Aligns with Nighthawk Android `3.3.00`, iOS `3.3.00`, and Desktop `3.3.0`. Default server: `https://testnet.lightwalletd.com`.
+**3.3.1** · `darkfi-lightwalletd` `0.3.22` (proto `3.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.6` · `blackhawk-scan` `0.4.6` · `blackhawk-pq` `0.1.1` · DarkFi pin `4567ceb9b` (Arti 0.49) · Aligns with Nighthawk Android `3.3.01`, iOS `3.3.01`, and Desktop `3.3.1`. Default server: `https://testnet.lightwalletd.com`.
 
 ## Highlights
 
@@ -13,7 +13,7 @@ Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — 
 
 ## Prerequisites & build
 
-Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf` / `apt install protobuf-compiler`), and sibling directories `../darkfi-nighthawk-testnet` (pin `679d20f54`), `../darkfi-lightwalletd`, and `../blackhawk`.
+Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf` / `apt install protobuf-compiler`), and sibling directories `../darkfi-nighthawk-testnet` (pin `4567ceb9b`), `../darkfi-lightwalletd`, and `../blackhawk`.
 
 ```bash
 cargo build --release
