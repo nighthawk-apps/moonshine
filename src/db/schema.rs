@@ -1,5 +1,17 @@
 use super::*;
 
+/// `(table, column, type)` of every table, sorted by name: a column an older
+/// release added with `ALTER TABLE` sits at another position than in a fresh
+/// `CREATE`, and queries name their columns.
+fn table_columns(conn: &Connection) -> SqlResult<Vec<(String, String, String)>> {
+    conn.prepare(
+        "SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c \
+         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, c.name",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+    .collect()
+}
+
 impl WalletDb {
     /// Open or create the wallet database at the given path.
     ///
@@ -15,7 +27,8 @@ impl WalletDb {
     /// Open or create `path`, SQLCipher-encrypted under `passphrase`.
     ///
     /// A new database is stamped `SCHEMA_VERSION` and given a fresh wrap key.
-    /// An existing database must already be at that version. Rows in
+    /// An existing database must already be at that version, or be a 3.2.10
+    /// wallet, which is stamped. Rows in
     /// `addresses`, `notes`, `token_mints`, `dao_records`, `deploy_auths`, or
     /// wrapped `wallet_meta` (`derivation_seed`, `omr_pool_handle:*`) without a
     /// wrap key are an error: generating one would leave those secrets
@@ -50,9 +63,10 @@ impl WalletDb {
             wrap_key: [0u8; 32],
         };
         // Refuse a mismatched schema before CREATE/ALTER writes, and before
-        // any wrap-key decision. A pre-version file that already holds notes
-        // must not be stamped or given a new key.
-        db.refuse_incompatible_schema()?;
+        // any wrap-key decision. An unstamped file that already holds notes is
+        // stamped only if it is a 3.2.10 wallet with matching tables whose own
+        // wrap key opens; it is never given a new key.
+        db.refuse_incompatible_schema(passphrase)?;
         db.initialize()?;
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-wal")));
         let _ = crate::secret_wrap::set_file_mode_0600(Path::new(&format!("{path}-shm")));
@@ -105,14 +119,15 @@ impl WalletDb {
         Ok(db)
     }
 
-    /// `user_version` must be [`SCHEMA_VERSION`], or 0 on a database that does
-    /// not yet hold wallet rows (a file this process is about to create).
-    fn refuse_incompatible_schema(&self) -> SqlResult<()> {
+    /// `user_version` must be [`SCHEMA_VERSION`], or 0 on a brand-new empty DB,
+    /// an empty matching-schema DB (without a broken wrap_key), or a 3.2.10
+    /// wallet whose tables match current and whose wrap_key opens.
+    fn refuse_incompatible_schema(&self, passphrase: &str) -> SqlResult<()> {
         let version = self.user_version()?;
         if version == SCHEMA_VERSION {
             return Ok(());
         }
-        if version == 0 && self.sensitive_row_count()? == 0 {
+        if version == 0 && self.is_allowed_unstamped_db(passphrase)? {
             return Ok(());
         }
         Err(rusqlite::Error::ToSqlConversionFailure(
@@ -122,6 +137,35 @@ impl WalletDb {
             )
             .into(),
         ))
+    }
+
+    /// Whether a `user_version == 0` database is safe to open and stamp:
+    /// - completely empty (no user tables yet), OR
+    /// - tables match current schema AND:
+    ///   - if sensitive rows exist, wrap_key + pass_salt exist and unwrap with `passphrase` (3.2.10),
+    ///   - if 0 sensitive rows exist and wrap_key is present, pass_salt exists and unwraps with `passphrase`.
+    fn is_allowed_unstamped_db(&self, passphrase: &str) -> SqlResult<bool> {
+        let existing = table_columns(&self.conn)?;
+        if existing.is_empty() {
+            return Ok(true);
+        }
+        let current = Self {
+            conn: Connection::open_in_memory()?,
+            wrap_key: [0u8; 32],
+        };
+        current.initialize()?;
+        if existing != table_columns(&current.conn)? {
+            return Ok(false);
+        }
+        let has_rows = self.sensitive_row_count()? > 0;
+        let stored = self.get_meta(crate::secret_wrap::META_WRAP_KEY)?;
+        let salt = self.get_meta(crate::secret_wrap::META_PASS_SALT)?;
+        if !has_rows && stored.is_none() {
+            return Ok(true);
+        }
+        Ok(stored.zip(salt).is_some_and(|(stored, salt)| {
+            crate::secret_wrap::unwrap_meta_wrap_key(&stored, passphrase, &salt).is_ok()
+        }))
     }
 
     fn user_version(&self) -> SqlResult<i32> {
@@ -345,16 +389,18 @@ impl WalletDb {
         rows.collect()
     }
 
-    /// `(tx_hash, output_index, block_height)` for unspent notes.
-    pub fn list_unspent_note_locs(&self) -> SqlResult<Vec<(String, u32, u32)>> {
+    /// `(tx_hash, output_index, block_height, commitment)` of every unspent note.
+    pub fn list_unspent_note_locs(&self) -> SqlResult<Vec<NoteLoc>> {
         let mut stmt = self.conn.prepare(
-            "SELECT tx_hash, output_index, block_height FROM notes WHERE spent = 0 ORDER BY block_height",
+            "SELECT tx_hash, output_index, block_height, commitment FROM notes \
+             WHERE spent = 0 ORDER BY block_height",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, u32>(1)?,
                 row.get::<_, u32>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
             ))
         })?;
         rows.collect()

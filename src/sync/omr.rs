@@ -388,7 +388,11 @@ pub(super) fn detection_pool_handle(
     server: &str,
     network: u8,
 ) -> Option<crate::db::Secret> {
-    let (handle, expires_unix) = db.omr_pool_handle(server, network).ok().flatten()?;
+    let (handle, expires_unix) = db
+        .omr_pool_handle(server, network)
+        .inspect_err(|e| tracing::warn!("stored detection pool handle is unreadable: {e}"))
+        .ok()
+        .flatten()?;
     if pool_handle_usable(expires_unix, unix_now()) {
         Some(handle)
     } else {

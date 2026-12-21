@@ -923,8 +923,22 @@ impl WalletDb {
         anchors.push((height, hash_arr));
         anchors.sort_by_key(|(h, _)| *h);
         if anchors.len() > Self::MAX_BLOCK_ANCHORS {
-            let drop_n = anchors.len() - Self::MAX_BLOCK_ANCHORS;
-            anchors.drain(..drop_n);
+            // Preserve snapshot-aligned anchors (multiples of MERKLE_SNAPSHOT_INTERVAL)
+            // over ordinary tip/window anchors so strict UnifOMR keeps checkable anchors.
+            let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
+            let mut drop_n = anchors.len() - Self::MAX_BLOCK_ANCHORS;
+            let mut kept = Vec::with_capacity(anchors.len() - drop_n);
+            for entry in &anchors {
+                if drop_n > 0 && interval > 0 && entry.0 % interval != 0 {
+                    drop_n -= 1;
+                    continue;
+                }
+                kept.push(*entry);
+            }
+            if drop_n > 0 {
+                kept.drain(..drop_n);
+            }
+            anchors = kept;
         }
 
         let mut encoded = Vec::with_capacity(anchors.len() * 36);

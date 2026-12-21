@@ -420,6 +420,28 @@ impl SyncEngine {
                     let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
                 }
             }
+            // Strict UnifOMR can only check a hash at a snapshot boundary later
+            // (GetTreeState serves no other height below the tip). Anchor the
+            // boundary this window just scanned; one scanned by an earlier
+            // window may already be on another chain, so it is not recorded now.
+            if self.strict_omr {
+                let interval = snapshot_interval();
+                if interval > 0 && scan_end >= interval {
+                    let snap_h = scan_end - scan_end % interval;
+                    let already_anchored = snap_h <= last_synced
+                        || self
+                            .db
+                            .get_synced_block_anchors()
+                            .ok()
+                            .is_some_and(|a| a.iter().any(|(h, _)| *h == snap_h));
+                    if !already_anchored
+                        && let Ok(ServedBlockHash::Hash(bh)) =
+                            tree_state_block_hash(&mut client, snap_h).await
+                    {
+                        let _ = self.db.record_synced_block_hash(snap_h, &bh);
+                    }
+                }
+            }
         }
         if self.force_trial {
             self.set_trial_cursor(scan_end)?;
@@ -556,15 +578,16 @@ impl SyncEngine {
     /// `TreeState.block_hash` from the compact-block cache only when `height`
     /// is the chain tip or a retained snapshot (every
     /// [`darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL`] blocks, including
-    /// 0). Any other height is `FAILED_PRECONDITION` and returns no tree. The
-    /// message has no per-block outputs or tx indices.
+    /// 0). Any other height returns `FAILED_PRECONDITION`.
     ///
-    /// A 32-byte hash equal to the stored anchor is continuity (`Ok(None)`).
-    /// A different hash, or a height the server will not serve, does not return
-    /// `Ok(None)`: the wallet rewinds to the highest confirmed snapshot anchor,
-    /// or to that snapshot floor when the cursor itself cannot be checked, so
-    /// notes above an unverified height are not kept. An empty or short
-    /// `block_hash` on a successful response is an error.
+    /// The check uses only snapshot anchors this wallet stored itself. A
+    /// served hash is never recorded here: during a reorg it may be the fork's.
+    /// When `last_synced` is not a snapshot (an ordinary advance, or a
+    /// truncated digest), the highest stored snapshot anchor at or below it
+    /// decides: a match is continuity, so the Money tree is not wiped; a
+    /// mismatch walks older snapshot anchors and rewinds to the highest that
+    /// still matches, or to 0. Blocks between that anchor and `last_synced`
+    /// cannot be checked without revealing the cursor.
     async fn strict_tree_state_reorg(
         &self,
         client: &mut LightwalletClient,
@@ -597,34 +620,10 @@ impl SyncEngine {
         let Some(rewind_to) = ancestor else {
             return Ok(None);
         };
-        let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
-        if matches!(
-            served_at(&known, last_synced),
-            Some(ServedBlockHash::NotServed)
-        ) {
-            tracing::warn!(
-                "strict UnifOMR: GetTreeState does not serve block_hash at {last_synced} \
-                 (only the chain tip and {interval}-block snapshots carry one); \
-                 rewinding to {rewind_to} so the unverified suffix is rescanned"
-            );
-        } else {
-            tracing::warn!(
-                "strict UnifOMR: GetTreeState block_hash at {last_synced} does not match \
-                 the stored anchor; rewinding to {rewind_to}"
-            );
-        }
-        // Persist a served hash we actually accepted (it matched the stored
-        // anchor, or we had none). Do not overwrite an anchor the server just
-        // disagreed with — that would bless the fork before the rewind.
-        if let Some(ServedBlockHash::Hash(hash)) = served_at(&known, rewind_to) {
-            let stored = anchors
-                .iter()
-                .find(|(h, _)| *h == rewind_to)
-                .map(|(_, stored)| *stored);
-            if stored.is_none_or(|stored| stored == hash) {
-                let _ = self.db.record_synced_block_hash(rewind_to, &hash);
-            }
-        }
+        tracing::warn!(
+            "strict UnifOMR: stored snapshot anchor mismatch detected for synced height \
+             {last_synced}; rewinding to confirmed ancestor {rewind_to}"
+        );
         Ok(Some(rewind_to))
     }
 }
@@ -647,6 +646,20 @@ pub(super) enum StrictReorgStep {
     Need(u32),
     /// `None` means the stored cursor hash is still on the served chain.
     Done(Option<u32>),
+}
+
+/// The output of `tx` that holds a stored note: when a 32-byte commitment is
+/// stored, match strictly by that coin (returning `None` if absent rather than
+/// falling back to a synthetic index that could point at another owned output).
+pub(super) fn output_of_note<'a>(
+    tx: &'a crate::client::proto::CompactTx,
+    index: u32,
+    commitment: Option<&[u8]>,
+) -> Option<&'a crate::client::proto::CompactOutput> {
+    if let Some(c) = commitment.filter(|c| c.len() == 32) {
+        return tx.outputs.iter().find(|o| o.coin == c);
+    }
+    tx.outputs.get(index as usize)
 }
 
 /// Classify a successful `GetTreeState` body. A height mismatch is not a hash.
@@ -711,50 +724,53 @@ fn unbound_tree_state(height: u32, len: usize) -> String {
 }
 
 /// One step of strict reorg detection. `known` holds `GetTreeState` results
-/// already fetched. `Done(None)` only when `last_synced` itself was served
-/// and the hash matches the stored anchor.
+/// already fetched.
+///
+/// A snapshot cursor is checked directly; a mismatch walks older snapshot
+/// anchors. Any other cursor is checked at the highest stored snapshot anchor
+/// at or below it (see `SyncEngine::strict_tree_state_reorg`).
 pub(super) fn strict_reorg_step(
     last_synced: u32,
     expected_hash: [u8; 32],
     anchors: &[(u32, [u8; 32])],
     known: &[(u32, ServedBlockHash)],
 ) -> Result<StrictReorgStep, String> {
-    let Some(at_cursor) = served_at(known, last_synced) else {
-        return Ok(StrictReorgStep::Need(last_synced));
-    };
-    match at_cursor {
-        ServedBlockHash::Hash(got) if got == expected_hash => Ok(StrictReorgStep::Done(None)),
-        ServedBlockHash::Hash(_) => walk_snapshot_anchors(last_synced, anchors, known),
-        ServedBlockHash::Unbound(n) => Err(unbound_tree_state(last_synced, n)),
-        ServedBlockHash::NotServed => unserved_cursor(last_synced, anchors, known),
+    if anchor_tree_state_servable(last_synced) {
+        let Some(at_cursor) = served_at(known, last_synced) else {
+            return Ok(StrictReorgStep::Need(last_synced));
+        };
+        return match at_cursor {
+            ServedBlockHash::Hash(got) if got == expected_hash => Ok(StrictReorgStep::Done(None)),
+            ServedBlockHash::Hash(_) | ServedBlockHash::NotServed => {
+                walk_snapshot_anchors(last_synced, anchors, known)
+            }
+            ServedBlockHash::Unbound(n) => Err(unbound_tree_state(last_synced, n)),
+        };
     }
-}
 
-/// The cursor height is not a snapshot and is not the tip, so its stored
-/// hash cannot be checked. Rewind to the snapshot floor when that floor's
-/// served hash agrees with what we stored (or we had nothing stored there).
-/// A floor that itself moved is a reorg: keep walking older snapshots.
-fn unserved_cursor(
-    last_synced: u32,
-    anchors: &[(u32, [u8; 32])],
-    known: &[(u32, ServedBlockHash)],
-) -> Result<StrictReorgStep, String> {
-    let floor = last_synced - last_synced % snapshot_interval();
-    if floor >= last_synced {
-        return walk_snapshot_anchors(last_synced, anchors, known);
+    // Not a snapshot: only stored snapshot anchors at or below it are checkable.
+    let mut checked = false;
+    let mut mismatched = false;
+    for &(height, stored) in anchors.iter().rev() {
+        if height > last_synced || !anchor_tree_state_servable(height) {
+            continue;
+        }
+        let Some(served) = served_at(known, height) else {
+            return Ok(StrictReorgStep::Need(height));
+        };
+        checked = true;
+        match served {
+            ServedBlockHash::Hash(got) if got == stored => {
+                return Ok(StrictReorgStep::Done(mismatched.then_some(height)));
+            }
+            ServedBlockHash::Hash(_) => mismatched = true,
+            ServedBlockHash::NotServed => {}
+            ServedBlockHash::Unbound(n) => return Err(unbound_tree_state(height, n)),
+        }
     }
-    let Some(at_floor) = served_at(known, floor) else {
-        return Ok(StrictReorgStep::Need(floor));
-    };
-    match at_floor {
-        ServedBlockHash::Unbound(n) => Err(unbound_tree_state(floor, n)),
-        ServedBlockHash::NotServed => walk_snapshot_anchors(last_synced, anchors, known),
-        ServedBlockHash::Hash(got) => match anchors.iter().find(|(h, _)| *h == floor) {
-            Some((_, stored)) if *stored == got => Ok(StrictReorgStep::Done(Some(floor))),
-            Some(_) => walk_snapshot_anchors(floor, anchors, known),
-            None => Ok(StrictReorgStep::Done(Some(floor))),
-        },
-    }
+    // No stored snapshot anchor: nothing to check against, and the floor's
+    // served hash proves nothing. Anchors that exist and all fail: rewind to 0.
+    Ok(StrictReorgStep::Done(checked.then_some(0)))
 }
 
 /// Highest snapshot anchor strictly below `below` whose served hash matches
@@ -1159,6 +1175,9 @@ impl SyncEngine {
             }
         }
         self.save_money_tree(&tree, height, true)?;
+        if anchor_tree_state_servable(height) && first.block_hash.len() == 32 {
+            let _ = self.db.record_synced_block_hash(height, &first.block_hash);
+        }
         eprintln!(
             "Installed Money tree snapshot at height {height} (birthday {birthday}); \
              commitments at or below the snapshot are not replayed"
@@ -1244,7 +1263,7 @@ impl SyncEngine {
         } else {
             eprintln!("  compact outputs decryptable in window: {any_decrypt}");
         }
-        for (tx_hash, idx, height) in &locs {
+        for (tx_hash, idx, height, commitment) in &locs {
             let Some(block) = by_h.get(height) else {
                 missing_block += 1;
                 continue;
@@ -1257,7 +1276,7 @@ impl SyncEngine {
                 missing_tx += 1;
                 continue;
             };
-            let Some(output) = tx.outputs.get(*idx as usize) else {
+            let Some(output) = output_of_note(tx, *idx, commitment.as_deref()) else {
                 missing_tx += 1;
                 continue;
             };
@@ -1312,29 +1331,25 @@ impl SyncEngine {
                     break;
                 }
             }
-            if !refreshed {
-                if updated < 3 {
-                    eprintln!(
-                        "  trial_decrypt failed {}:{} enc_len={} reason={} keys={} \
-                         (keeping stored commitment — do not overwrite from compact coin)",
-                        tx_hash,
-                        idx,
-                        output.encrypted_note.len(),
-                        trial_decrypt_fail_reason(
-                            &output.encrypted_note,
-                            self.secret_keys
-                                .first()
-                                .map(|s| s.as_slice())
-                                .unwrap_or(&[])
-                        ),
-                        self.secret_keys.len()
-                    );
-                }
-                // Legacy compact AEAD often fails (enc_len=300). Writing
-                // `output.coin` here desyncs blinds from the leaf and makes
-                // later spends prove a coin the wallet cannot open.
-            } else {
-                updated += 1;
+            // When the refresh fails, keep the stored commitment. Legacy compact AEAD
+            // often fails (enc_len=300); writing `output.coin` here desyncs blinds from
+            // the leaf and makes later spends prove a coin the wallet cannot open.
+            if !refreshed && updated < 3 {
+                eprintln!(
+                    "  trial_decrypt failed {}:{} enc_len={} reason={} keys={} \
+                     (keeping stored commitment — do not overwrite from compact coin)",
+                    tx_hash,
+                    idx,
+                    output.encrypted_note.len(),
+                    trial_decrypt_fail_reason(
+                        &output.encrypted_note,
+                        self.secret_keys
+                            .first()
+                            .map(|s| s.as_slice())
+                            .unwrap_or(&[])
+                    ),
+                    self.secret_keys.len()
+                );
             }
         }
         if missing_block > 0 || missing_tx > 0 {

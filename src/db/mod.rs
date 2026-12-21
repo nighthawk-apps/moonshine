@@ -55,14 +55,18 @@ pub type TokenMintLookup = (String, Secret, Secret, bool);
 /// `(name, bulla, tx_hash)` from `dao_records`.
 pub type DaoRecordRow = (String, Option<String>, Option<String>);
 
+/// `(tx_hash, output_index, block_height, commitment)` of an unspent note.
+pub type NoteLoc = (String, u32, u32, Option<Vec<u8>>);
+
 mod queries;
 mod schema;
 #[cfg(test)]
 mod tests;
 
 /// SQLite `user_version` stamped on every wallet this build creates.
-/// A file at any other version is refused. No wallet has shipped, so there
-/// is no upgrade path that would mint a new `wrap_key` over existing rows.
+/// A file at any other version is refused, so no upgrade path can mint a new
+/// `wrap_key` over existing rows. The one exception is a 3.2.10 wallet: same
+/// tables, never stamped, and opened only with its own `wrap_key`.
 pub const SCHEMA_VERSION: i32 = 1;
 
 /// An unspent note with every field needed to spend it, from

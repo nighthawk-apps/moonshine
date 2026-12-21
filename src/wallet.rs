@@ -71,7 +71,7 @@ pub const CLUE_KEY_VERSION: u64 = 1;
 const MAX_CLUE_REG_CACHE: usize = 10_000;
 
 struct BoundedIdSet {
-    set: std::collections::HashSet<[u8; 32]>,
+    map: std::collections::HashMap<[u8; 32], u64>,
     order: std::collections::VecDeque<[u8; 32]>,
     cap: usize,
 }
@@ -79,7 +79,7 @@ struct BoundedIdSet {
 impl BoundedIdSet {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            set: std::collections::HashSet::new(),
+            map: std::collections::HashMap::new(),
             order: std::collections::VecDeque::new(),
             cap: cap.max(1),
         }
@@ -89,25 +89,31 @@ impl BoundedIdSet {
         Self::with_capacity(MAX_CLUE_REG_CACHE)
     }
 
-    fn contains(&self, id: &[u8; 32]) -> bool {
-        self.set.contains(id)
+    fn contains_fresh(&self, id: &[u8; 32], now: u64) -> bool {
+        self.map
+            .get(id)
+            .copied()
+            .is_some_and(|at| clue_timestamp_is_fresh(at, now))
     }
 
-    fn insert(&mut self, id: [u8; 32]) {
-        if self.set.len() >= self.cap
-            && !self.set.contains(&id)
+    fn insert_at(&mut self, id: [u8; 32], at: u64) {
+        if at == 0 {
+            return;
+        }
+        if self.map.len() >= self.cap
+            && !self.map.contains_key(&id)
             && let Some(oldest) = self.order.pop_front()
         {
-            self.set.remove(&oldest);
+            self.map.remove(&oldest);
         }
-        if self.set.insert(id) {
+        if self.map.insert(id, at).is_none() {
             self.order.push_back(id);
         }
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.set.len()
+        self.map.len()
     }
 }
 
@@ -145,17 +151,50 @@ pub fn clue_already_registered(
     clue_pk: &[u8],
 ) -> bool {
     let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
+    let now = unix_now();
     clue_reg_cache()
         .lock()
-        .map(|s| s.contains(&id))
+        .map(|s| s.contains_fresh(&id, now))
         .unwrap_or(false)
 }
 
 pub fn mark_clue_registered(server_url: &str, network: u8, pay_pk: &[u8; 32], clue_pk: &[u8]) {
+    let now = unix_now();
+    if now == 0 {
+        return;
+    }
     let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
     if let Ok(mut s) = clue_reg_cache().lock() {
-        s.insert(id);
+        s.insert_at(id, now);
     }
+}
+
+/// Age at which a durable registration mark stops counting. lightwalletd may
+/// evict an entry that was not refreshed for 7 days (`CLUE_KEY_STALE_SECS`), and
+/// a server whose directory was reset has none, so this must stay well below that.
+const CLUE_REG_REFRESH_SECS: u64 = 3 * 86_400;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether a registration timestamp still counts at `now`. `now == 0` or
+/// `registered_at == 0` (clock unavailable / unset) is never fresh.
+fn clue_timestamp_is_fresh(registered_at: u64, now: u64) -> bool {
+    now > 0
+        && registered_at > 0
+        && now
+            .checked_sub(registered_at)
+            .is_some_and(|age| age < CLUE_REG_REFRESH_SECS)
+}
+
+/// Whether a stored mark (registration time, unix seconds as 8 LE bytes) still
+/// counts at `now`. A mark in the future, zero, or without a time as 3.3.2 and
+/// older wrote it, does not.
+fn clue_mark_is_fresh(mark: &[u8], now: u64) -> bool {
+    <[u8; 8]>::try_from(mark).is_ok_and(|at| clue_timestamp_is_fresh(u64::from_le_bytes(at), now))
 }
 
 /// Wallet-DB meta key for a durable UnifOMR registration mark (survives CLI restarts).
@@ -173,13 +212,23 @@ pub fn clue_already_registered_db(
     pay_pk: &[u8; 32],
     clue_pk: &[u8],
 ) -> bool {
+    let now = unix_now();
+    if now == 0 {
+        return false;
+    }
     if clue_already_registered(server_url, network, pay_pk, clue_pk) {
         return true;
     }
+    let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
     let key = clue_reg_meta_key(server_url, network, pay_pk, clue_pk);
     match db.get_meta(&key) {
-        Ok(Some(_)) => {
-            mark_clue_registered(server_url, network, pay_pk, clue_pk);
+        Ok(Some(mark)) if clue_mark_is_fresh(&mark, now) => {
+            if let Ok(bytes) = <[u8; 8]>::try_from(mark.as_slice()) {
+                let at = u64::from_le_bytes(bytes);
+                if let Ok(mut s) = clue_reg_cache().lock() {
+                    s.insert_at(id, at);
+                }
+            }
             true
         }
         _ => false,
@@ -193,9 +242,13 @@ pub fn mark_clue_registered_db(
     pay_pk: &[u8; 32],
     clue_pk: &[u8],
 ) {
+    let now = unix_now();
+    if now == 0 {
+        return;
+    }
     mark_clue_registered(server_url, network, pay_pk, clue_pk);
     let key = clue_reg_meta_key(server_url, network, pay_pk, clue_pk);
-    let _ = db.set_meta(&key, &[1u8]);
+    let _ = db.set_meta(&key, &now.to_le_bytes());
 }
 
 /// Birthday for a freshly created wallet: the greatest multiple of 1000
@@ -955,6 +1008,33 @@ mod tests {
         assert!(db.get_meta(&key).unwrap().is_some());
     }
 
+    /// lightwalletd can drop a directory entry, so a mark must expire: otherwise
+    /// UnifOMR senders never find this wallet again.
+    #[test]
+    fn clue_registration_marks_expire() {
+        let now = 1_800_000_000u64;
+        let at = |t: u64| t.to_le_bytes();
+        assert!(clue_mark_is_fresh(&at(now), now));
+        assert!(clue_mark_is_fresh(
+            &at(now - CLUE_REG_REFRESH_SECS + 1),
+            now
+        ));
+        assert!(!clue_mark_is_fresh(&at(now - CLUE_REG_REFRESH_SECS), now));
+        assert!(!clue_mark_is_fresh(&at(now + 60), now));
+        // M13: now == 0 or registered_at == 0 is never fresh.
+        assert!(!clue_mark_is_fresh(&at(0), 0));
+        assert!(!clue_mark_is_fresh(&at(now), 0));
+        assert!(!clue_mark_is_fresh(&at(0), now));
+        const { assert!(CLUE_REG_REFRESH_SECS < 7 * 86_400) };
+
+        // The mark 3.3.2 and older wrote has no time: register again.
+        let db = WalletDb::in_memory().unwrap();
+        let (pk, clue, url) = ([0x55u8; 32], vec![0x66u8; 8], "https://lwd-old.example");
+        db.set_meta(&clue_reg_meta_key(url, 1, &pk, &clue), &[1u8])
+            .unwrap();
+        assert!(!clue_already_registered_db(&db, url, 1, &pk, &clue));
+    }
+
     #[test]
     fn wallet_list_skips_sidecar_files() {
         let files = [
@@ -996,17 +1076,22 @@ mod tests {
         let a = [0x01u8; 32];
         let b = [0x02u8; 32];
         let c = [0x03u8; 32];
-        cache.insert(a);
-        cache.insert(b);
-        cache.insert(a); // update must not refresh FIFO position
-        cache.insert(c);
+        let now = 1_800_000_000u64;
+        cache.insert_at(a, now);
+        cache.insert_at(b, now);
+        cache.insert_at(a, now + 1); // update must not refresh FIFO position
+        cache.insert_at(c, now);
         assert_eq!(cache.len(), 2);
         assert!(
-            !cache.contains(&a),
+            !cache.contains_fresh(&a, now + 1),
             "oldest insert was a, even after update"
         );
-        assert!(cache.contains(&b));
-        assert!(cache.contains(&c));
+        assert!(cache.contains_fresh(&b, now));
+        assert!(cache.contains_fresh(&c, now));
+        // M13: session cache entries expire after CLUE_REG_REFRESH_SECS and reject now == 0.
+        assert!(!cache.contains_fresh(&b, 0));
+        assert!(!cache.contains_fresh(&b, now + CLUE_REG_REFRESH_SECS));
+        assert!(cache.contains_fresh(&b, now + CLUE_REG_REFRESH_SECS - 1));
     }
 
     #[test]

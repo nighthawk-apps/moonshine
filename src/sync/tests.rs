@@ -12,6 +12,32 @@ fn unknown_tip_poll_time_is_not_stale() {
     assert!(!tip_poll_is_stale(now));
 }
 
+/// Private retrieval returns only our outputs, so a note at output 5 can be
+/// stored as output 0. The spend-field refresh must still find output 5.
+#[test]
+fn a_note_is_found_by_its_coin_before_its_index() {
+    use super::engine::output_of_note;
+    use crate::client::proto::{CompactOutput, CompactTx};
+    let outputs = (0u8..6)
+        .map(|n| CompactOutput {
+            coin: vec![n; 32],
+            ..Default::default()
+        })
+        .collect();
+    let tx = CompactTx {
+        outputs,
+        ..Default::default()
+    };
+    let coin = |index, commitment: Option<&[u8]>| {
+        output_of_note(&tx, index, commitment).map(|o| o.coin[0])
+    };
+    assert_eq!(coin(0, Some(&[5u8; 32])), Some(5));
+    // M11: a 32-byte commitment that is not found must return None (no synthetic index fallback).
+    assert_eq!(coin(2, Some(&[9u8; 32])), None);
+    assert_eq!(coin(2, None), Some(2));
+    assert_eq!(coin(6, None), None);
+}
+
 #[test]
 fn raw_cursor_range_is_rejected() {
     assert!(!padded_range_accepted(42000, 42100, 50_000));
@@ -645,82 +671,109 @@ fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
     let older = 2048u32;
     let older_hash = [0x44u8; 32];
 
-    // Served hash matches: stay put. This is the only Ok(None).
+    // A snapshot cursor is checked directly. Served hash matches: stay put.
+    let snap = 6144u32;
     let (found, requested) = drive(
-        cursor,
+        snap,
         stored,
-        &[(floor, floor_hash), (cursor, stored)],
-        &[(cursor, ServedBlockHash::Hash(stored))],
+        &[(floor, floor_hash), (snap, stored)],
+        &[(snap, ServedBlockHash::Hash(stored))],
     );
     assert_eq!(found.unwrap(), None);
-    assert_eq!(requested, vec![cursor]);
+    assert_eq!(requested, vec![snap]);
 
     // Served hash disagrees. Walk snapshot anchors; skip the non-snapshot one.
     let (found, requested) = drive(
-        cursor,
+        snap,
         stored,
-        &[(older, older_hash), (4500, [0x55; 32]), (cursor, stored)],
+        &[(older, older_hash), (4500, [0x55; 32]), (snap, stored)],
         &[
-            (cursor, ServedBlockHash::Hash(fork)),
+            (snap, ServedBlockHash::Hash(fork)),
             (older, ServedBlockHash::Hash(older_hash)),
         ],
     );
     assert_eq!(found.unwrap(), Some(older));
-    assert_eq!(requested, vec![cursor, older]);
+    assert_eq!(requested, vec![snap, older]);
 
     // Nothing checkable matches: rewind to genesis, not Ok(None).
     let (found, _) = drive(
-        cursor,
+        snap,
         stored,
-        &[(cursor, stored)],
-        &[(cursor, ServedBlockHash::Hash(fork))],
+        &[(snap, stored)],
+        &[(snap, ServedBlockHash::Hash(fork))],
     );
     assert_eq!(found.unwrap(), Some(0));
 
-    // Cursor is not a snapshot. GetTreeState does not serve it. Do not skip.
+    // H5a: Non-snapshot cursor (normal >=2-block advance or truncated digest).
+    // Highest stored snapshot anchor matches -> continuity (Done(None)), no tree wipe.
     let (found, requested) = drive(
         cursor,
         stored,
         &[(floor, floor_hash), (cursor, stored)],
-        &[
-            (cursor, ServedBlockHash::NotServed),
-            (floor, ServedBlockHash::Hash(floor_hash)),
-        ],
+        &[(floor, ServedBlockHash::Hash(floor_hash))],
     );
-    assert_eq!(found.unwrap(), Some(floor));
-    assert_eq!(requested, vec![cursor, floor]);
+    assert_eq!(found.unwrap(), None);
+    assert_eq!(requested, vec![floor]);
 
-    // No stored floor anchor: still rewind to the floor, do not pretend continuity.
-    let (found, _) = drive(
+    // H5b: Truncated digest ending on a non-snapshot height with stored snapshot anchor.
+    let trunc = floor + 500;
+    let (found, requested) = drive(
+        trunc,
+        stored,
+        &[(floor, floor_hash), (trunc, stored)],
+        &[(floor, ServedBlockHash::Hash(floor_hash))],
+    );
+    assert_eq!(found.unwrap(), None);
+    assert_eq!(requested, vec![floor]);
+
+    // H4: No stored snapshot anchor <= cursor: never trust/persist an unanchored floor.
+    let (found, requested) = drive(cursor, stored, &[(cursor, stored)], &[]);
+    assert_eq!(found.unwrap(), None);
+    assert!(requested.is_empty());
+
+    // Non-snapshot cursor whose only snapshot anchor moved: rewind to 0.
+    let (found, requested) = drive(
         cursor,
         stored,
-        &[(cursor, stored)],
-        &[
-            (cursor, ServedBlockHash::NotServed),
-            (floor, ServedBlockHash::Hash(floor_hash)),
-        ],
+        &[(floor, floor_hash), (cursor, stored)],
+        &[(floor, ServedBlockHash::Hash(fork))],
     );
-    assert_eq!(found.unwrap(), Some(floor));
+    assert_eq!(found.unwrap(), Some(0));
+    assert_eq!(requested, vec![floor]);
 
-    // Floor itself moved: keep walking to the older snapshot that still matches.
+    // H4 + H5c: Stored floor moved: keep walking to the older snapshot that still matches.
     let (found, requested) = drive(
         cursor,
         stored,
         &[(older, older_hash), (floor, floor_hash), (cursor, stored)],
         &[
-            (cursor, ServedBlockHash::NotServed),
             (floor, ServedBlockHash::Hash(fork)),
             (older, ServedBlockHash::Hash(older_hash)),
         ],
     );
     assert_eq!(found.unwrap(), Some(older));
-    assert_eq!(requested, vec![cursor, floor, older]);
+    assert_eq!(requested, vec![floor, older]);
+
+    // Snapshot cursor itself moved with no older snapshot matching -> rewind to 0.
+    let (found, requested) = drive(
+        floor,
+        floor_hash,
+        &[(floor, floor_hash)],
+        &[(floor, ServedBlockHash::Hash(fork))],
+    );
+    assert_eq!(found.unwrap(), Some(0));
+    assert_eq!(requested, vec![floor]);
 
     // Empty block_hash on a successful GetTreeState is not continuity.
-    let unbound = classify_tree_state_hash(cursor, cursor, &[]).unwrap();
+    let unbound = classify_tree_state_hash(floor, floor, &[]).unwrap();
     assert_eq!(unbound, ServedBlockHash::Unbound(0));
-    let err =
-        strict_reorg_step(cursor, stored, &[(cursor, stored)], &[(cursor, unbound)]).unwrap_err();
+    let err = strict_reorg_step(
+        floor,
+        floor_hash,
+        &[(floor, floor_hash)],
+        &[(floor, unbound)],
+    )
+    .unwrap_err();
     assert!(err.contains("0-byte"), "{err}");
     assert!(err.contains("refusing to skip"), "{err}");
     assert!(classify_tree_state_hash(cursor, floor, &[9u8; 32]).is_err());

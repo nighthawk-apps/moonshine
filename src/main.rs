@@ -1154,7 +1154,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         spendable.len()
                     );
                     if let Ok(locs) = w.db.list_unspent_note_locs() {
-                        for (tx, idx, h) in locs.iter().take(8) {
+                        for (tx, idx, h, _) in locs.iter().take(8) {
                             println!(
                                 "  unspent loc:     {}:{} height={}",
                                 &tx[..tx.len().min(8)],

@@ -1242,6 +1242,92 @@ fn omr_pool_handle_is_msk2_and_fails_closed() {
     );
 }
 
+/// 3.2.10 made the same tables but never stamped `user_version`. Its wallets must
+/// open with their own keys; any other unstamped file with rows stays refused.
+#[test]
+fn a_3_2_10_wallet_opens_and_is_stamped() {
+    let dir = std::env::temp_dir().join(format!("moonshine-3210-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pass = crate::secret_wrap::test_passphrase();
+    let make = |name: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        db.insert_address("addr", &[0x22u8; 32]).unwrap();
+        db.conn.pragma_update(None, "user_version", 0).unwrap();
+        (path, db)
+    };
+
+    let (path, db) = make("release.db");
+    let wrap = db.get_meta(crate::secret_wrap::META_WRAP_KEY).unwrap();
+    drop(db);
+    let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+    assert_eq!(
+        db.get_all_address_keys().unwrap()[0].1.as_slice(),
+        [0x22; 32]
+    );
+    assert_eq!(
+        db.get_meta(crate::secret_wrap::META_WRAP_KEY).unwrap(),
+        wrap
+    );
+    let version: i32 = db
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    drop(db);
+
+    // Another table layout, or a wrap key that does not open: refused.
+    for (name, change) in [
+        ("layout.db", "ALTER TABLE notes DROP COLUMN reserved_height"),
+        (
+            "key.db",
+            "UPDATE wallet_meta SET value = x'00' WHERE key = 'wrap_key'",
+        ),
+    ] {
+        let (path, db) = make(name);
+        db.conn.execute_batch(change).unwrap();
+        drop(db);
+        let err = match WalletDb::open_with_passphrase(&path, pass) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{name} must be refused"),
+        };
+        assert!(err.contains("schema version 0"), "{name}: {err}");
+    }
+
+    // M12: user_version == 0 with 0 sensitive rows MUST still refuse incompatible tables.
+    {
+        // A real SQLCipher wallet with no sensitive rows, then a foreign table: the
+        // old rule (0 sensitive rows => stamp) would have opened it.
+        let path = dir.join("zero-rows-bad.db").to_string_lossy().into_owned();
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        db.conn
+            .execute_batch("CREATE TABLE other (x INTEGER); PRAGMA user_version = 0;")
+            .unwrap();
+        drop(db);
+        let err = match WalletDb::open_with_passphrase(&path, pass) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("zero-rows incompatible schema must be refused"),
+        };
+        assert!(err.contains("schema version 0"), "{err}");
+    }
+
+    // M12: user_version == 0 with 0 sensitive rows and matching current schema (e.g. empty 3.2.10) opens.
+    {
+        let path = dir.join("zero-rows-ok.db").to_string_lossy().into_owned();
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        db.conn.pragma_update(None, "user_version", 0).unwrap();
+        drop(db);
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        let version: i32 = db
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn pre_user_version_db_with_rows_does_not_replace_wrap_key() {
     // A private directory: open chmods the parent to 0700, which the system
@@ -1440,4 +1526,24 @@ fn missing_wrap_key_rejects_deploy_auth_and_wrapped_meta() {
         )
         .unwrap();
     });
+}
+
+/// Strict UnifOMR can check only snapshot anchors, so pruning the anchor list
+/// drops ordinary heights first and keeps the snapshot ones.
+#[test]
+fn anchor_pruning_keeps_snapshot_anchors() {
+    let db = WalletDb::in_memory().unwrap();
+    let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
+    db.record_synced_block_hash(interval, &[0xaa; 32]).unwrap();
+    db.record_synced_block_hash(2 * interval, &[0xbb; 32])
+        .unwrap();
+    for h in 0..300u32 {
+        db.record_synced_block_hash(2 * interval + 1 + h, &[0x11; 32])
+            .unwrap();
+    }
+    let anchors = db.get_synced_block_anchors().unwrap();
+    assert_eq!(anchors.len(), 128);
+    assert!(anchors.contains(&(interval, [0xaa; 32])));
+    assert!(anchors.contains(&(2 * interval, [0xbb; 32])));
+    assert_eq!(anchors.last().unwrap().0, 2 * interval + 300);
 }
