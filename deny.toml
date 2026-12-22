@@ -12,6 +12,9 @@
 all-features = false
 
 [advisories]
+# Only crates this workspace depends on directly. Newer cargo-deny defaults to
+# this; older versions list every transitive crate, so say it here.
+unmaintained = "workspace"
 ignore = [
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x via pinned darkfi 0.5.0; the AVX-512 bug only builds on nightly rustc, and Moonshine builds on stable" },
 ]
