@@ -129,7 +129,8 @@ pub enum DaoSubcommand {
     Exec {
         name: String,
         proposal_bulla: String,
-        #[arg(long)]
+        /// Run before the voting window ends. Decided from the window when omitted
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         early: Option<bool>,
         #[arg(long, default_value_t = 5_000_000)]
         fee: u64,

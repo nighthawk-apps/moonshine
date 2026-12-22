@@ -1910,3 +1910,79 @@ mod broadcast_clue_plan_tests {
         assert!(is_pertinent(&recipient_sk, &primary));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Splits a documented shell line into arguments. Handles quotes, comments
+    /// and `$( … )`, which is all the docs use.
+    fn split(line: &str) -> Vec<String> {
+        let (mut args, mut arg, mut quote, mut depth) = (vec![], String::new(), None, 0);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    depth += 1;
+                    arg.push('X');
+                }
+                ')' if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                '"' | '\'' if quote.is_none() => quote = Some(c),
+                _ if quote == Some(c) => quote = None,
+                '#' if quote.is_none() && arg.is_empty() => break,
+                ' ' if quote.is_none() => {
+                    if !arg.is_empty() {
+                        args.push(std::mem::take(&mut arg));
+                    }
+                }
+                _ => arg.push(c),
+            }
+        }
+        if !arg.is_empty() {
+            args.push(arg);
+        }
+        args
+    }
+
+    #[test]
+    fn every_documented_command_parses() {
+        let docs = [
+            include_str!("../README.md"),
+            include_str!("../docs/readme-extended.md"),
+            include_str!("../docs/deploy-a-dao.md"),
+        ];
+        let mut checked = 0;
+        for line in docs.iter().flat_map(|doc| doc.lines()) {
+            let line = line.trim_start_matches("# ").trim();
+            // The command tree writes `moonshine` alone and uses `|` for choices.
+            if !line.starts_with("moonshine ") || line.contains(" | ") {
+                continue;
+            }
+            if let Err(e) = Cli::try_parse_from(split(line)) {
+                panic!("the docs name a command that does not exist: {line}\n{e}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 30, "only {checked} documented commands found");
+    }
+
+    #[test]
+    fn early_execution_flag_takes_an_optional_value() {
+        let early = |extra: &[&str]| {
+            let args = ["moonshine", "dao", "exec", "GuideDAO", "bulla"];
+            let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
+            let Command::Dao {
+                sub: ops_dispatch::DaoSubcommand::Exec { early, .. },
+            } = cli.cmd
+            else {
+                panic!("not dao exec")
+            };
+            early
+        };
+        assert_eq!(early(&[]), None);
+        assert_eq!(early(&["--early"]), Some(true));
+        assert_eq!(early(&["--early", "false"]), Some(false));
+    }
+}

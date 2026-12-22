@@ -31,6 +31,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets --no-deps -- -D warnings
 cargo test --locked --all-targets
 cargo deny check advisories sources
+python3 scripts/check-docs.py
 ```
 
 Do not weaken `[lints.rust] warnings = "deny"`, clippy limits, or `deny.toml` ignores to silence failures.

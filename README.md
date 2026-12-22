@@ -6,9 +6,9 @@ Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — 
 
 ## Highlights
 
-- **Shielded-only DarkFi transactions:** Transfers, custom token mint/freeze/send, DAO creation/treasury/proposals, and Deployooor contract deploys inside Halo2 ZK proofs.
+- **Shielded-only DarkFi transactions:** Transfers, custom token mint/freeze/send, DAOs from creation to proposal, vote and execution, and WASM contract deploys, all inside Halo2 ZK proofs.
 - **Tor on by default:** Routes remote gRPC traffic through embedded Arti (`use_tor = true`) with fail-closed leaf TLS pinning and refusal of remote cleartext HTTP. The lightwalletd TLS handshake offers post-quantum `X25519MLKEM768` first ([`blackhawk-pq`](https://github.com/nighthawk-apps/blackhawk)).
-- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Notes are opened with `blackhawk-scan` from [`blackhawk`](https://github.com/nighthawk-apps/blackhawk#faster-trial-decryption), which includes Zakura's [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) curve library for batched trial decryption, with a self-checked fallback to upstream `pasta_curves`. Experimental **UnifOMR v2 + streaming Batch PIR** is opt-in (`--unifomr`).
+- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Notes are opened with `blackhawk-scan` from [`blackhawk`](https://github.com/nighthawk-apps/blackhawk#faster-trial-decryption), which includes Zakura's [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) curve library for batched trial decryption, with a self-checked fallback to upstream `pasta_curves`. Experimental **UnifOMR v3** is opt-in (`--unifomr`).
 - **Hardened pruned wallet:** SQLCipher DB keyed by `MOONSHINE_WALLET_PASS`, spend secrets additionally wrapped with `XChaCha20-Poly1305` under an Argon2id key and zeroized in memory, and mempool-verified broadcasts (`GetTransaction`).
 
 ## Prerequisites & build
@@ -19,9 +19,10 @@ Requires **Rust 1.97+** (edition 2024), **`protoc`** (`brew install protobuf` / 
 cargo build --release
 # Binary: ./target/release/moonshine
 
-cargo test
-cargo clippy --all-targets --no-deps -- -D warnings
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets --no-deps -- -D warnings
 cargo deny check advisories sources
+python3 scripts/check-docs.py
 ```
 
 ## Quick start
@@ -47,11 +48,12 @@ moonshine --server http://127.0.0.1:9067 sync
 
 - [Extended README](docs/readme-extended.md) — workspace setup, remote TLS pinning, full CLI command tree, sync/OMR/encryption matrices, and known issues
 - [Create a token & deploy a DAO](docs/deploy-a-dao.md)
-- [Instant sync checkpoints](docs/instant-sync-strategy.md) · [UnifOMR limits](docs/unifomr_mvp_limits.md) · [Verification checklist](docs/verification-checklist.md)
+- [Threat model](docs/security-threat-model.md) · [DarkFi pin](docs/darkfi-pin.md) · [Contributing](CONTRIBUTING.md) · [Reporting a vulnerability](SECURITY.md)
+- [UnifOMR: parameters, limits and guarantees](https://github.com/nighthawk-apps/darkfi-lightwalletd/blob/main/docs/unifomr_mvp_limits.md), in the lightwalletd repository
 
 ## Related projects
 
-[`blackhawk`](../blackhawk) · [`darkfi-lightwalletd`](../darkfi-lightwalletd) · [`nighthawk-desktop`](../nighthawk-desktop) · [`nighthawk-android-wallet`](../nighthawk-android-wallet) · [`nighthawk-ios-wallet`](../nighthawk-ios-wallet)
+[`blackhawk`](https://github.com/nighthawk-apps/blackhawk) · [`darkfi-lightwalletd`](https://github.com/nighthawk-apps/darkfi-lightwalletd) · [`nighthawk-desktop`](https://github.com/nighthawk-apps/nighthawk-desktop) · [`nighthawk-android-wallet`](https://github.com/nighthawk-apps/nighthawk-android-wallet) · [`nighthawk-ios-wallet`](https://github.com/nighthawk-apps/nighthawk-ios-wallet)
 
 ## License
 

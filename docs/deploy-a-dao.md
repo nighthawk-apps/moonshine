@@ -9,12 +9,12 @@ under DAO control, vote, and pay those funds out early.
 | Job | Tool |
 | --- | --- |
 | Mint tokens, create/mint a DAO, deploy/lock WASM, send DRK | **Moonshine** (`token` / `dao` / `contract` / `tx send`) or **`drk`** |
-| Propose, vote, exec, DAO treasury spend-hooks | **Moonshine** (`src/dao_ops.rs`: `build_propose_builder`, `build_vote_builder`, `build_exec_builder`; CLI `dao propose`, `dao vote`, `dao exec`) or **`drk`** |
+| Propose, vote and execute a treasury payment | **Moonshine** (`dao propose` / `dao vote` / `dao exec`) or **`drk`** |
 
 The long command log below is from a real `drk` run on 31 October 2026 against
 `darkfid` built from `nighthawk24/darkfi` `nighthawk-testnet` at
-`9d7ceaf77da7ccfd29ead3ba168fab284decd8c8`. The current Moonshine pin is
-`5d4ee050f62d6f4c36c4e0c87b09f7371fe04abd`. See [darkfi-pin.md](darkfi-pin.md). A Moonshine 3.1.6 localnet path (token mint → DAO
+`9d7ceaf77da7ccfd29ead3ba168fab284decd8c8`. The current pin is in
+[darkfi-pin.md](darkfi-pin.md). A Moonshine 3.1.6 localnet path (token mint → DAO
 mint → Deployooor deploy/lock through `darkfi-lightwalletd`) was verified on
 7 November 2026.
 
@@ -519,9 +519,8 @@ A transfer that omits the hook and the bulla can still pay the DAO address,
 and those coins will not show up as treasury `dao exec` can move. Send treasury
 funds with both arguments.
 
-`transfer` spends one coin. If the wallet only has smaller coins that do not
-individually cover the amount plus the fee, the command fails even when the
-sum would cover it. Mint or receive a single coin that is large enough.
+`transfer` combines coins until they cover the amount. The fee comes from the
+change when it is DRK and large enough, or from another DRK coin.
 
 ## 7. Propose a payout
 
@@ -731,7 +730,7 @@ The DAO commands do not change. The network, the fees, and the clock do.
    same order of magnitude on mainnet. Use a short duration only when you
    intend to sit through it, or set an early-exec quorum you are willing to meet.
 6. Confirm on a block explorer you trust, and by `scan` in your own wallet.
-   The testnet explorer linked from the Moonshine README is
+   The testnet explorer is
    <https://explorer.testnet.dark.fi>. Localnet transactions will not appear there.
 7. Aliases (`ANON`, `GuideDAO`) still exist only in your wallet. Publish the
    token ID and the DAO bulla, not the nickname.
@@ -756,7 +755,7 @@ a leaf position between mint and vote.
 ## Moonshine path (token, DAO mint, deploy)
 
 Point Moonshine at a local lightwalletd that follows the same `darkfid`
-(example: `server_url = "http://127.0.0.1:9068"`, `network = "localnet"`).
+(example: `server_url = "http://127.0.0.1:9067"`, `network = "localnet"`).
 Fund the wallet with DRK, then:
 
 ```bash
@@ -784,8 +783,22 @@ moonshine -w localdao contract lock <CONTRACT_ID>
 ```
 
 Each mint/deploy/lock spends a small DRK fee through lightwalletd. After the
-block is mined, sync again so change notes are spendable. Proposal / vote /
-exec still use `drk` as in the sections above.
+block is mined, sync again so change notes are spendable.
+
+Then propose, vote and execute. Sync until each step is in a block before the
+next one:
+
+```bash
+moonshine -w localdao dao propose GuideDAO "<recipient address>" 4 --token ANON
+moonshine -w localdao sync
+moonshine -w localdao dao proposals          # copy the proposal bulla
+moonshine -w localdao dao vote GuideDAO <PROPOSAL_BULLA> --yes
+moonshine -w localdao sync
+moonshine -w localdao dao exec GuideDAO <PROPOSAL_BULLA> --early
+```
+
+`--early` needs the early-exec key and quorum. Without the flag, Moonshine picks
+early execution while the voting window is open and normal execution after it.
 
 ## Receiving the payout in Moonshine
 
@@ -799,9 +812,6 @@ moonshine sync
 moonshine balance
 moonshine tx list
 ```
-
-Moonshine can mint tokens, create/mint DAOs, and deploy/lock WASM. It does not
-yet propose, vote, or exec; do those steps in `drk`.
 
 ## A custom WASM contract
 
@@ -839,7 +849,7 @@ not expect `dao mint` to upload a `.wasm` file.
 | `wallet balance` has no DRK | Mine another block and `scan` again, or the miner is pointed at a different address. |
 | `Proposal seems to not have been deployed yet` | The mint is not in the wallet index yet. `scan`, check `Proposal leaf position`, vote again. |
 | `No unspent balances found` right after exec | Scan once more. The treasury coin is being refreshed. |
-| Transfer says it cannot build a transaction | One coin has to cover the amount and the fee. Split coins are not combined. |
+| Transfer says it cannot build a transaction | The wallet has too little of that token, or no DRK for the fee. Moonshine combines at most 8 coins, so many small ones can also be the cause: send yourself a larger one first. |
 | Money `Custom(5)` while spending | The wallet's Money Merkle tree is missing older leaves. In Moonshine, `moonshine sync --force-trial --rebuild-merkle` rebuilds it. `drk scan` on a full node is the equivalent check before you retry the spend. |
 | Freeze, then mint fails | That is the freeze working. |
 | `dao exec` without `--early` fails while status is `Ongoing` | The window is still open. Use the early-exec key and `--early`, or wait out `duration`. |
@@ -857,9 +867,10 @@ dao vote | dao exec | dao exec --early
 broadcast
 contract generate-deploy | contract deploy | contract lock
 
-# moonshine (3.1.6+)
+# moonshine
 sync | balance | tx send | tx list
 token generate-mint | token import | token list | token mint | token freeze
 dao create | dao import | dao list | dao spend-hook | dao balance | dao calls | dao view | dao proposals | dao mint
+dao propose | dao vote | dao exec
 contract generate-deploy | contract list | contract events | contract deploy | contract lock
 ```

@@ -767,7 +767,7 @@ pub async fn build_exec_builder(
     }
     if !early && current_blockwindow < window_end {
         return Err(format!(
-            "Voting window is still open ({current_blockwindow} < {window_end}); pass --early if quorum reached early"
+            "Voting window is still open ({current_blockwindow} < {window_end}); drop `--early false` to execute early once the quorum is reached"
         )
         .into());
     }
