@@ -356,11 +356,7 @@ impl SyncEngine {
                 notes_found,
                 self.tree_applied_recorded()
             );
-            let mut out = Vec::new();
-            darkfi_serial::Encodable::encode(&genesis_money_tree(), &mut out)
-                .map_err(|e| format!("encode genesis tree: {e}"))?;
-            self.db.save_money_tree_state(&out, 0, false)?;
-            self.db.delete_meta("tree_applied_height")?;
+            self.reset_money_tree()?;
         }
 
         if self.db.merkle_from_genesis()
@@ -370,17 +366,13 @@ impl SyncEngine {
         {
             self.set_tree_applied_height(last_synced)?;
         }
-        self.ensure_genesis_merkle(&mut client, scan_start, tip_height)
+        let mut probe = ClientRebuildProbe {
+            client: &mut client,
+        };
+        self.ensure_genesis_merkle(&mut probe, scan_start, tip_height)
             .await?;
-        let merkle_complete = scan_start == 0 || self.db.merkle_from_genesis();
-        self.apply_note_commitments(
-            &mut client,
-            scan_start,
-            scan_end,
-            tip_height,
-            merkle_complete,
-        )
-        .await?;
+        self.apply_note_commitments(&mut probe, scan_start, scan_end, &tip)
+            .await?;
 
         // 3) Nullifiers → mark spent (full scan range, padded on the wire)
         let notes_spent = self
@@ -496,6 +488,20 @@ impl SyncEngine {
         last_synced: u32,
         tip: &crate::client::proto::ChainTip,
     ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+        let mut probe = ClientReorgProbe {
+            engine: self,
+            client,
+        };
+        self.detect_hash_reorg_ancestor_with(&mut probe, last_synced, tip)
+            .await
+    }
+
+    pub(super) async fn detect_hash_reorg_ancestor_with(
+        &self,
+        probe: &mut impl ReorgProbe,
+        last_synced: u32,
+        tip: &crate::client::proto::ChainTip,
+    ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
         let anchors = self.db.get_synced_block_anchors()?;
         let stored_at_last = anchors
             .iter()
@@ -514,6 +520,11 @@ impl SyncEngine {
             return Ok(None);
         };
 
+        let mut padded_cache: std::collections::HashMap<
+            (u32, u32),
+            Vec<crate::client::proto::CompactBlock>,
+        > = std::collections::HashMap::new();
+
         let chain_matches = if tip.height == last_synced && tip.hash.len() == 32 {
             tip.hash.as_slice() == expected_hash.as_slice()
         } else if tip.height == last_synced.saturating_add(1) && tip.prev_hash.len() == 32 {
@@ -524,24 +535,33 @@ impl SyncEngine {
             // GetCompactOutputBodies and GetBlock would reveal outputs or the
             // exact cursor. GetTreeState carries the public tree and block hash.
             return self
-                .strict_tree_state_reorg(client, last_synced, expected_hash, &anchors)
+                .strict_tree_state_reorg_with(probe, last_synced, expected_hash, &anchors)
                 .await;
         } else {
             // Check continuity using a padded window fetch rather than an unpadded
             // GetBlock(last_synced), which would reveal the wallet's exact cursor.
-            match self
-                .fetch_padded_window_blocks(client, last_synced, last_synced, tip.height)
+            // If `last_synced` had no Money outputs (missing from GetCompactOutputBodies)
+            // or carried no 32-byte hash, never silently return true — verify via
+            // padded GetBlockRange. GetTreeState(last_synced) would name the cursor too.
+            match probe
+                .output_bodies_window(last_synced, last_synced, tip.height)
                 .await
             {
                 Ok(blocks) => match blocks.into_iter().find(|b| b.height == last_synced) {
                     Some(blk) if blk.hash.len() == 32 => {
                         blk.hash.as_slice() == expected_hash.as_slice()
                     }
-                    _ => true,
+                    _ => {
+                        let got =
+                            padded_block_hash(probe, &mut padded_cache, last_synced, tip.height)
+                                .await?;
+                        got == expected_hash
+                    }
                 },
                 Err(e) if grpc_code_is(e.as_ref(), tonic::Code::Unimplemented) => {
-                    tracing::debug!("GetCompactOutputBodies unimplemented; skipping hash check");
-                    return Ok(None);
+                    let got = padded_block_hash(probe, &mut padded_cache, last_synced, tip.height)
+                        .await?;
+                    got == expected_hash
                 }
                 Err(e) => return Err(e),
             }
@@ -551,20 +571,52 @@ impl SyncEngine {
             return Ok(None);
         }
 
-        // Walk stored anchors descending to find the highest common ancestor.
+        // A same-height reorg usually replaced only the last block. The tip already
+        // names its parent, so check that against the stored anchor before asking
+        // for anything else. In strict mode the next choice is a snapshot anchor,
+        // up to 1024 blocks back, or genesis.
+        if tip.height == last_synced
+            && let Some(parent) = last_synced.checked_sub(1)
+            && anchors
+                .iter()
+                .any(|(h, bh)| *h == parent && bh.as_slice() == tip.prev_hash.as_slice())
+        {
+            return Ok(Some(parent));
+        }
+
+        // Strict UnifOMR detected a mismatch against `tip`: never dial GetBlock or
+        // GetBlockRange — walk only stored snapshot anchors via GetTreeState.
+        if self.strict_omr {
+            let mut known = Vec::new();
+            let cap = anchors.len() + 3;
+            loop {
+                if known.len() > cap {
+                    return Err("strict UnifOMR anchor walk exceeded stored snapshot count".into());
+                }
+                match walk_snapshot_anchors(last_synced, &anchors, &known, true)? {
+                    StrictReorgStep::Done(found) => return Ok(found),
+                    StrictReorgStep::Need(height) => {
+                        if known.iter().any(|(h, _)| *h == height) {
+                            return Err(format!(
+                                "strict UnifOMR anchor walk repeated GetTreeState({height})"
+                            )
+                            .into());
+                        }
+                        known.push((height, probe.tree_state_hash(height).await?));
+                    }
+                }
+            }
+        }
+
+        // Walk stored anchors descending using GetTreeState (for snapshot anchors)
+        // or cached padded GetBlockRange — never an unpadded GetBlock(anchor_h).
         for &(anchor_h, anchor_hash) in anchors.iter().rev() {
             if anchor_h >= last_synced {
                 continue;
             }
-            match client.get_block(anchor_h).await {
-                Ok(blk)
-                    if blk.hash.len() == 32 && blk.hash.as_slice() == anchor_hash.as_slice() =>
-                {
-                    return Ok(Some(anchor_h));
-                }
-                Ok(_) => continue,
-                Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => continue,
-                Err(e) => return Err(e),
+            let got = anchor_block_hash(probe, &mut padded_cache, anchor_h, tip.height).await?;
+            if got == anchor_hash {
+                return Ok(Some(anchor_h));
             }
         }
         // If no stored anchor matches, the fork is deeper than all recorded anchors;
@@ -588,9 +640,9 @@ impl SyncEngine {
     /// mismatch walks older snapshot anchors and rewinds to the highest that
     /// still matches, or to 0. Blocks between that anchor and `last_synced`
     /// cannot be checked without revealing the cursor.
-    async fn strict_tree_state_reorg(
+    async fn strict_tree_state_reorg_with(
         &self,
-        client: &mut LightwalletClient,
+        probe: &mut impl ReorgProbe,
         last_synced: u32,
         expected_hash: [u8; 32],
         anchors: &[(u32, [u8; 32])],
@@ -613,7 +665,7 @@ impl SyncEngine {
                         )
                         .into());
                     }
-                    known.push((height, tree_state_block_hash(client, height).await?));
+                    known.push((height, probe.tree_state_hash(height).await?));
                 }
             }
         };
@@ -626,6 +678,134 @@ impl SyncEngine {
         );
         Ok(Some(rewind_to))
     }
+}
+
+/// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
+/// Intentionally exposes no unpadded single-block `GetBlock` method.
+pub(super) trait ReorgProbe {
+    async fn output_bodies_window(
+        &mut self,
+        start: u32,
+        end: u32,
+        tip: u32,
+    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>>;
+    async fn tree_state_hash(
+        &mut self,
+        height: u32,
+    ) -> Result<ServedBlockHash, Box<dyn std::error::Error>>;
+    async fn block_range_window(
+        &mut self,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>>;
+}
+
+struct ClientReorgProbe<'a> {
+    engine: &'a SyncEngine,
+    client: &'a mut LightwalletClient,
+}
+
+impl ReorgProbe for ClientReorgProbe<'_> {
+    async fn output_bodies_window(
+        &mut self,
+        start: u32,
+        end: u32,
+        tip: u32,
+    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
+        self.engine
+            .fetch_padded_window_blocks(self.client, start, end, tip)
+            .await
+    }
+
+    async fn tree_state_hash(
+        &mut self,
+        height: u32,
+    ) -> Result<ServedBlockHash, Box<dyn std::error::Error>> {
+        tree_state_block_hash(self.client, height).await
+    }
+
+    async fn block_range_window(
+        &mut self,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
+        self.engine
+            .fetch_window_range(self.client, start, end)
+            .await
+    }
+}
+
+/// Resolve the 32-byte block hash of a stored anchor below the cursor.
+///
+/// Snapshot heights are the same for every wallet, so those try
+/// `GetTreeState(height)` first. Other heights, and `NotServed` responses, use
+/// [`padded_block_hash`].
+async fn anchor_block_hash(
+    probe: &mut impl ReorgProbe,
+    padded_cache: &mut std::collections::HashMap<
+        (u32, u32),
+        Vec<crate::client::proto::CompactBlock>,
+    >,
+    height: u32,
+    tip_height: u32,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    if anchor_tree_state_servable(height) {
+        match probe.tree_state_hash(height).await? {
+            ServedBlockHash::Hash(h) => return Ok(h),
+            ServedBlockHash::Unbound(n) => return Err(unbound_tree_state(height, n).into()),
+            ServedBlockHash::NotServed => {}
+        }
+    }
+    padded_block_hash(probe, padded_cache, height, tip_height).await
+}
+
+/// Resolve the 32-byte block hash at `height` without naming `height` to the
+/// server.
+///
+/// Fetches a power-of-2 padded `GetBlockRange` window and caches it so nearby
+/// checks reuse the same bucket. Fails closed if the server omits `height` or
+/// returns a non-32-byte or conflicting hash.
+async fn padded_block_hash(
+    probe: &mut impl ReorgProbe,
+    padded_cache: &mut std::collections::HashMap<
+        (u32, u32),
+        Vec<crate::client::proto::CompactBlock>,
+    >,
+    height: u32,
+    tip_height: u32,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let (pad_start, pad_end) = require_padded_range(height, height, tip_height)?;
+    let blocks = match padded_cache.entry((pad_start, pad_end)) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let blocks = probe.block_range_window(pad_start, pad_end).await?;
+            e.insert(blocks)
+        }
+    };
+    let mut found: Option<[u8; 32]> = None;
+    for blk in blocks.iter().filter(|b| b.height == height) {
+        let hash: [u8; 32] = blk.hash.as_slice().try_into().map_err(|_| {
+            format!(
+                "GetBlockRange({pad_start}..={pad_end}) returned a {}-byte hash at height {height} (expected 32)",
+                blk.hash.len()
+            )
+        })?;
+        if let Some(prev) = found
+            && prev != hash
+        {
+            return Err(format!(
+                "GetBlockRange({pad_start}..={pad_end}) returned conflicting hashes at height {height}"
+            )
+            .into());
+        }
+        found = Some(hash);
+    }
+    found.ok_or_else(|| {
+        format!(
+            "GetBlockRange({pad_start}..={pad_end}) omitted block at height {height}; refusing to skip reorg check"
+        )
+        .into()
+    })
 }
 
 /// `GetTreeState` answer used by [`strict_reorg_step`].
@@ -728,7 +908,11 @@ fn unbound_tree_state(height: u32, len: usize) -> String {
 ///
 /// A snapshot cursor is checked directly; a mismatch walks older snapshot
 /// anchors. Any other cursor is checked at the highest stored snapshot anchor
-/// at or below it (see `SyncEngine::strict_tree_state_reorg`).
+/// at or below it (see `SyncEngine::strict_tree_state_reorg_with`).
+///
+/// Fails closed with `Err` if stored snapshot anchors were queried and every
+/// one returned `NotServed` (zero hashes compared), rather than silently
+/// rewinding to genesis or skipping reorg detection.
 pub(super) fn strict_reorg_step(
     last_synced: u32,
     expected_hash: [u8; 32],
@@ -741,15 +925,15 @@ pub(super) fn strict_reorg_step(
         };
         return match at_cursor {
             ServedBlockHash::Hash(got) if got == expected_hash => Ok(StrictReorgStep::Done(None)),
-            ServedBlockHash::Hash(_) | ServedBlockHash::NotServed => {
-                walk_snapshot_anchors(last_synced, anchors, known)
-            }
+            ServedBlockHash::Hash(_) => walk_snapshot_anchors(last_synced, anchors, known, true),
+            ServedBlockHash::NotServed => walk_snapshot_anchors(last_synced, anchors, known, false),
             ServedBlockHash::Unbound(n) => Err(unbound_tree_state(last_synced, n)),
         };
     }
 
     // Not a snapshot: only stored snapshot anchors at or below it are checkable.
-    let mut checked = false;
+    let mut hash_checked = false;
+    let mut not_served = false;
     let mut mismatched = false;
     for &(height, stored) in anchors.iter().rev() {
         if height > last_synced || !anchor_tree_state_servable(height) {
@@ -758,28 +942,47 @@ pub(super) fn strict_reorg_step(
         let Some(served) = served_at(known, height) else {
             return Ok(StrictReorgStep::Need(height));
         };
-        checked = true;
         match served {
             ServedBlockHash::Hash(got) if got == stored => {
                 return Ok(StrictReorgStep::Done(mismatched.then_some(height)));
             }
-            ServedBlockHash::Hash(_) => mismatched = true,
-            ServedBlockHash::NotServed => {}
+            ServedBlockHash::Hash(_) => {
+                hash_checked = true;
+                mismatched = true;
+            }
+            ServedBlockHash::NotServed => {
+                not_served = true;
+            }
             ServedBlockHash::Unbound(n) => return Err(unbound_tree_state(height, n)),
         }
     }
-    // No stored snapshot anchor: nothing to check against, and the floor's
-    // served hash proves nothing. Anchors that exist and all fail: rewind to 0.
-    Ok(StrictReorgStep::Done(checked.then_some(0)))
+    if hash_checked {
+        // At least one stored snapshot hash was compared and mismatched, and no
+        // older stored snapshot matched: rewind to genesis.
+        Ok(StrictReorgStep::Done(Some(0)))
+    } else if not_served {
+        // Stored snapshot anchors exist, but the server returned NotServed for
+        // every one of them — zero hashes were actually compared. Fail closed.
+        Err(format!(
+            "strict UnifOMR: GetTreeState returned NotServed for every stored snapshot anchor <= {last_synced}; \
+             refusing to rewind to genesis or skip reorg detection"
+        ))
+    } else {
+        // No stored snapshot anchor <= cursor exists yet.
+        Ok(StrictReorgStep::Done(None))
+    }
 }
 
 /// Highest snapshot anchor strictly below `below` whose served hash matches
-/// the stored one. Non-snapshot anchors are not requested. None confirmed
-/// means the fork is deeper than every checkable anchor: rewind to 0.
+/// the stored one. Non-snapshot anchors are not requested.
+///
+/// Rewinds to `0` only if at least one hash was actually compared and mismatched;
+/// if zero hashes were compared (`!hash_checked`), fails closed with `Err`.
 fn walk_snapshot_anchors(
     below: u32,
     anchors: &[(u32, [u8; 32])],
     known: &[(u32, ServedBlockHash)],
+    mut hash_checked: bool,
 ) -> Result<StrictReorgStep, String> {
     for &(height, stored) in anchors.iter().rev() {
         if height >= below || !anchor_tree_state_servable(height) {
@@ -792,27 +995,42 @@ fn walk_snapshot_anchors(
             ServedBlockHash::Hash(got) if got == stored => {
                 return Ok(StrictReorgStep::Done(Some(height)));
             }
-            ServedBlockHash::Hash(_) | ServedBlockHash::NotServed => continue,
+            ServedBlockHash::Hash(_) => {
+                hash_checked = true;
+            }
+            ServedBlockHash::NotServed => continue,
             ServedBlockHash::Unbound(n) => return Err(unbound_tree_state(height, n)),
         }
     }
-    Ok(StrictReorgStep::Done(Some(0)))
+    if hash_checked {
+        Ok(StrictReorgStep::Done(Some(0)))
+    } else {
+        Err(format!(
+            "strict UnifOMR: GetTreeState returned NotServed for cursor {below} and every stored snapshot anchor; \
+             refusing to rewind to genesis or skip reorg detection"
+        ))
+    }
 }
 
 impl SyncEngine {
+    /// Append `[scan_start, scan_end]` to the stored Money tree.
+    ///
+    /// The tree is saved only after its root was compared with `GetTreeState` at
+    /// the tip or at a snapshot in the window. A match sets `merkle_from_genesis`,
+    /// a mismatch resets the tree, and a server that serves neither height leaves
+    /// the flag as it was.
     pub(super) async fn apply_note_commitments(
         &self,
-        client: &mut LightwalletClient,
+        probe: &mut impl RebuildProbe,
         scan_start: u32,
         scan_end: u32,
-        tip: u32,
-        merkle_from_genesis: bool,
+        tip: &crate::client::proto::ChainTip,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let owned = self.owned_commitment_set()?;
         let stored_tree = self.db.get_meta("tree_state")?;
-        // A crash after a mid-window flush left the tree ahead of the note
-        // cursor. Resume at the next unapplied height instead of appending
-        // the same coins again (only when tree_state is actually present).
+        // A crash after the tree was saved but before the note cursor moved
+        // leaves the tree ahead. Resume at the next unapplied height instead of
+        // appending the same coins again (only when tree_state is present).
         let start = if stored_tree.is_some() {
             match self.tree_applied_recorded() {
                 Some(applied) if applied >= scan_start => applied.saturating_add(1),
@@ -822,33 +1040,98 @@ impl SyncEngine {
             scan_start
         };
         if start > scan_end {
-            if merkle_from_genesis && !self.db.merkle_from_genesis() {
-                self.db.set_merkle_from_genesis(true)?;
-            }
             return Ok(());
         }
-        let tree_bytes = stored_tree.unwrap_or_else(|| {
-            let mut out = Vec::new();
-            darkfi_serial::Encodable::encode(&genesis_money_tree(), &mut out).unwrap_or(0);
-            out
-        });
+        let mut tree = match stored_tree {
+            Some(bytes) => darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&bytes))
+                .map_err(|e| format!("Failed to decode MerkleTree: {e}"))?,
+            None => genesis_money_tree(),
+        };
 
-        let mut tree: MerkleTree =
-            darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&tree_bytes))
-                .map_err(|e| format!("Failed to decode MerkleTree: {}", e))?;
+        let mut boundary = SnapshotRoot::within(start, scan_end);
+        let mut positions = Vec::new();
+        let mut state = CommitmentApplyState {
+            tree: &mut tree,
+            owned_commitments: &owned,
+            seen: &mut std::collections::HashSet::new(),
+            prev_height: &mut None,
+            leaf_positions: &mut positions,
+        };
+        self.append_note_commitments_range(
+            probe,
+            &mut state,
+            boundary.as_mut(),
+            start,
+            scan_end,
+            tip.height,
+        )
+        .await?;
 
-        let total_marked = self
-            .append_note_commitments_range(client, &mut tree, &owned, start, scan_end, tip)
-            .await?;
-
-        if total_marked > 0 {
+        let at_tip = scan_end == tip.height
+            && self
+                .confirm_root(probe, scan_end, tree.root(0), Some(&tip.hash))
+                .await?;
+        let verified = at_tip || self.confirm_snapshot(probe, boundary).await?;
+        if !positions.is_empty() {
             eprintln!(
                 "[DEBUG] Marked {} owned positions in Merkle tree",
-                total_marked
+                positions.len()
             );
         }
+        let complete = verified || self.db.merkle_from_genesis();
+        self.save_money_tree(&tree, scan_end, complete, &positions)
+    }
 
-        self.save_money_tree(&tree, scan_end, merkle_from_genesis)?;
+    /// Compare a replayed root with the chain's root at `height`.
+    ///
+    /// `Ok(true)` is a match. `Ok(false)` means the server cannot say: it does not
+    /// serve that height, or its block there is not `block_hash`, so the tip was
+    /// replaced between two requests and the next cycle handles the reorg. On a
+    /// mismatch the stored tree is reset, so the next sync replays it from height
+    /// 0, and this returns an error.
+    async fn confirm_root(
+        &self,
+        probe: &mut impl RebuildProbe,
+        height: u32,
+        root: Option<MerkleNode>,
+        block_hash: Option<&[u8]>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let state = match probe.get_tree_state(height).await {
+            Ok(state) => state,
+            Err(e) if checkpoint_status_falls_back(e.as_ref()) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if block_hash.is_some_and(|hash| hash.len() == 32 && hash != state.block_hash.as_slice()) {
+            return Ok(false);
+        }
+        let chain_root = tree_state_root(height, &state)?;
+        if root.is_some() && root == chain_root {
+            return Ok(true);
+        }
+        self.reset_money_tree()?;
+        Err(format!(
+            "Money Merkle root at height {height} does not match GetTreeState; \
+             the next sync replays the tree from height 0"
+        )
+        .into())
+    }
+
+    /// [`Self::confirm_root`] for the snapshot height a replay passed, if any.
+    async fn confirm_snapshot(
+        &self,
+        probe: &mut impl RebuildProbe,
+        snapshot: Option<SnapshotRoot>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        match snapshot {
+            Some(s) => self.confirm_root(probe, s.height, s.root, None).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Forget the stored Money tree. The next sync replays it from height 0.
+    fn reset_money_tree(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.save_money_tree(&genesis_money_tree(), 0, false, &[])?;
+        self.db.delete_meta("tree_applied_height")?;
         Ok(())
     }
 
@@ -872,15 +1155,18 @@ impl SyncEngine {
             .collect())
     }
 
-    /// Stream padded `GetNoteCommitments` and append coins inside `[start, end]`.
+    /// Fetch padded `GetNoteCommitments` and append coins inside `[start, end]`.
     ///
     /// Heights outside the scan window are dropped so a power-of-two bucket
-    /// does not append leaves the previous cycle already applied.
+    /// does not append leaves the previous cycle already applied. Records the
+    /// root at `snapshot` on the way past it. Nothing is written to the DB: the
+    /// caller saves the tree and leaf positions together after checking a root.
+    /// Returns the number of coins appended.
     pub(super) async fn append_note_commitments_range(
         &self,
-        client: &mut LightwalletClient,
-        tree: &mut MerkleTree,
-        owned_commitments: &std::collections::HashSet<[u8; 32]>,
+        probe: &mut impl RebuildProbe,
+        state: &mut CommitmentApplyState<'_>,
+        mut snapshot: Option<&mut SnapshotRoot>,
         start: u32,
         end: u32,
         tip: u32,
@@ -889,52 +1175,94 @@ impl SyncEngine {
             return Ok(0);
         }
         let (pad_start, pad_end) = require_padded_range(start, end, tip)?;
-        let mut nc_stream = client.get_note_commitments(pad_start, pad_end).await?;
-        let mut total_marked = 0u64;
-        let mut heights_in_batch = 0u32;
-        let mut prev_height: Option<u32> = None;
-        while let Some(nc_result) = nc_stream.next().await {
-            let nc = nc_result?;
+        let mut appended = 0u64;
+        for nc in probe.fetch_commitments_window(pad_start, pad_end).await? {
             if !height_in_scan_window(nc.height, start, end) {
                 continue;
             }
-            if prev_height.is_some() && prev_height != Some(nc.height) {
-                heights_in_batch += 1;
-                if heights_in_batch >= 256 {
-                    if let Some(done) = prev_height {
-                        self.save_money_tree(tree, done, self.db.merkle_from_genesis())?;
-                    }
-                    heights_in_batch = 0;
-                }
+            if let Some(s) = snapshot.as_deref_mut()
+                && nc.height > s.height
+            {
+                s.record(state.tree);
             }
-            prev_height = Some(nc.height);
-            for coin in nc.coins {
-                if coin.len() != 32 {
-                    continue;
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&coin);
-                let Some(node) = MerkleNode::from_bytes(arr) else {
-                    continue;
-                };
-                tree.append(node);
-                if owned_commitments.contains(&arr)
-                    && let Some(pos) = tree.mark()
-                {
-                    let pos_u64: u64 = pos.into();
-                    self.db.update_leaf_position(&arr, pos_u64 as u32).ok();
-                    total_marked += 1;
-                }
+            appended += self.apply_commitment_update(nc, state)?.0;
+        }
+        if let Some(s) = snapshot
+            && end >= s.height
+        {
+            s.record(state.tree);
+        }
+        Ok(appended)
+    }
+
+    /// Apply one `NoteCommitmentUpdate` message to the Merkle tree.
+    ///
+    /// Enforces monotonic heights (`nc.height >= prev`), rejects malformed and
+    /// duplicate commitments, and converts marked leaf positions via
+    /// `u32::try_from`. Skipping a bad coin would shift every later leaf.
+    pub(super) fn apply_commitment_update(
+        &self,
+        nc: crate::client::proto::NoteCommitmentUpdate,
+        state: &mut CommitmentApplyState<'_>,
+    ) -> Result<(u64, u64), Box<dyn std::error::Error>> {
+        if let Some(prev) = *state.prev_height
+            && nc.height < prev
+        {
+            return Err(format!(
+                "GetNoteCommitments out of order: height {} < previous height {prev}",
+                nc.height
+            )
+            .into());
+        }
+        *state.prev_height = Some(nc.height);
+        let mut appended = 0u64;
+        let mut marked = 0u64;
+        for coin in nc.coins {
+            let arr: [u8; 32] = coin.as_slice().try_into().map_err(|_| {
+                format!(
+                    "malformed note commitment at height {}: {} bytes (expected 32)",
+                    nc.height,
+                    coin.len()
+                )
+            })?;
+            if !state.seen.insert(arr) {
+                return Err(format!(
+                    "duplicate note commitment {} at height {}",
+                    hex::encode(arr),
+                    nc.height
+                )
+                .into());
+            }
+            let node = MerkleNode::from_bytes(arr).ok_or_else(|| {
+                format!(
+                    "malformed note commitment {} at height {}: not a field element",
+                    hex::encode(arr),
+                    nc.height
+                )
+            })?;
+            state.tree.append(node);
+            appended += 1;
+            if state.owned_commitments.contains(&arr) {
+                let pos = state
+                    .tree
+                    .mark()
+                    .ok_or_else(|| "merkle mark failed for owned coin".to_string())?;
+                let pos_u32 = leaf_position_to_u32(u64::from(pos))?;
+                state.leaf_positions.push((arr, pos_u32));
+                marked += 1;
             }
         }
-        Ok(total_marked)
+        Ok((appended, marked))
     }
 
     /// If the Money tree is not known to include height 0, replay 0..=scan_start-1
     /// onto a fresh dummy leaf. Never append a birthday window onto a dummy-only tree.
+    ///
+    /// The replayed root is checked at the highest snapshot it passes. Without that
+    /// check the tree is saved but `merkle_from_genesis` stays unset.
     pub(super) async fn ensure_genesis_merkle(
         &self,
-        client: &mut LightwalletClient,
+        probe: &mut impl RebuildProbe,
         scan_start: u32,
         tip: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -968,24 +1296,42 @@ impl SyncEngine {
         } else {
             genesis_money_tree()
         };
+        let complete = has_tree_state && self.db.merkle_from_genesis();
+        let mut snapshot = SnapshotRoot::within(start_from, end);
+        let mut positions = Vec::new();
+        let mut state = CommitmentApplyState {
+            tree: &mut tree,
+            owned_commitments: &owned,
+            seen: &mut std::collections::HashSet::new(),
+            prev_height: &mut None,
+            leaf_positions: &mut positions,
+        };
         let mut start = start_from;
-        let mut marked = 0u64;
         while start <= end {
             let chunk_end = start.saturating_add(MAX_BLOCKS_PER_REQUEST - 1).min(end);
-            marked += self
-                .append_note_commitments_range(client, &mut tree, &owned, start, chunk_end, tip)
-                .await?;
+            self.append_note_commitments_range(
+                probe,
+                &mut state,
+                snapshot.as_mut(),
+                start,
+                chunk_end,
+                tip,
+            )
+            .await?;
             eprintln!("  merkle backfill {chunk_end}/{end}");
             start = chunk_end.saturating_add(1);
             if start == 0 {
                 break;
             }
         }
-        if marked > 0 {
-            eprintln!("[DEBUG] Marked {marked} owned positions during genesis backfill");
+        if !positions.is_empty() {
+            eprintln!(
+                "[DEBUG] Marked {} owned positions during genesis backfill",
+                positions.len()
+            );
         }
-        self.save_money_tree(&tree, end, true)?;
-        Ok(())
+        let verified = self.confirm_snapshot(probe, snapshot).await?;
+        self.save_money_tree(&tree, end, complete || verified, &positions)
     }
 
     pub(super) fn trial_cursor(&self) -> Option<u32> {
@@ -1021,6 +1367,7 @@ impl SyncEngine {
         tree: &MerkleTree,
         applied_height: u32,
         merkle_from_genesis: bool,
+        leaf_positions: &[([u8; 32], u32)],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut out = Vec::new();
         darkfi_serial::Encodable::encode(tree, &mut out).map_err(
@@ -1029,7 +1376,7 @@ impl SyncEngine {
             },
         )?;
         self.db
-            .save_money_tree_state(&out, applied_height, merkle_from_genesis)?;
+            .save_money_tree_state(&out, applied_height, merkle_from_genesis, leaf_positions)?;
         Ok(())
     }
 
@@ -1121,62 +1468,33 @@ impl SyncEngine {
             tracing::warn!("checkpoint tree at {height} has no root; replaying commitments");
             return Ok(None);
         };
-        // Authenticate the snapshot root against GetTreeState(height) when the server
-        // can serve that height (e.g. tip or checkpoint-capable server). Historical
-        // heights return FAILED_PRECONDITION/NOT_FOUND on tip-only servers; in that
-        // case also cross-check block_hash against GetBlock(height) if available.
-        match client.get_tree_state(height).await {
-            Ok(ts) => {
-                if first.block_hash.len() == 32
-                    && ts.block_hash.len() == 32
-                    && first.block_hash != ts.block_hash
-                {
-                    tracing::warn!(
-                        "checkpoint block_hash mismatch vs GetTreeState at {height}; replaying commitments"
-                    );
-                    return Ok(None);
-                }
-                match darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&ts.tree_data)) {
-                    Ok(expected_tree) => {
-                        let expected_tree: MerkleTree = expected_tree;
-                        if expected_tree.root(0) != Some(snap_root) {
-                            tracing::warn!(
-                                "checkpoint root mismatch vs GetTreeState at {height}; replaying commitments"
-                            );
-                            return Ok(None);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "GetTreeState decode failed while authenticating checkpoint at {height} ({e}); replaying commitments"
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-            Err(e) if checkpoint_status_falls_back(e.as_ref()) => {
-                if first.block_hash.len() == 32
-                    && let Ok(blk) = client.get_block(height).await
-                    && blk.hash.len() == 32
-                    && blk.hash != first.block_hash
-                {
-                    tracing::warn!(
-                        "checkpoint block_hash mismatch vs GetBlock({height}); replaying commitments"
-                    );
-                    return Ok(None);
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "GetTreeState check failed for checkpoint at {height} ({}); replaying commitments",
-                    redact_sync_error(&e.to_string())
-                );
+        if first.block_hash.len() != 32 {
+            tracing::warn!(
+                "checkpoint at {height} has {}-byte block_hash (expected 32); replaying commitments",
+                first.block_hash.len()
+            );
+            return Ok(None);
+        }
+        // Authenticate the snapshot root and 32-byte block_hash against
+        // GetTreeState(height). GetBlock(height) could only confirm the hash, not
+        // the root, so a server without GetTreeState(height) gets a full replay.
+        let verified_hash = match client.get_tree_state(height).await {
+            Ok(ts) => authenticate_checkpoint_snapshot(height, &first.block_hash, snap_root, &ts),
+            Err(e) => Err(format!(
+                "GetTreeState check failed for checkpoint at {height} ({})",
+                redact_sync_error(&e.to_string())
+            )),
+        };
+        let verified_hash = match verified_hash {
+            Ok(h) => h,
+            Err(reason) => {
+                tracing::warn!("{reason}; replaying commitments");
                 return Ok(None);
             }
-        }
-        self.save_money_tree(&tree, height, true)?;
-        if anchor_tree_state_servable(height) && first.block_hash.len() == 32 {
-            let _ = self.db.record_synced_block_hash(height, &first.block_hash);
+        };
+        self.save_money_tree(&tree, height, true, &[])?;
+        if anchor_tree_state_servable(height) {
+            let _ = self.db.record_synced_block_hash(height, &verified_hash);
         }
         eprintln!(
             "Installed Money tree snapshot at height {height} (birthday {birthday}); \
@@ -1430,46 +1748,28 @@ impl SyncEngine {
         let mut start = 0u32;
 
         let mut appended = 0u64;
-        let mut marked = 0u32;
         let mut seen: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-        const CHUNK: u32 = 4096;
+        let mut prev_height: Option<u32> = None;
+        let mut leaf_positions = Vec::new();
+        let mut state = CommitmentApplyState {
+            tree: &mut tree,
+            owned_commitments: &owned_commitments,
+            seen: &mut seen,
+            prev_height: &mut prev_height,
+            leaf_positions: &mut leaf_positions,
+        };
+        let mut probe = ClientRebuildProbe {
+            client: &mut client,
+        };
         while start <= tip {
-            let end = start.saturating_add(CHUNK - 1).min(tip);
-            let (pad_start, pad_end) = require_padded_range(start, end, tip)?;
-            let mut stream = client.get_note_commitments(pad_start, pad_end).await?;
-            let mut by_h: std::collections::BTreeMap<u32, Vec<Vec<u8>>> =
-                std::collections::BTreeMap::new();
-            while let Some(nc_result) = stream.next().await {
-                let nc = nc_result?;
-                if !height_in_scan_window(nc.height, start, end) {
-                    continue;
-                }
-                by_h.entry(nc.height).or_default().extend(nc.coins);
-            }
-            for (_h, coins) in by_h {
-                for coin in coins {
-                    if coin.len() != 32 {
-                        continue;
-                    }
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&coin);
-                    let Some(node) = MerkleNode::from_bytes(arr) else {
-                        continue;
-                    };
-                    tree.append(node);
-                    appended += 1;
-                    seen.insert(arr);
-                    if owned_commitments.contains(&arr) {
-                        let pos = tree
-                            .mark()
-                            .ok_or_else(|| "merkle mark failed for owned coin".to_string())?;
-                        let pos_u64: u64 = pos.into();
-                        self.db.update_leaf_position(&arr, pos_u64 as u32)?;
-                        marked += 1;
-                    }
-                }
-            }
-            eprintln!("  merkle rebuild {end}/{tip} (appended {appended}, marked {marked})");
+            let end = start.saturating_add(MAX_BLOCKS_PER_REQUEST - 1).min(tip);
+            appended += self
+                .append_note_commitments_range(&mut probe, &mut state, None, start, end, tip)
+                .await?;
+            eprintln!(
+                "  merkle rebuild {end}/{tip} (appended {appended}, marked {})",
+                state.leaf_positions.len()
+            );
             start = end.saturating_add(1);
             if start == 0 {
                 break;
@@ -1493,69 +1793,37 @@ impl SyncEngine {
             }
         }
 
-        match client.get_tree_state(tip).await {
-            Ok(st) => {
-                let server_tree: MerkleTree =
-                    darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(st.tree_data))
-                        .map_err(|e| format!("Failed to decode LWD GetTreeState: {e}"))?;
-                let local_root = tree.root(0);
-                let server_root = server_tree.root(0);
-                eprintln!(
-                    "  merkle roots tip={tip} local={} lwd={} darkfid_hint=compare-last_coins_root",
-                    local_root
-                        .map(|r| hex::encode(r.to_bytes()))
-                        .unwrap_or_else(|| "-".into()),
-                    server_root
-                        .map(|r| hex::encode(r.to_bytes()))
-                        .unwrap_or_else(|| "-".into()),
-                );
-                if local_root != server_root {
-                    return Err(format!(
-                        "rebuilt Merkle root does not match LWD GetTreeState at tip {tip}"
-                    )
-                    .into());
-                }
-                // Match `drk`: checkpoint the tip so rewind/witness depth > 0 stay valid.
-                let _ = tree.checkpoint(tip as usize);
-            }
-            Err(e) => {
-                // Tip can advance during the rebuild; retry against current tip.
-                match client.get_chain_tip().await {
-                    Ok(now) if now.height == tip => {
-                        eprintln!(
-                            "  warning: could not verify against GetTreeState: {}",
-                            redact_sync_error(&e.to_string())
-                        );
-                    }
-                    Ok(now) => {
-                        eprintln!(
-                            "  warning: tip moved {tip} → {} during rebuild; skip GetTreeState check ({})",
-                            now.height,
-                            redact_sync_error(&e.to_string())
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "  warning: could not verify against GetTreeState: {}",
-                            redact_sync_error(&e.to_string())
-                        );
-                    }
-                }
-            }
-        }
+        let (extra_appended, verified_tip) = {
+            let mut probe = ClientRebuildProbe {
+                client: &mut client,
+            };
+            let mut state = CommitmentApplyState {
+                tree: &mut tree,
+                owned_commitments: &owned_commitments,
+                seen: &mut seen,
+                prev_height: &mut prev_height,
+                leaf_positions: &mut leaf_positions,
+            };
+            self.verify_and_finalize_rebuilt_tree(&mut probe, &mut state, tip)
+                .await?
+        };
+        appended += extra_appended;
+        let marked = leaf_positions.len() as u32;
 
-        self.save_money_tree(&tree, tip, true)?;
-
-        let now = client.get_chain_tip().await?.height;
-        if now > tip {
+        let now_tip = client.get_chain_tip().await?;
+        let now = now_tip.height;
+        if now > verified_tip {
             eprintln!(
-                "  catching up Merkle {}..={now} (blocks mined during rebuild)",
-                tip + 1
+                "  catching up Merkle {}..={now} (blocks mined after verification)",
+                verified_tip + 1
             );
-            self.apply_note_commitments(&mut client, tip + 1, now, now, true)
+            let mut probe = ClientRebuildProbe {
+                client: &mut client,
+            };
+            self.apply_note_commitments(&mut probe, verified_tip + 1, now, &now_tip)
                 .await?;
         }
-        let final_tip = now.max(tip);
+        let final_tip = now.max(verified_tip);
         match self.db.recompute_owned_nullifiers() {
             Ok(n) => eprintln!("  recomputed nullifiers for {n} unspent notes"),
             Err(e) => eprintln!("  warning: recompute nullifiers failed: {e}"),
@@ -1691,7 +1959,7 @@ impl SyncEngine {
         while let Some(body) = stream.next().await {
             bodies.push(body?);
         }
-        Ok(compact_blocks_from_output_bodies(bodies)
+        Ok(compact_blocks_from_output_bodies(bodies)?
             .into_iter()
             .filter(|block| {
                 block.txs.iter().any(|tx| {
@@ -1736,7 +2004,10 @@ impl SyncEngine {
             }
         }
         for code in [MONEY_FUNC_AUTH_TOKEN_MINT, MONEY_FUNC_AUTH_TOKEN_FREEZE] {
-            let Ok(mut stream) = client.get_compact_outputs_by_func(start, end, code).await else {
+            let Some(mut stream) = classify_optional_func_stream(
+                client.get_compact_outputs_by_func(start, end, code).await,
+            )?
+            else {
                 continue;
             };
             while let Some(body) = stream.next().await {
@@ -2083,7 +2354,7 @@ impl SyncEngine {
         while let Some(body) = stream.next().await {
             bodies.push(body?);
         }
-        Ok(compact_blocks_from_output_bodies(bodies))
+        compact_blocks_from_output_bodies(bodies).map_err(Into::into)
     }
 
     /// Digest from the server's detection-key pool. The handle is kept in the
@@ -2154,5 +2425,276 @@ impl SyncEngine {
             }
             other => other,
         }
+    }
+
+    /// Verify a freshly rebuilt Merkle tree against `GetTreeState` before
+    /// persisting `merkle_from_genesis = true`.
+    ///
+    /// Fails closed if `GetTreeState(tip)` fails while the chain tip stayed at
+    /// `tip`, if `GetChainTip` fails, or if the tip regressed. If the tip
+    /// advanced during rebuild, catches up the missing heights in-memory and
+    /// verifies `GetTreeState(now)` before saving `merkle_from_genesis = true`.
+    pub(super) async fn verify_and_finalize_rebuilt_tree(
+        &self,
+        probe: &mut impl RebuildProbe,
+        state: &mut CommitmentApplyState<'_>,
+        initial_tip: u32,
+    ) -> Result<(u64, u32), Box<dyn std::error::Error>> {
+        const MAX_CATCHUP_RETRIES: usize = 3;
+        let mut current_tip = initial_tip;
+        let mut extra_appended = 0u64;
+
+        for attempt in 0..=MAX_CATCHUP_RETRIES {
+            match probe.get_tree_state(current_tip).await {
+                Ok(st) => {
+                    verify_rebuilt_tree_state(state.tree, current_tip, &st)?;
+                    // Match `drk`: checkpoint the tip so rewind/witness depth > 0 stay valid.
+                    let _ = state.tree.checkpoint(current_tip as usize);
+                    self.save_money_tree(state.tree, current_tip, true, state.leaf_positions)?;
+                    return Ok((extra_appended, current_tip));
+                }
+                Err(ts_err) => {
+                    let now = probe.get_chain_tip_height().await.map_err(|tip_err| {
+                        format!(
+                            "GetTreeState({current_tip}) failed ({}) and GetChainTip failed ({})",
+                            redact_sync_error(&ts_err.to_string()),
+                            redact_sync_error(&tip_err.to_string())
+                        )
+                    })?;
+                    if now == current_tip {
+                        return Err(format!(
+                            "GetTreeState({current_tip}) failed while tip remained at {current_tip}: {}",
+                            redact_sync_error(&ts_err.to_string())
+                        )
+                        .into());
+                    }
+                    if now < current_tip {
+                        return Err(format!(
+                            "chain tip regressed from {current_tip} to {now} during Merkle rebuild"
+                        )
+                        .into());
+                    }
+                    if attempt == MAX_CATCHUP_RETRIES {
+                        return Err(format!(
+                            "tip kept advancing ({current_tip} -> {now}) during Merkle rebuild; \
+                             could not verify GetTreeState before saving merkle_from_genesis"
+                        )
+                        .into());
+                    }
+                    eprintln!(
+                        "  tip moved {current_tip} -> {now} during rebuild; \
+                         catching up before GetTreeState verification..."
+                    );
+                    let mut chunk_start = current_tip.saturating_add(1);
+                    while chunk_start <= now {
+                        let chunk_end = chunk_start
+                            .saturating_add(MAX_BLOCKS_PER_REQUEST - 1)
+                            .min(now);
+                        extra_appended += self
+                            .append_note_commitments_range(
+                                probe,
+                                state,
+                                None,
+                                chunk_start,
+                                chunk_end,
+                                now,
+                            )
+                            .await?;
+                        chunk_start = chunk_end.saturating_add(1);
+                        if chunk_start == 0 {
+                            break;
+                        }
+                    }
+                    current_tip = now;
+                }
+            }
+        }
+        unreachable!("loop terminates on attempt == MAX_CATCHUP_RETRIES")
+    }
+}
+
+/// Root of a replayed Money tree at a snapshot height.
+///
+/// lightwalletd serves `GetTreeState` at the tip and at every snapshot boundary,
+/// so the root recorded at a boundary can still be checked once the replay is
+/// past it. The boundary is the same for every wallet in that bucket.
+pub(super) struct SnapshotRoot {
+    height: u32,
+    root: Option<MerkleNode>,
+}
+
+impl SnapshotRoot {
+    /// The highest snapshot height in `[start, end]`.
+    fn within(start: u32, end: u32) -> Option<Self> {
+        let height = end - end % snapshot_interval();
+        (height >= start).then_some(Self { height, root: None })
+    }
+
+    /// Keep the root of `tree` the first time the replay reaches the boundary.
+    fn record(&mut self, tree: &MerkleTree) {
+        if self.root.is_none() {
+            self.root = tree.root(0);
+        }
+    }
+}
+
+/// Mutable cursor shared across `GetNoteCommitments` validation and marking.
+pub(super) struct CommitmentApplyState<'a> {
+    pub tree: &'a mut MerkleTree,
+    pub owned_commitments: &'a std::collections::HashSet<[u8; 32]>,
+    pub seen: &'a mut std::collections::HashSet<[u8; 32]>,
+    pub prev_height: &'a mut Option<u32>,
+    /// `(commitment, leaf position)` of every owned coin appended so far.
+    pub leaf_positions: &'a mut Vec<([u8; 32], u32)>,
+}
+
+/// Checked conversion of a `BridgeTree` leaf position (`u64`) to `u32`.
+pub(super) fn leaf_position_to_u32(pos_u64: u64) -> Result<u32, String> {
+    u32::try_from(pos_u64).map_err(|_| format!("Merkle leaf position {pos_u64} exceeds u32::MAX"))
+}
+
+/// Authenticate a checkpoint snapshot's 32-byte `block_hash` and Merkle root.
+///
+/// Fails closed if `snap_block_hash` is not 32 bytes, or if `GetTreeState(height)`
+/// omits or mismatches the 32-byte `block_hash`, height, or root.
+pub(super) fn authenticate_checkpoint_snapshot(
+    height: u32,
+    snap_block_hash: &[u8],
+    snap_root: MerkleNode,
+    ts: &crate::client::proto::TreeState,
+) -> Result<[u8; 32], String> {
+    let expected_hash: [u8; 32] = snap_block_hash.try_into().map_err(|_| {
+        format!(
+            "checkpoint at {height} has {}-byte block_hash (expected 32)",
+            snap_block_hash.len()
+        )
+    })?;
+    if ts.height != height {
+        return Err(format!(
+            "GetTreeState({height}) returned height {}",
+            ts.height
+        ));
+    }
+    if ts.block_hash.len() != 32 {
+        return Err(format!(
+            "GetTreeState({height}) has {}-byte block_hash (expected 32)",
+            ts.block_hash.len()
+        ));
+    }
+    if ts.block_hash.as_slice() != expected_hash.as_slice() {
+        return Err(format!(
+            "checkpoint block_hash mismatch vs GetTreeState at {height}"
+        ));
+    }
+    let expected_tree: MerkleTree = darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(
+        &ts.tree_data,
+    ))
+    .map_err(|e| {
+        format!("GetTreeState decode failed while authenticating checkpoint at {height}: {e}")
+    })?;
+    if expected_tree.root(0) != Some(snap_root) {
+        return Err(format!(
+            "checkpoint root mismatch vs GetTreeState at {height}"
+        ));
+    }
+    Ok(expected_hash)
+}
+
+/// RPC abstraction for [`SyncEngine::verify_and_finalize_rebuilt_tree`].
+pub(super) trait RebuildProbe {
+    async fn get_tree_state(
+        &mut self,
+        height: u32,
+    ) -> Result<crate::client::proto::TreeState, Box<dyn std::error::Error>>;
+    async fn get_chain_tip_height(&mut self) -> Result<u32, Box<dyn std::error::Error>>;
+    async fn fetch_commitments_window(
+        &mut self,
+        pad_start: u32,
+        pad_end: u32,
+    ) -> Result<Vec<crate::client::proto::NoteCommitmentUpdate>, Box<dyn std::error::Error>>;
+}
+
+struct ClientRebuildProbe<'a> {
+    client: &'a mut LightwalletClient,
+}
+
+impl RebuildProbe for ClientRebuildProbe<'_> {
+    async fn get_tree_state(
+        &mut self,
+        height: u32,
+    ) -> Result<crate::client::proto::TreeState, Box<dyn std::error::Error>> {
+        self.client.get_tree_state(height).await
+    }
+
+    async fn get_chain_tip_height(&mut self) -> Result<u32, Box<dyn std::error::Error>> {
+        Ok(self.client.get_chain_tip().await?.height)
+    }
+
+    async fn fetch_commitments_window(
+        &mut self,
+        pad_start: u32,
+        pad_end: u32,
+    ) -> Result<Vec<crate::client::proto::NoteCommitmentUpdate>, Box<dyn std::error::Error>> {
+        let mut stream = self.client.get_note_commitments(pad_start, pad_end).await?;
+        let mut out = Vec::new();
+        while let Some(nc) = stream.next().await {
+            out.push(nc?);
+        }
+        Ok(out)
+    }
+}
+
+/// Money tree root in a `GetTreeState(expected_height)` answer.
+fn tree_state_root(
+    expected_height: u32,
+    st: &crate::client::proto::TreeState,
+) -> Result<Option<MerkleNode>, String> {
+    if st.height != expected_height {
+        return Err(format!(
+            "LWD GetTreeState({expected_height}) returned height {}",
+            st.height
+        ));
+    }
+    let server_tree: MerkleTree =
+        darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&st.tree_data))
+            .map_err(|e| format!("Failed to decode LWD GetTreeState: {e}"))?;
+    Ok(server_tree.root(0))
+}
+
+/// Verify a locally rebuilt Merkle tree against `GetTreeState(expected_height)`.
+fn verify_rebuilt_tree_state(
+    tree: &MerkleTree,
+    expected_height: u32,
+    st: &crate::client::proto::TreeState,
+) -> Result<(), String> {
+    let server_root = tree_state_root(expected_height, st)?;
+    let local_root = tree.root(0);
+    eprintln!(
+        "  merkle roots tip={expected_height} local={} lwd={} darkfid_hint=compare-last_coins_root",
+        local_root
+            .map(|r| hex::encode(r.to_bytes()))
+            .unwrap_or_else(|| "-".into()),
+        server_root
+            .map(|r| hex::encode(r.to_bytes()))
+            .unwrap_or_else(|| "-".into()),
+    );
+    if local_root.is_none() || local_root != server_root {
+        return Err(format!(
+            "rebuilt Merkle root does not match LWD GetTreeState at tip {expected_height}"
+        ));
+    }
+    Ok(())
+}
+
+/// Optional `GetCompactOutputsByFunc` contract-event stream classification:
+/// ignore only `tonic::Code::Unimplemented` (older servers), and propagate all
+/// other transport/RPC errors.
+pub(super) fn classify_optional_func_stream<T>(
+    res: Result<T, Box<dyn std::error::Error>>,
+) -> Result<Option<T>, Box<dyn std::error::Error>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if grpc_code_is(e.as_ref(), tonic::Code::Unimplemented) => Ok(None),
+        Err(e) => Err(e),
     }
 }

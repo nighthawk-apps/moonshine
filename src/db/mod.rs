@@ -42,6 +42,23 @@ impl Drop for WalletDb {
     }
 }
 
+#[cfg(test)]
+impl WalletDb {
+    pub(crate) fn exec_sql_for_test(&self, sql: &str) -> SqlResult<()> {
+        self.conn.execute_batch(sql)
+    }
+
+    pub(crate) fn leaf_position_for_test(&self, tx_hash: &str) -> Option<u32> {
+        self.conn
+            .query_row(
+                "SELECT leaf_position FROM notes WHERE tx_hash = ?1",
+                [tx_hash],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
 /// `(height, tx_hash, kind, bulla)` from `dao_calls`.
 pub type DaoCallRow = (u32, Vec<u8>, u32, Vec<u8>);
 /// `(height, tx_hash, kind, bulla, payload)` from `dao_calls`.

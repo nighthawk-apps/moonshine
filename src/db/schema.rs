@@ -369,13 +369,6 @@ impl WalletDb {
         Ok(())
     }
 
-    pub fn update_leaf_position(&self, commitment: &[u8], leaf_position: u32) -> SqlResult<usize> {
-        self.conn.execute(
-            "UPDATE notes SET leaf_position = ?1 WHERE commitment = ?2 AND spent = 0",
-            params![leaf_position, commitment],
-        )
-    }
-
     /// Return all 32-byte commitment blobs for unspent owned notes.
     /// Unlike `list_unspent_full`, this does NOT require `leaf_position` to be set,
     /// which is important during sync when notes are discovered before tree positions

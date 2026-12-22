@@ -251,7 +251,7 @@ pub async fn run_token(
             let (builder, tid) =
                 token::build_mint_builder(&w.db, &tok, atomic, recipient_pk, hook, ud, &zkas)
                     .await?;
-            broadcast_builder(
+            let sent = broadcast_builder(
                 w,
                 config,
                 builder,
@@ -266,6 +266,7 @@ pub async fn run_token(
             )
             .await?;
             println!("Minted token id: {tid}");
+            sent.finish()?;
         }
         TokenSubcommand::Freeze { token: tok, fee } => {
             tx_status::begin("burn", "build");
@@ -279,7 +280,7 @@ pub async fn run_token(
                     .await?,
             );
             let (builder, tid) = token::build_freeze_builder(&w.db, &tok, &zkas).await?;
-            broadcast_builder(
+            let sent = broadcast_builder(
                 w,
                 config,
                 builder,
@@ -307,6 +308,7 @@ pub async fn run_token(
                 "freeze-marked-locally",
                 "",
             );
+            sent.finish()?;
         }
     }
     Ok(())
@@ -572,7 +574,7 @@ pub async fn run_dao(
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
                     .await?,
             );
-            let tx_hash = broadcast_builder(
+            let sent = broadcast_builder(
                 w,
                 config,
                 builder,
@@ -587,9 +589,10 @@ pub async fn run_dao(
             )
             .await?;
             if let Some(toml) = w.db.get_dao_toml(&name)? {
-                w.db.upsert_dao_record(&name, &toml, Some(&bulla), Some(&tx_hash))?;
+                w.db.upsert_dao_record(&name, &toml, Some(&bulla), Some(&sent.tx_hash))?;
             }
             println!("DAO bulla: {bulla}");
+            sent.finish()?;
         }
         DaoSubcommand::Propose {
             name,
@@ -612,46 +615,44 @@ pub async fn run_dao(
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::DAO_CONTRACT_ID.to_string())
                     .await?,
             );
-            let (builder, prop_bulla, dao_bulla, prop_bytes, coin_attrs_bytes) =
-                dao_ops::build_propose_builder(
-                    &w.db,
-                    &mut client,
-                    &name,
-                    recipient_pk,
-                    atomic,
-                    token_id,
-                    duration_blockwindows,
-                    &dao_zkas,
-                )
-                .await?;
+            let (builder, bulla, dao_bulla, proposal, coin_attrs) = dao_ops::build_propose_builder(
+                &w.db,
+                &mut client,
+                &name,
+                recipient_pk,
+                atomic,
+                token_id,
+                duration_blockwindows,
+                &dao_zkas,
+            )
+            .await?;
             let money_zkas = zkas_pairs(
                 client
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
                     .await?,
             );
-            let tx_hash = broadcast_builder(
+            let draft = ProposalDraft {
+                bulla,
+                dao_bulla,
+                proposal,
+                coin_attrs,
+            };
+            let token = token_id.to_string();
+            let detail = format!("dao={name}");
+            let broadcast = broadcast_builder(
                 w,
                 config,
                 builder,
                 fee,
                 &money_zkas,
                 "dao-propose",
-                &token_id.to_string(),
+                &token,
                 atomic,
-                &format!("dao={name}"),
+                &detail,
                 None,
                 &[],
-            )
-            .await?;
-            w.db.upsert_dao_proposal(
-                &prop_bulla,
-                &dao_bulla,
-                &prop_bytes,
-                Some(&coin_attrs_bytes),
-                None,
-                Some(&tx_hash),
-            )?;
-            println!("Proposal bulla: {prop_bulla}");
+            );
+            broadcast_proposal(&w.db, &draft, broadcast).await?;
         }
         DaoSubcommand::Vote {
             name,
@@ -700,7 +701,8 @@ pub async fn run_dao(
                 None,
                 &[],
             )
-            .await?;
+            .await?
+            .finish()?;
         }
         DaoSubcommand::Exec {
             name,
@@ -733,7 +735,7 @@ pub async fn run_dao(
                 &money_zkas,
             )
             .await?;
-            let tx_hash = broadcast_builder(
+            let sent = broadcast_builder(
                 w,
                 config,
                 builder,
@@ -747,8 +749,9 @@ pub async fn run_dao(
                 &spent_treasury_nfs,
             )
             .await?;
-            w.db.set_dao_proposal_executed(proposal_bulla.trim(), None, Some(&tx_hash))?;
+            w.db.set_dao_proposal_executed(proposal_bulla.trim(), None, Some(&sent.tx_hash))?;
             println!("Executed DAO proposal: {proposal_bulla}");
+            sent.finish()?;
         }
     }
     Ok(())
@@ -839,7 +842,8 @@ pub async fn run_contract(
                 None,
                 &[],
             )
-            .await?;
+            .await?
+            .finish()?;
         }
         ContractSubcommand::Lock { deploy_auth, fee } => {
             tx_status::begin("contract-lock", "build");
@@ -853,7 +857,7 @@ pub async fn run_contract(
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
                     .await?,
             );
-            broadcast_builder(
+            let sent = broadcast_builder(
                 w,
                 config,
                 builder,
@@ -869,12 +873,13 @@ pub async fn run_contract(
             .await?;
             w.db.set_deploy_locked(&deploy_auth, None)?;
             println!("Marked {deploy_auth} locked in wallet (confirm on-chain with sync).");
+            sent.finish()?;
         }
     }
     Ok(())
 }
 
-fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> {
+pub(crate) fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> {
     let mut secrets = Vec::new();
     for raw in w.db.get_all_secrets()? {
         if raw.len() >= 32 {
@@ -894,7 +899,7 @@ fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> 
     Ok(secrets)
 }
 
-async fn visible_money_output_notes(
+pub(crate) async fn visible_money_output_notes(
     tx: &darkfi::tx::Transaction,
 ) -> Result<Vec<(u32, darkfi_sdk::crypto::note::AeadEncryptedNote)>, Box<dyn Error>> {
     use darkfi_money_contract::{
@@ -946,6 +951,99 @@ async fn visible_money_output_notes(
     Ok(out)
 }
 
+/// A transaction lightwalletd accepted.
+#[must_use = "save local state, then call `finish` to report a rejected clue"]
+struct Broadcast {
+    tx_hash: String,
+    /// Set when lightwalletd took the transaction but refused a UnifOMR clue.
+    clue_warning: Option<String>,
+}
+
+impl Broadcast {
+    /// Report a rejected clue. Call this last: the transaction is on its way, so
+    /// everything the wallet must remember about it has to be saved first.
+    fn finish(self) -> Result<(), Box<dyn Error>> {
+        match self.clue_warning {
+            Some(warning) => Err(format!("{warning} TX hash: {}", self.tx_hash).into()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// History fields for one broadcast transaction.
+struct BroadcastRecord<'a> {
+    tx_hash: &'a str,
+    kind: &'a str,
+    token: &'a str,
+    amount: u64,
+}
+
+/// Reserve the spent inputs and add the history row for a transaction darkfid
+/// accepted, so neither a rejected clue nor a slow mempool poll lets a retry
+/// double-spend the same coins.
+fn record_accepted(
+    db: &crate::db::WalletDb,
+    record: &BroadcastRecord<'_>,
+    spent_nullifiers: &[&[u8]],
+    reserved_at: u32,
+    clue_check: Result<(), String>,
+) -> Broadcast {
+    for nf in spent_nullifiers.iter().filter(|nf| !nf.is_empty()) {
+        let _ = db.reserve_note(nf, reserved_at);
+    }
+    let _ = db.insert_typed(
+        record.tx_hash,
+        0,
+        "outgoing",
+        record.kind,
+        record.amount as i64,
+        record.token,
+        None,
+        None,
+    );
+    Broadcast {
+        tx_hash: record.tx_hash.to_string(),
+        clue_warning: clue_check.err(),
+    }
+}
+
+/// A DAO proposal this wallet built and is about to broadcast.
+struct ProposalDraft {
+    bulla: String,
+    dao_bulla: String,
+    proposal: Vec<u8>,
+    /// Holds the random coin blind. It is not on chain, and `dao exec` cannot
+    /// run without it.
+    coin_attrs: Vec<u8>,
+}
+
+/// Save `draft`, broadcast it, then record its transaction hash.
+///
+/// The draft is saved first because no later step is certain to run: once the
+/// transaction is sent, a rejected clue or a failed mempool poll must not cost
+/// the wallet the only copy of the coin blind.
+async fn broadcast_proposal(
+    db: &crate::db::WalletDb,
+    draft: &ProposalDraft,
+    broadcast: impl Future<Output = Result<Broadcast, Box<dyn Error>>>,
+) -> Result<(), Box<dyn Error>> {
+    let save = |tx_hash: Option<&str>| {
+        db.upsert_dao_proposal(
+            &draft.bulla,
+            &draft.dao_bulla,
+            &draft.proposal,
+            Some(&draft.coin_attrs),
+            None,
+            tx_hash,
+        )
+    };
+    save(None)?;
+    println!("Proposal bulla: {}", draft.bulla);
+    let sent = broadcast.await?;
+    save(Some(&sent.tx_hash))?;
+    sent.finish()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn broadcast_builder(
     w: &Wallet,
@@ -959,7 +1057,7 @@ async fn broadcast_builder(
     detail: &str,
     recipient_pk: Option<PublicKey>,
     extra_spent_nullifiers: &[Vec<u8>],
-) -> Result<String, Box<dyn Error>> {
+) -> Result<Broadcast, Box<dyn Error>> {
     tx_status::phase("sign");
     let wallet_secrets = collect_wallet_secrets(w)?;
     let (tx, nf) = if fee == 0 {
@@ -1081,32 +1179,31 @@ async fn broadcast_builder(
     };
 
     let resp = client
-        .send_transaction(raw, primary_clue, Vec::new(), extra_clues, payment_index)
+        .send_transaction(
+            raw,
+            primary_clue.clone(),
+            Vec::new(),
+            extra_clues.clone(),
+            payment_index,
+        )
         .await?;
-    if !resp.error.is_empty() && resp.error != "0" {
-        return Err(format!("SendTransaction error: {}", resp.error).into());
+    if let Err(rpc_err) = crate::client::check_send_response_error(&resp) {
+        return Err(format!("SendTransaction error: {rpc_err}").into());
     }
-    // darkfid accepted the tx; reserve inputs and record history immediately so a
-    // slow mempool poll never lets a retry double-spend the same coins.
     let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
-    let reserved_at = w.db.reservation_height(chain_tip);
-    if !nf.is_empty() {
-        let _ = w.db.reserve_note(&nf, reserved_at);
-    }
-    for extra_nf in extra_spent_nullifiers {
-        if !extra_nf.is_empty() {
-            let _ = w.db.reserve_note(extra_nf, reserved_at);
-        }
-    }
-    let _ = w.db.insert_typed(
-        &tx_hash,
-        0,
-        "outgoing",
-        kind,
-        amount as i64,
-        token,
-        None,
-        None,
+    let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
+    spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
+    let sent = record_accepted(
+        &w.db,
+        &BroadcastRecord {
+            tx_hash: &tx_hash,
+            kind,
+            token,
+            amount,
+        },
+        &spent,
+        w.db.reservation_height(chain_tip),
+        crate::client::check_send_clue_accepted(&resp, &primary_clue, &extra_clues),
     );
     let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
         resp.tx_hash
@@ -1141,7 +1238,7 @@ async fn broadcast_builder(
     );
     println!("Explorer: {}/tx/{tx_hash}", config.explorer_base_url());
     println!("Last tx hex: {}", last_tx_path.display());
-    Ok(tx_hash)
+    Ok(sent)
 }
 
 fn export_secret_dao_toml(
@@ -1289,6 +1386,57 @@ mod tests {
         assert_eq!(secrets.len(), 2);
         assert_eq!(secrets[0].inner().to_repr(), kp1.secret.inner().to_repr());
         assert_eq!(secrets[1].inner().to_repr(), kp2.secret.inner().to_repr());
+    }
+
+    /// A lightwalletd built without `unifomr` accepts the transaction and
+    /// rejects every clue. The proposal's coin blind must survive that.
+    #[tokio::test]
+    async fn a_rejected_clue_or_failed_poll_keeps_the_dao_proposal_blind() {
+        let db = WalletDb::in_memory().unwrap();
+        let draft = |bulla: &str| ProposalDraft {
+            bulla: bulla.into(),
+            dao_bulla: "dao".into(),
+            proposal: vec![1, 2, 3],
+            coin_attrs: vec![0xB1; 32],
+        };
+        let accepted_without_clue = crate::client::proto::SendResponse {
+            clue_accepted: false,
+            ..Default::default()
+        };
+
+        let rejected = draft("rejected-clue");
+        let err = broadcast_proposal(&db, &rejected, async {
+            Ok(record_accepted(
+                &db,
+                &BroadcastRecord {
+                    tx_hash: "txhash1",
+                    kind: "dao-propose",
+                    token: "DRK",
+                    amount: 5,
+                },
+                &[],
+                10,
+                crate::client::check_send_clue_accepted(&accepted_without_clue, &[0xAA], &[]),
+            ))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("clue_accepted=false"), "{err}");
+        assert!(err.contains("txhash1"), "the hash must be reported: {err}");
+        let row = db.get_dao_proposal("rejected-clue").unwrap().unwrap();
+        assert_eq!(row.3.as_deref(), Some([0xB1u8; 32].as_slice()));
+        assert_eq!(row.5.as_deref(), Some("txhash1"));
+        assert!(db.get_transaction("txhash1").unwrap().is_some());
+
+        // The mempool poll fails after the transaction was sent.
+        let unconfirmed = draft("unconfirmed");
+        broadcast_proposal(&db, &unconfirmed, async { Err("not in mempool".into()) })
+            .await
+            .unwrap_err();
+        let row = db.get_dao_proposal("unconfirmed").unwrap().unwrap();
+        assert_eq!(row.3.as_deref(), Some([0xB1u8; 32].as_slice()));
+        assert_eq!(row.5, None);
     }
 
     #[tokio::test]

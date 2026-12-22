@@ -2,22 +2,66 @@ use super::*;
 
 pub(super) fn compact_blocks_from_output_bodies(
     bodies: Vec<crate::client::proto::CompactOutputBody>,
-) -> Vec<crate::client::proto::CompactBlock> {
-    use std::collections::BTreeMap;
+) -> Result<Vec<crate::client::proto::CompactBlock>, String> {
+    use std::collections::{BTreeMap, HashSet};
     struct HeightAcc {
         hash: Vec<u8>,
         prev_hash: Vec<u8>,
         txs: BTreeMap<Vec<u8>, Vec<crate::client::proto::CompactOutput>>,
     }
     let mut by_height: BTreeMap<u32, HeightAcc> = BTreeMap::new();
+    let mut seen_outputs: HashSet<(u32, Vec<u8>, Vec<u8>)> = HashSet::new();
     for body in bodies {
-        let entry = by_height.entry(body.height).or_insert_with(|| HeightAcc {
-            hash: body.hash.clone(),
-            prev_hash: body.prev_hash.clone(),
-            txs: BTreeMap::new(),
-        });
-        entry.txs.entry(body.tx_hash.clone()).or_default().push(
-            crate::client::proto::CompactOutput {
+        if !body.hash.is_empty() && body.hash.len() != 32 {
+            return Err(format!(
+                "CompactOutputBody at height {} has {}-byte block hash (expected 32)",
+                body.height,
+                body.hash.len()
+            ));
+        }
+        if !body.prev_hash.is_empty() && body.prev_hash.len() != 32 {
+            return Err(format!(
+                "CompactOutputBody at height {} has {}-byte prev_hash (expected 32)",
+                body.height,
+                body.prev_hash.len()
+            ));
+        }
+        if !seen_outputs.insert((body.height, body.tx_hash.clone(), body.coin.clone())) {
+            return Err(format!(
+                "CompactOutputBody repeated (height={}, tx_hash={}, coin={})",
+                body.height,
+                hex::encode(&body.tx_hash),
+                hex::encode(&body.coin)
+            ));
+        }
+        let entry = match by_height.entry(body.height) {
+            std::collections::btree_map::Entry::Vacant(v) => v.insert(HeightAcc {
+                hash: body.hash,
+                prev_hash: body.prev_hash,
+                txs: BTreeMap::new(),
+            }),
+            std::collections::btree_map::Entry::Occupied(o) => {
+                let acc = o.into_mut();
+                if acc.hash != body.hash {
+                    return Err(format!(
+                        "CompactOutputBody entries disagree on block hash at height {}",
+                        body.height
+                    ));
+                }
+                if acc.prev_hash != body.prev_hash {
+                    return Err(format!(
+                        "CompactOutputBody entries disagree on prev_hash at height {}",
+                        body.height
+                    ));
+                }
+                acc
+            }
+        };
+        entry
+            .txs
+            .entry(body.tx_hash)
+            .or_default()
+            .push(crate::client::proto::CompactOutput {
                 coin: body.coin,
                 encrypted_note: body.encrypted_note,
                 value_commit: Vec::new(),
@@ -25,10 +69,9 @@ pub(super) fn compact_blocks_from_output_bodies(
                 omr_clue: body.omr_clue,
                 omr_metadata_enc: body.omr_metadata_enc,
                 func_code: body.func_code,
-            },
-        );
+            });
     }
-    by_height
+    Ok(by_height
         .into_iter()
         .map(|(height, acc)| crate::client::proto::CompactBlock {
             height,
@@ -46,7 +89,7 @@ pub(super) fn compact_blocks_from_output_bodies(
                 })
                 .collect(),
         })
-        .collect()
+        .collect())
 }
 
 /// Jittered sleep for anti-fingerprinting.

@@ -292,11 +292,11 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         })?;
 
     let network_byte = wallet::Wallet::network_byte(&config.network);
-    let omr_clue = if no_omr || !config.experimental_unifomr {
+    let recipient_clue_pk = if no_omr || !config.experimental_unifomr {
         if config.experimental_unifomr {
             println!("Sending without UnifOMR clue (recipient must trial-decrypt).");
         }
-        Vec::new()
+        None
     } else {
         // UnifOMR: look the recipient up by directory bucket (the server
         // learns only the bucket) and accept only a key the recipient signed
@@ -307,23 +307,25 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         )
         .with_tor(config.use_tor);
         match lookup.lookup_clue_key(&recipient_pk).await {
-            Ok(Some(entry)) => match verified_unifomr_clue(network_byte, &recipient_pk, &entry) {
-                Ok(clue) => clue,
-                Err(e) => {
-                    return Err(format!(
-                        "UnifOMR clue key rejected ({e}). \
-                         Use `tx send --no-omr`; the recipient receives \
-                         it through trial decryption."
-                    )
-                    .into());
+            Ok(Some(entry)) => {
+                match verified_unifomr_clue_pk(network_byte, &recipient_pk, &entry) {
+                    Ok(pk) => Some(pk),
+                    Err(e) => {
+                        return Err(format!(
+                            "UnifOMR clue key rejected ({e}). \
+                             Use `tx send --no-omr`; the recipient receives \
+                             it through trial decryption."
+                        )
+                        .into());
+                    }
                 }
-            },
+            }
             Ok(None) => {
                 println!(
                     "Recipient has no UnifOMR clue key on this server; sending without a clue \
                      (they receive it through trial decryption)."
                 );
-                Vec::new()
+                None
             }
             Err(e) => {
                 return Err(format!(
@@ -367,7 +369,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             m.chars().take(32).collect::<String>()
         );
     }
-    if omr_clue.is_empty() {
+    if recipient_clue_pk.is_none() {
         println!("║  OMR:     none (trial-decrypt receive)        ║");
     } else {
         println!("║  OMR:     UnifOMR (0x05) ✓                    ║");
@@ -540,6 +542,21 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         "",
     );
 
+    // Change, fee, and any split recipient outputs each get a fresh clue ciphertext.
+    // `--no-omr` and a wallet that is not on UnifOMR attach nothing.
+    let (payment_index, omr_clue, extra_omr_clues) = if config.experimental_unifomr && !no_omr {
+        let own_pk = w.own_clue_public_key(&config.network).ok();
+        build_omr_clues(
+            recipient_clue_pk.as_ref(),
+            own_pk.as_ref(),
+            &built.self_output_indices,
+            built.total_outputs,
+        )
+    } else {
+        (0, Vec::new(), Vec::new())
+    };
+    let has_omr_clues = !omr_clue.is_empty() || !extra_omr_clues.is_empty();
+
     if omr_clue.is_empty() {
         println!("(No OMR clue — recipient will trial-decrypt)");
     } else {
@@ -577,42 +594,26 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             config.tls_pin_sha256.clone(),
         )
         .with_tor(config.use_tor);
-        let payment_index =
-            payment_index_from_self(&built.self_output_indices, built.total_outputs);
-        // Change and fee stay discoverable by this wallet's own clue even when
-        // the recipient has no directory entry (`omr_clue` empty). `--no-omr`
-        // and a wallet that is not on UnifOMR attach nothing.
-        let extra_omr_clues = if config.experimental_unifomr && !no_omr {
-            self_change_clues(
-                &config.network,
-                &w,
-                payment_index,
-                &built.self_output_indices,
-            )
-        } else {
-            Vec::new()
-        };
         match broadcast_client
             .send_transaction(
                 tx_data.clone(),
                 omr_clue.clone(),
                 omr_metadata_enc,
-                extra_omr_clues,
+                extra_omr_clues.clone(),
                 payment_index,
             )
             .await
         {
             Ok(resp) => {
-                if !resp.error.is_empty() && resp.error != "0" {
+                if let Err(rpc_err) = client::check_send_response_error(&resp) {
                     eprintln!("TX hex written to {}", last_tx_path.display());
-                    let hint_note = if !omr_clue.is_empty() {
+                    let hint_note = if has_omr_clues {
                         " Refusing manual/darkfid fallback so the UnifOMR clue hint stays live."
                     } else {
                         ""
                     };
                     return Err(format!(
-                        "lightwalletd SendTransaction error: {}.{hint_note}",
-                        resp.error
+                        "lightwalletd SendTransaction error: {rpc_err}.{hint_note}"
                     )
                     .into());
                 }
@@ -654,13 +655,11 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                 ) {
                     eprintln!("Warning: failed to record transaction locally: {}", e);
                 }
-                if !omr_clue.is_empty() && !resp.clue_accepted {
+                if let Err(clue_err) =
+                    client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
+                {
                     eprintln!("TX hex written to {}", last_tx_path.display());
-                    return Err(
-                        "lightwalletd accepted the tx but rejected the UnifOMR clue \
-                         (clue_accepted=false). Refusing to treat this as success."
-                            .into(),
-                    );
+                    return Err(clue_err.into());
                 }
                 let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
                     resp.tx_hash
@@ -701,7 +700,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             }
             Err(e) => {
                 eprintln!("TX hex written to {}", last_tx_path.display());
-                let hint_note = if !omr_clue.is_empty() {
+                let hint_note = if has_omr_clues {
                     " UnifOMR requires SendTransaction so the clue hint is stored (24h TTL)."
                 } else {
                     ""
@@ -721,38 +720,81 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     Ok(())
 }
 
-/// Compact index of the payment. Own change and fee indexes are `self_indexes`
-/// across `total_outputs` non-tx-local outputs. Returns the first non-self output
-/// index when present (external send), or `0` when all outputs belong to self.
-fn payment_index_from_self(self_indexes: &[u32], total_outputs: u32) -> u32 {
+/// Compact indices of all non-self payment outputs across `total_outputs`
+/// non-tx-local outputs. Empty when every output belongs to self.
+pub(crate) fn payment_indices_from_self(self_indexes: &[u32], total_outputs: u32) -> Vec<u32> {
     (0..total_outputs)
-        .find(|idx| !self_indexes.contains(idx))
-        .unwrap_or(0)
+        .filter(|idx| !self_indexes.contains(idx))
+        .collect()
 }
 
-/// Clues for the sender's own change and fee outputs. The payment output
-/// keeps the recipient's clue (or none, when the recipient is unregistered).
-/// Called only when UnifOMR is enabled, including when `payment_clue` is empty.
-fn self_change_clues(
-    network: &str,
-    w: &wallet::Wallet,
-    payment_index: u32,
-    indices: &[u32],
-) -> Vec<crate::client::proto::OutputOmrClue> {
-    let Ok(pk) = w.own_clue_public_key(network) else {
-        return Vec::new();
+/// Build primary `(payment_index, omr_clue)` and `extra_omr_clues` for a send.
+///
+/// The first non-self output gets the primary recipient clue (`omr_clue`).
+/// Any additional non-self outputs (e.g. `--half-split`) each receive a fresh
+/// recipient clue ciphertext in `extra_omr_clues`. Self outputs (change / fee)
+/// other than `primary_index` each receive a fresh self clue ciphertext in
+/// `extra_omr_clues`, even when the recipient has no directory entry.
+///
+/// When every output belongs to self (a self-send), output 0 is the primary and
+/// falls back to the sender's own clue key if the recipient has no entry.
+pub(crate) fn build_omr_clues(
+    recipient_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    own_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    self_indices: &[u32],
+    total_outputs: u32,
+) -> (u32, Vec<u8>, Vec<crate::client::proto::OutputOmrClue>) {
+    let payment_indices = payment_indices_from_self(self_indices, total_outputs);
+    let primary_index = payment_indices.first().copied().unwrap_or(0);
+    let primary_clue_pk = if self_indices.contains(&primary_index) {
+        recipient_clue_pk.or(own_clue_pk)
+    } else {
+        recipient_clue_pk
     };
-    // A fresh ciphertext per output. Lightwalletd used to keep only the first
-    // copy of identical clue bytes, which left the fee output out of the digest.
-    indices
-        .iter()
-        .copied()
-        .filter(|idx| *idx != payment_index)
-        .map(|output_index| crate::client::proto::OutputOmrClue {
-            output_index,
-            omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk),
-        })
-        .collect()
+    let primary_clue = primary_clue_pk
+        .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
+        .unwrap_or_default();
+
+    let mut extra = Vec::new();
+    // Fresh recipient ciphertext per extra split output.
+    if let Some(rpk) = recipient_clue_pk {
+        for &output_index in payment_indices.iter().skip(1) {
+            extra.push(crate::client::proto::OutputOmrClue {
+                output_index,
+                omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(rpk),
+            });
+        }
+    }
+    // Fresh sender ciphertext per change / fee output.
+    if let Some(opk) = own_clue_pk {
+        for &output_index in self_indices {
+            if output_index != primary_index {
+                extra.push(crate::client::proto::OutputOmrClue {
+                    output_index,
+                    omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(opk),
+                });
+            }
+        }
+    }
+    (primary_index, primary_clue, extra)
+}
+
+/// Verify the recipient's own ownership proof on a directory entry (their
+/// payment key signed this clue key) and deserialize their UnifOMR clue key.
+pub(crate) fn verified_unifomr_clue_pk(
+    network_byte: u8,
+    recipient_pk: &[u8; 32],
+    entry: &client::proto::ClueKeyEntry,
+) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, String> {
+    darkfi_lightwalletd::unifomr::verify_clue_pk_ownership(
+        network_byte,
+        entry.key_version,
+        recipient_pk,
+        &entry.clue_public_key,
+        &entry.ownership_proof,
+    )?;
+    darkfi_lightwalletd::unifomr::deserialize_public_key(&entry.clue_public_key)
+        .map_err(|e| format!("invalid UnifOMR clue public key: {e}"))
 }
 
 /// Verify the recipient's own ownership proof on a directory entry (their
@@ -762,15 +804,7 @@ pub(crate) fn verified_unifomr_clue(
     recipient_pk: &[u8; 32],
     entry: &client::proto::ClueKeyEntry,
 ) -> Result<Vec<u8>, String> {
-    darkfi_lightwalletd::unifomr::verify_clue_pk_ownership(
-        network_byte,
-        entry.key_version,
-        recipient_pk,
-        &entry.clue_public_key,
-        &entry.ownership_proof,
-    )?;
-    let pk = darkfi_lightwalletd::unifomr::deserialize_public_key(&entry.clue_public_key)
-        .map_err(|e| format!("invalid UnifOMR clue public key: {e}"))?;
+    let pk = verified_unifomr_clue_pk(network_byte, recipient_pk, entry)?;
     Ok(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk))
 }
 
@@ -781,15 +815,75 @@ mod broadcast_helper_tests {
     use super::*;
 
     #[test]
-    fn test_payment_index_from_self() {
+    fn test_payment_indices_from_self() {
         // Payment at 0, change at 1.
-        assert_eq!(payment_index_from_self(&[1], 2), 0);
-        // Change at 0, payment at 1 (previously buggy!).
-        assert_eq!(payment_index_from_self(&[0], 2), 1);
-        // Self-transfer: all outputs belong to self -> payment at 0.
-        assert_eq!(payment_index_from_self(&[0, 1], 2), 0);
-        // No self outputs -> payment at 0.
-        assert_eq!(payment_index_from_self(&[], 1), 0);
+        assert_eq!(payment_indices_from_self(&[1], 2), vec![0]);
+        // Change at 0, payment at 1 (shuffled).
+        assert_eq!(payment_indices_from_self(&[0], 2), vec![1]);
+        // 3-output half-split: change at 1, recipient payments at 0 and 2.
+        assert_eq!(payment_indices_from_self(&[1], 3), vec![0, 2]);
+        // Self-transfer: all outputs belong to self -> no non-self payments.
+        assert!(payment_indices_from_self(&[0, 1], 2).is_empty());
+        // No self outputs -> every output is a payment.
+        assert_eq!(payment_indices_from_self(&[], 1), vec![0]);
+        assert_eq!(payment_indices_from_self(&[], 2), vec![0, 1]);
+    }
+
+    #[test]
+    fn half_split_3_outputs_attaches_fresh_clues_to_all_recipient_and_self_outputs() {
+        use darkfi_lightwalletd::unifomr::{
+            CLUE_ERROR_BOUND, clue_keypair_for_address, parse_and_validate_clue,
+        };
+        use darkfi_sdk::crypto::{Keypair, PublicKey};
+
+        let sender_kp = Keypair::random(&mut rand_core::OsRng);
+        let sender_pay = PublicKey::from_secret(sender_kp.secret).to_bytes();
+        let (sender_sk, sender_pk) = clue_keypair_for_address(
+            sender_kp.secret.inner().to_repr().as_ref(),
+            0x01,
+            &sender_pay,
+        )
+        .unwrap();
+
+        let recipient_kp = Keypair::random(&mut rand_core::OsRng);
+        let recipient_pay = PublicKey::from_secret(recipient_kp.secret).to_bytes();
+        let (recipient_sk, recipient_pk) = clue_keypair_for_address(
+            recipient_kp.secret.inner().to_repr().as_ref(),
+            0x01,
+            &recipient_pay,
+        )
+        .unwrap();
+
+        // 3-output half-split: self change at 1, recipient outputs at 0 and 2.
+        let (primary_idx, primary_clue, extra) =
+            build_omr_clues(Some(&recipient_pk), Some(&sender_pk), &[1], 3);
+        assert_eq!(primary_idx, 0);
+        assert!(!primary_clue.is_empty());
+        assert_eq!(extra.len(), 2);
+
+        let split_clue = extra
+            .iter()
+            .find(|c| c.output_index == 2)
+            .expect("second recipient output must get a clue in extra_omr_clues");
+        let change_clue = extra
+            .iter()
+            .find(|c| c.output_index == 1)
+            .expect("self change output must get a clue in extra_omr_clues");
+
+        // Fresh ciphertext per output (never identical bytes).
+        assert_ne!(primary_clue, split_clue.omr_clue);
+        assert_ne!(primary_clue, change_clue.omr_clue);
+        assert_ne!(split_clue.omr_clue, change_clue.omr_clue);
+
+        let is_pertinent = |sk: &darkfi_lightwalletd::unifomr::RlweSecretKey, bytes: &[u8]| {
+            let ct = parse_and_validate_clue(bytes).unwrap();
+            sk.decrypt_error(&ct)
+                .into_iter()
+                .all(|e| e.abs() <= CLUE_ERROR_BOUND)
+        };
+        assert!(is_pertinent(&recipient_sk, &primary_clue));
+        assert!(is_pertinent(&recipient_sk, &split_clue.omr_clue));
+        assert!(is_pertinent(&sender_sk, &change_clue.omr_clue));
     }
 
     #[test]
@@ -849,11 +943,22 @@ mod broadcast_helper_tests {
             name: "change-clue".into(),
             db,
         };
-        // `payment_clue` is empty when the recipient has no directory entry.
-        // Change sits at output 1; the payment output is not given a self clue.
-        let clues = self_change_clues("testnet", &w, 0, &[0, 1]);
+        let own_pk = w.own_clue_public_key("testnet").unwrap();
+        // Recipient has no directory entry (`None`); change sits at output 1,
+        // payment sits at output 0 (not given a self clue).
+        let (primary_idx, primary_clue, clues) = build_omr_clues(None, Some(&own_pk), &[1], 2);
+        assert_eq!(primary_idx, 0);
+        assert!(primary_clue.is_empty());
         assert_eq!(clues.len(), 1);
         assert_eq!(clues[0].output_index, 1);
         assert!(!clues[0].omr_clue.is_empty());
+
+        // Self-send with no directory entry: both outputs are ours, so output 0
+        // needs our own clue too, or strict sync never finds it.
+        let (primary_idx, primary_clue, clues) = build_omr_clues(None, Some(&own_pk), &[0, 1], 2);
+        assert_eq!(primary_idx, 0);
+        assert!(!primary_clue.is_empty());
+        assert_eq!(clues.len(), 1);
+        assert_eq!(clues[0].output_index, 1);
     }
 }

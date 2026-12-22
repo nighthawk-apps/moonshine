@@ -43,11 +43,16 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
 use arti_client::{StreamPrefs, TorClient, TorClientConfig};
 use tokio::sync::OnceCell;
 use tor_rtcompat::tokio::TokioRustlsRuntime;
+
+/// Longest wait for the first Tor bootstrap. Arti retries a blocked network
+/// for hours by default, which would leave a command hanging with no error.
+const TOR_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
 
 static TOR: OnceCell<Arc<TorClient<TokioRustlsRuntime>>> = OnceCell::const_new();
 
@@ -79,10 +84,26 @@ fn arti_config(base: &Path) -> Result<TorClientConfig, String> {
         .map_err(|e| format!("Tor config (onion must be enabled): {e}"))
 }
 
+/// Run `bootstrap`, failing once `limit` has passed. Dropping the unfinished
+/// attempt leaves [`TOR`] empty, so the next call starts over.
+async fn within_bootstrap_limit<T>(
+    limit: Duration,
+    bootstrap: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, bootstrap)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "Tor bootstrap timed out after {limit:?}; check the network, or whether Tor is blocked"
+            ))
+        })
+}
+
 /// Get the shared, bootstrapped Tor client, bootstrapping on first call.
 pub async fn tor_client() -> Result<Arc<TorClient<TokioRustlsRuntime>>, String> {
-    let client = TOR
-        .get_or_try_init(|| async {
+    within_bootstrap_limit(
+        TOR_BOOTSTRAP_TIMEOUT,
+        TOR.get_or_try_init(|| async {
             eprintln!("Bootstrapping embedded Tor (arti) — first run can take up to 30s...");
             // Arti's rustls stack needs one process-wide provider. Wallet TLS
             // pins its own provider per handshake, so this only covers Tor.
@@ -98,9 +119,10 @@ pub async fn tor_client() -> Result<Arc<TorClient<TokioRustlsRuntime>>, String> 
                 .map_err(|e| format!("Tor bootstrap failed: {e}"))?;
             eprintln!("Tor circuit established.");
             Ok::<_, String>(client)
-        })
-        .await?;
-    Ok(Arc::clone(client))
+        }),
+    )
+    .await
+    .map(Arc::clone)
 }
 
 /// Dial `host:port` through a fresh isolated Tor circuit.
@@ -132,6 +154,22 @@ mod tests {
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_bootstrap_that_never_finishes_times_out() {
+        let hung = within_bootstrap_limit(
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), String>>(),
+        );
+        let err = hung.await.unwrap_err();
+        assert!(err.contains("timed out after 20ms"), "{err}");
+
+        // A finished attempt keeps its own result, success or error.
+        let limit = TOR_BOOTSTRAP_TIMEOUT;
+        assert_eq!(within_bootstrap_limit(limit, async { Ok(7) }).await, Ok(7));
+        let own = within_bootstrap_limit(limit, async { Err::<(), _>("no guards".into()) }).await;
+        assert_eq!(own, Err("no guards".to_string()));
     }
 
     /// Live check that Arti 0.49 bootstraps and an isolated circuit can dial.

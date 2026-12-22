@@ -143,15 +143,23 @@ impl WalletDb {
         self.delete_meta(&Self::omr_pool_meta_key(server_url, network))
     }
 
-    /// Atomically persist `tree_state`, `tree_applied_height`, and `merkle_from_genesis`
-    /// in a single SQLite transaction so crashes cannot split cursor and tree state.
+    /// Atomically persist `tree_state`, `tree_applied_height`, `merkle_from_genesis`, and
+    /// the leaf positions of owned notes in a single SQLite transaction, so a crash or an
+    /// error cannot leave a note pointing into a tree that was never saved.
     pub fn save_money_tree_state(
         &self,
         tree_bytes: &[u8],
         applied_height: u32,
         merkle_from_genesis: bool,
+        leaf_positions: &[([u8; 32], u32)],
     ) -> SqlResult<()> {
         let tx = self.conn.unchecked_transaction()?;
+        for (commitment, position) in leaf_positions {
+            tx.execute(
+                "UPDATE notes SET leaf_position = ?1 WHERE commitment = ?2 AND spent = 0",
+                params![position, commitment.as_slice()],
+            )?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO wallet_meta (key, value) VALUES ('tree_state', ?1)",
             params![tree_bytes],
@@ -184,6 +192,7 @@ impl WalletDb {
         matches!(self.get_meta(Self::META_MERKLE_FROM_GENESIS), Ok(Some(v)) if v == b"1")
     }
 
+    #[cfg(test)]
     pub fn set_merkle_from_genesis(&self, complete: bool) -> SqlResult<()> {
         if complete {
             self.set_meta(Self::META_MERKLE_FROM_GENESIS, b"1")

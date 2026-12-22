@@ -51,6 +51,19 @@ const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 /// detection + fixed-shape message PIR over Tor easily exceed tonic's default.
 const GRPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const GRPC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GRPC_TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Connect timeout for lightwalletd gRPC dials.
+///
+/// Tor dials get a longer budget so circuit construction and TLS handshakes
+/// over Tor are not aborted by the 30-second direct-TCP connect timeout.
+pub(crate) fn grpc_connect_timeout(use_tor: bool) -> std::time::Duration {
+    if use_tor {
+        GRPC_TOR_CONNECT_TIMEOUT
+    } else {
+        GRPC_CONNECT_TIMEOUT
+    }
+}
 
 /// Maximum total bytes accepted across all chunks of `GetCheckpointSnapshot`
 /// (prevents OOM DoS from a malicious or misbehaving server).
@@ -361,6 +374,12 @@ impl LightwalletClient {
     ) -> Result<DarkFiLightWalletClient<LwdService>, Box<dyn Error>> {
         let uri = self.server_url.clone();
         let use_tor = self.use_tor && !self.is_localhost();
+        if use_tor {
+            // Pre-bootstrap Arti before entering tonic's connect deadline so a
+            // cold directory consensus fetch is never aborted mid-bootstrap.
+            // `tor_client` has its own, longer limit.
+            crate::tor::tor_client().await?;
+        }
         let connector = tower::service_fn(move |dst: tonic::transport::Uri| {
             let pin_hash = pin_hash;
             async move {
@@ -424,7 +443,7 @@ impl LightwalletClient {
             uri
         };
         let channel = tonic::transport::Endpoint::from_shared(origin)?
-            .connect_timeout(GRPC_CONNECT_TIMEOUT)
+            .connect_timeout(grpc_connect_timeout(use_tor))
             .timeout(GRPC_TIMEOUT)
             .connect_with_connector(connector)
             .await?;
@@ -589,14 +608,6 @@ impl LightwalletClient {
             omit_omr_clues: false,
         };
         let response = client.get_block_range(req).await?;
-        Ok(response.into_inner())
-    }
-
-    /// Fetch a single compact block by height (reorg anchor checks and
-    /// single-height repairs).
-    pub async fn get_block(&mut self, height: u32) -> Result<proto::CompactBlock, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        let response = client.get_block(proto::BlockHeight { height }).await?;
         Ok(response.into_inner())
     }
 
@@ -894,8 +905,36 @@ pub(crate) fn assemble_pir_responses(
     Ok(responses)
 }
 
+/// Check `SendTransaction` RPC error string (`""` and `"0"` mean accepted).
+pub(crate) fn check_send_response_error(resp: &proto::SendResponse) -> Result<(), String> {
+    if !resp.error.is_empty() && resp.error != "0" {
+        return Err(resp.error.clone());
+    }
+    Ok(())
+}
+
+/// Fail closed when any UnifOMR clue (primary or in `extra_omr_clues`) was
+/// attached to `SendTransaction` and lightwalletd reported `clue_accepted=false`.
+pub(crate) fn check_send_clue_accepted(
+    resp: &proto::SendResponse,
+    omr_clue: &[u8],
+    extra_omr_clues: &[proto::OutputOmrClue],
+) -> Result<(), String> {
+    if (!omr_clue.is_empty() || !extra_omr_clues.is_empty()) && !resp.clue_accepted {
+        return Err(
+            "lightwalletd accepted the tx but rejected the UnifOMR clue \
+             (clue_accepted=false). Refusing to treat this as success."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Most bytes one serialized clue-key entry may take on the wire, rounded up.
 const MAX_CLUE_KEY_ENTRY_WIRE_BYTES: usize = 4 * 1024;
+
+/// Maximum accepted byte length of a Schnorr `ownership_proof` in a clue-key entry.
+pub(crate) const MAX_CLUE_OWNERSHIP_PROOF_BYTES: usize = 4096;
 
 /// gRPC decode cap for `GetClueKeyBucket`.
 pub(crate) fn clue_bucket_max_bytes() -> usize {
@@ -935,6 +974,12 @@ pub(crate) fn validate_clue_key_bucket(
             return Err(format!(
                 "GetClueKeyBucket entry {i}: clue_public_key is {} bytes (expected {wire})",
                 entry.clue_public_key.len()
+            ));
+        }
+        if entry.ownership_proof.len() > MAX_CLUE_OWNERSHIP_PROOF_BYTES {
+            return Err(format!(
+                "GetClueKeyBucket entry {i}: ownership_proof is {} bytes (max {MAX_CLUE_OWNERSHIP_PROOF_BYTES})",
+                entry.ownership_proof.len()
             ));
         }
         if darkfi_lightwalletd::unifomr::clue_key_bucket(&pk) != bucket {
@@ -1149,5 +1194,78 @@ mod tests {
         let err = validate_clue_key_bucket(bucket, &[long_pay]).unwrap_err();
         assert!(err.contains("payment_pubkey"), "{err}");
         assert!(err.contains("33 bytes"), "{err}");
+    }
+
+    #[test]
+    fn clue_bucket_rejects_oversized_ownership_proof() {
+        let bucket = 3u32;
+        let keys = payment_keys_in_bucket(bucket, 1);
+
+        let mut at_cap = clue_entry(keys[0]);
+        at_cap.ownership_proof = vec![0x01; MAX_CLUE_OWNERSHIP_PROOF_BYTES];
+        validate_clue_key_bucket(bucket, &[at_cap]).unwrap();
+
+        let mut over_cap = clue_entry(keys[0]);
+        over_cap.ownership_proof = vec![0x01; MAX_CLUE_OWNERSHIP_PROOF_BYTES + 1];
+        let err = validate_clue_key_bucket(bucket, &[over_cap]).unwrap_err();
+        assert!(err.contains("ownership_proof"), "{err}");
+        assert!(err.contains("4097 bytes"), "{err}");
+    }
+
+    #[test]
+    fn grpc_connect_timeout_extends_for_tor() {
+        assert_eq!(grpc_connect_timeout(false), GRPC_CONNECT_TIMEOUT);
+        assert_eq!(grpc_connect_timeout(true), GRPC_TOR_CONNECT_TIMEOUT);
+        assert!(grpc_connect_timeout(true) >= std::time::Duration::from_secs(90));
+        assert!(grpc_connect_timeout(true) > grpc_connect_timeout(false));
+    }
+
+    #[test]
+    fn send_response_checks_error_and_clue_accepted_for_primary_and_extra() {
+        let ok_resp = proto::SendResponse {
+            tx_hash: vec![0x11; 32],
+            error: String::new(),
+            clue_accepted: true,
+        };
+        check_send_response_error(&ok_resp).unwrap();
+        check_send_clue_accepted(&ok_resp, &[1, 2], &[]).unwrap();
+
+        let zero_err = proto::SendResponse {
+            error: "0".into(),
+            ..ok_resp.clone()
+        };
+        check_send_response_error(&zero_err).unwrap();
+
+        let rpc_err = proto::SendResponse {
+            error: "bad proof".into(),
+            ..ok_resp.clone()
+        };
+        assert_eq!(
+            check_send_response_error(&rpc_err).unwrap_err(),
+            "bad proof"
+        );
+
+        let rejected = proto::SendResponse {
+            clue_accepted: false,
+            ..ok_resp
+        };
+        // No clues attached -> clue_accepted=false is fine.
+        check_send_clue_accepted(&rejected, &[], &[]).unwrap();
+        // Primary clue attached -> rejected.
+        let err = check_send_clue_accepted(&rejected, &[0xAA], &[]).unwrap_err();
+        assert!(err.contains("clue_accepted=false"), "{err}");
+        // Only extra_omr_clues attached (e.g. self change when recipient unregistered) -> rejected.
+        let extra = vec![proto::OutputOmrClue {
+            output_index: 1,
+            omr_clue: vec![0xBB],
+        }];
+        let err = check_send_clue_accepted(&rejected, &[], &extra).unwrap_err();
+        assert!(err.contains("clue_accepted=false"), "{err}");
+        // Both primary and extra attached with clue_accepted=true -> accepted.
+        let accepted = proto::SendResponse {
+            clue_accepted: true,
+            ..rejected
+        };
+        check_send_clue_accepted(&accepted, &[0xAA], &extra).unwrap();
     }
 }

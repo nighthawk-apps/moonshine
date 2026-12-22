@@ -255,6 +255,10 @@ enum TxSubcommand {
         /// Recipient DarkFi address (when broadcasting under experimental UnifOMR with clue).
         #[arg(long)]
         to: Option<String>,
+        /// Compact output index for the recipient's UnifOMR clue
+        /// (required with --to when no local wallet is open).
+        #[arg(long)]
+        clue_output_index: Option<u32>,
     },
     /// Decode a serialized tx hex file, or this wallet's last-tx hex.
     Inspect {
@@ -620,7 +624,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            TxSubcommand::Broadcast { hex, to } => {
+            TxSubcommand::Broadcast {
+                hex,
+                to,
+                clue_output_index,
+            } => {
                 tx_status::begin("broadcast", "build");
                 let mut client = client::LightwalletClient::new(
                     &config.server_url,
@@ -635,6 +643,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         return Err(reason.into());
                     }
                 };
+                if clue_output_index.is_some() && to.is_none() {
+                    let reason = "--clue-output-index requires --to";
+                    tx_status::emit_failure("broadcast", "build", "", reason);
+                    return Err(reason.into());
+                }
                 let maybe_wallet =
                     if std::path::Path::new(&wallet::Wallet::db_path(&args.wallet_name)).exists() {
                         let w = wallet::Wallet::open(&args.wallet_name)?;
@@ -643,9 +656,37 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         None
                     };
-                if let Some(w) = maybe_wallet.as_ref() {
-                    w.ensure_network_matches(&config.network)?;
+                if config.experimental_unifomr
+                    && to.is_some()
+                    && maybe_wallet.is_none()
+                    && clue_output_index.is_none()
+                {
+                    let reason = "Walletless `tx broadcast --to` requires `--clue-output-index <index>` because transaction outputs are shuffled.";
+                    tx_status::emit_failure("broadcast", "build", "", reason);
+                    return Err(reason.into());
                 }
+                let decoded_outputs = if config.experimental_unifomr && to.is_some() {
+                    let tx = {
+                        use darkfi::tx::Transaction;
+                        use darkfi_serial::Decodable;
+                        Transaction::decode(&mut std::io::Cursor::new(&raw_tx)).map_err(|e| {
+                            let reason = format!("Invalid DarkFi transaction: {e}");
+                            tx_status::emit_failure("broadcast", "build", "", &reason);
+                            reason
+                        })?
+                    };
+                    Some(
+                        ops_dispatch::visible_money_output_notes(&tx)
+                            .await
+                            .map_err(|e| {
+                                let reason = format!("Failed to parse Money outputs: {e}");
+                                tx_status::emit_failure("broadcast", "build", "", &reason);
+                                reason
+                            })?,
+                    )
+                } else {
+                    None
+                };
                 match sync::preflight_server(&mut client, &config.network).await {
                     Ok(_) => {}
                     Err(e) => {
@@ -658,20 +699,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         return Err(reason.into());
                     }
                 };
-                let omr_clue = if !config.experimental_unifomr {
-                    Vec::new()
+                let (omr_clue_output_index, omr_clue, extra_omr_clues) = if !config
+                    .experimental_unifomr
+                {
+                    (0u32, Vec::new(), Vec::new())
                 } else if let Some(ref to_addr) = to {
                     let recipient_addr = darkfi_sdk::crypto::keypair::Address::from_str(to_addr)
                         .map_err(|e| format!("Invalid DarkFi address '{to_addr}': {e}"))?;
                     let expected_net = wallet::Wallet::sdk_network(&config.network);
                     if recipient_addr.network() != expected_net {
                         return Err(format!(
-                            "Recipient address network ({:?}) does not match configured network '{}' ({:?}).",
-                            recipient_addr.network(),
-                            config.network,
-                            expected_net
-                        )
-                        .into());
+                                "Recipient address network ({:?}) does not match configured network '{}' ({:?}).",
+                                recipient_addr.network(),
+                                config.network,
+                                expected_net
+                            )
+                            .into());
                     }
                     let recipient_pk: [u8; 32] = recipient_addr
                         .public_key()
@@ -685,24 +728,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         config.tls_pin_sha256.clone(),
                     )
                     .with_tor(config.use_tor);
-                    match clue_client.lookup_clue_key(&recipient_pk).await {
+                    let recipient_clue_pk = match clue_client.lookup_clue_key(&recipient_pk).await {
                         Ok(None) => {
                             println!(
                                 "Recipient has no UnifOMR clue key on this server; \
-                                 broadcasting without a clue (trial decryption finds it)."
+                                     broadcasting without a recipient clue (trial decryption finds it)."
                             );
-                            Vec::new()
+                            None
                         }
                         Ok(Some(entry)) => {
                             let network_byte = wallet::Wallet::network_byte(&config.network);
-                            match send::verified_unifomr_clue(network_byte, &recipient_pk, &entry) {
-                                Ok(clue) => {
-                                    println!(
-                                        "UnifOMR clue to the recipient-signed key ({} bytes)",
-                                        clue.len()
-                                    );
-                                    clue
-                                }
+                            match send::verified_unifomr_clue_pk(
+                                network_byte,
+                                &recipient_pk,
+                                &entry,
+                            ) {
+                                Ok(pk) => Some(pk),
                                 Err(e) => {
                                     tx_status::phase("broadcast");
                                     tx_status::emit_failure("broadcast", "broadcast", "", &e);
@@ -716,33 +757,64 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             tx_status::emit_failure("broadcast", "broadcast", "", &reason);
                             return Err(format!("UnifOMR clue PK lookup failed: {reason}").into());
                         }
+                    };
+                    let wallet_secrets = maybe_wallet
+                        .as_ref()
+                        .map(ops_dispatch::collect_wallet_secrets)
+                        .transpose()?;
+                    let own_clue_pk = maybe_wallet
+                        .as_ref()
+                        .and_then(|w| w.own_clue_public_key(&config.network).ok());
+                    let outputs = decoded_outputs.as_deref().unwrap_or(&[]);
+                    let planned = plan_broadcast_omr_clues(
+                        outputs,
+                        wallet_secrets.as_deref(),
+                        own_clue_pk.as_ref(),
+                        recipient_clue_pk.as_ref(),
+                        true,
+                        clue_output_index,
+                    )
+                    .inspect_err(|reason| {
+                        tx_status::phase("broadcast");
+                        tx_status::emit_failure("broadcast", "broadcast", "", reason);
+                    })?;
+                    if !planned.1.is_empty() {
+                        println!(
+                            "UnifOMR clue to the recipient-signed key at output {} ({} bytes, {} extra clue(s))",
+                            planned.0,
+                            planned.1.len(),
+                            planned.2.len()
+                        );
                     }
+                    planned
                 } else {
                     println!(
                         "Broadcasting raw transaction without UnifOMR clue (pass --to <addr> to attach clue)."
                     );
-                    Vec::new()
+                    (0u32, Vec::new(), Vec::new())
                 };
                 tx_status::phase("broadcast");
                 let tx_hash = tx_hash_hex(&raw_tx);
                 let fallback_hash_bytes = tx_hash_bytes(&raw_tx);
                 match client
-                    .send_transaction(raw_tx, omr_clue.clone(), vec![], vec![], 0)
+                    .send_transaction(
+                        raw_tx,
+                        omr_clue.clone(),
+                        vec![],
+                        extra_omr_clues.clone(),
+                        omr_clue_output_index,
+                    )
                     .await
                 {
                     Ok(resp) => {
-                        if !resp.error.is_empty() && resp.error != "0" {
-                            tx_status::emit_failure(
-                                "broadcast",
-                                "broadcast",
-                                &tx_hash,
-                                &resp.error,
-                            );
-                            return Err(format!("Broadcast error: {}", resp.error).into());
-                        } else if !omr_clue.is_empty() && !resp.clue_accepted {
-                            let reason = "lightwalletd accepted the tx but rejected the UnifOMR clue (clue_accepted=false)";
-                            tx_status::emit_failure("broadcast", "broadcast", &tx_hash, reason);
-                            return Err(format!("Broadcast error: {reason}").into());
+                        if let Err(rpc_err) = client::check_send_response_error(&resp) {
+                            tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &rpc_err);
+                            return Err(format!("Broadcast error: {rpc_err}").into());
+                        } else if let Err(clue_err) =
+                            client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
+                        {
+                            tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &clue_err);
+                            return Err(format!("Broadcast error: {clue_err}").into());
                         } else {
                             let hash_bytes = if resp.tx_hash.len() == 32 {
                                 resp.tx_hash.clone()
@@ -1477,6 +1549,122 @@ fn plan_detection_key_export(
     )
 }
 
+/// Plan primary `(omr_clue_output_index, omr_clue)` and `extra_omr_clues` for
+/// `tx broadcast --to` from decoded visible Money outputs.
+///
+/// - When a local wallet is open, decrypts outputs to identify self vs recipient
+///   output indices (handling shuffled change and `--half-split` outputs), and
+///   attaches fresh recipient clue(s) plus `extra_omr_clues` for self outputs.
+/// - When the open wallet owns none of several outputs, it did not build this
+///   transaction and cannot tell payment from change. That needs an explicit
+///   `--clue-output-index`, and only that output gets a clue.
+/// - An explicit index must not name an output this wallet owns.
+/// - When walletless and `--to` is set, requires explicit `--clue-output-index`
+///   within bounds of the transaction's visible Money outputs.
+fn plan_broadcast_omr_clues(
+    outputs: &[(u32, darkfi_sdk::crypto::note::AeadEncryptedNote)],
+    wallet_secrets: Option<&[darkfi_sdk::crypto::SecretKey]>,
+    own_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    recipient_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    to_requested: bool,
+    explicit_clue_output_index: Option<u32>,
+) -> Result<(u32, Vec<u8>, Vec<client::proto::OutputOmrClue>), String> {
+    if !to_requested {
+        if explicit_clue_output_index.is_some() {
+            return Err("--clue-output-index requires --to".into());
+        }
+        return Ok((0, Vec::new(), Vec::new()));
+    }
+
+    let total_outputs = u32::try_from(outputs.len())
+        .map_err(|_| "transaction has too many Money outputs".to_string())?;
+
+    if let Some(secrets) = wallet_secrets {
+        let self_indices: Vec<u32> = outputs
+            .iter()
+            .filter(|(_idx, note)| {
+                secrets.iter().any(|sk| {
+                    note.decrypt::<darkfi_money_contract::client::MoneyNote>(sk)
+                        .is_ok()
+                })
+            })
+            .map(|(idx, _)| *idx)
+            .collect();
+        if recipient_clue_pk.is_some() && total_outputs == 0 {
+            return Err("transaction has no visible Money outputs for UnifOMR clue".into());
+        }
+        if let Some(explicit_idx) = explicit_clue_output_index {
+            if explicit_idx >= total_outputs {
+                return Err(format!(
+                    "--clue-output-index {explicit_idx} is out of bounds for transaction with {total_outputs} visible Money output(s)"
+                ));
+            }
+            if self_indices.contains(&explicit_idx) {
+                return Err(format!(
+                    "--clue-output-index {explicit_idx} is an output of this wallet, not the payment. \
+                     Omit the option to pick the payment output automatically."
+                ));
+            }
+            let primary_clue = recipient_clue_pk
+                .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
+                .unwrap_or_default();
+            if self_indices.is_empty() {
+                return Ok((explicit_idx, primary_clue, Vec::new()));
+            }
+            let payment_indices = send::payment_indices_from_self(&self_indices, total_outputs);
+            let mut extra = Vec::new();
+            if let Some(rpk) = recipient_clue_pk {
+                for &idx in &payment_indices {
+                    if idx != explicit_idx {
+                        extra.push(client::proto::OutputOmrClue {
+                            output_index: idx,
+                            omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(rpk),
+                        });
+                    }
+                }
+            }
+            if let Some(opk) = own_clue_pk {
+                for &idx in &self_indices {
+                    extra.push(client::proto::OutputOmrClue {
+                        output_index: idx,
+                        omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(opk),
+                    });
+                }
+            }
+            return Ok((explicit_idx, primary_clue, extra));
+        }
+        if self_indices.is_empty() && total_outputs > 1 && recipient_clue_pk.is_some() {
+            return Err(format!(
+                "None of the {total_outputs} outputs belong to this wallet, so it cannot tell the \
+                 payment from the change. Pass `--clue-output-index <index>` for the payment output."
+            ));
+        }
+        return Ok(send::build_omr_clues(
+            recipient_clue_pk,
+            own_clue_pk,
+            &self_indices,
+            total_outputs,
+        ));
+    }
+
+    let Some(idx) = explicit_clue_output_index else {
+        return Err(
+            "Walletless `tx broadcast --to` requires `--clue-output-index <index>` \
+             because transaction outputs are shuffled."
+                .into(),
+        );
+    };
+    if idx >= total_outputs {
+        return Err(format!(
+            "--clue-output-index {idx} is out of bounds for transaction with {total_outputs} visible Money output(s)"
+        ));
+    }
+    let primary_clue = recipient_clue_pk
+        .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
+        .unwrap_or_default();
+    Ok((idx, primary_clue, Vec::new()))
+}
+
 /// Random pause between isolated-circuit clue registrations.
 ///
 /// 150–600 ms, so lightwalletd cannot group sub-addresses by a fixed gap
@@ -1556,5 +1744,169 @@ mod clue_registration_order_tests {
         expect.sort_unstable();
         assert_eq!(sorted, expect);
         assert_ne!(keys, original);
+    }
+}
+
+#[cfg(test)]
+mod broadcast_clue_plan_tests {
+    use super::plan_broadcast_omr_clues;
+    use darkfi::tx::{ContractCallLeaf, TransactionBuilder};
+    use darkfi_lightwalletd::unifomr::{
+        CLUE_ERROR_BOUND, clue_keypair_for_address, parse_and_validate_clue,
+    };
+    use darkfi_money_contract::MoneyFunction;
+    use darkfi_money_contract::client::MoneyNote;
+    use darkfi_money_contract::model::{Coin, DARK_TOKEN_ID, MoneyTransferParamsV1, Output};
+    use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
+    use darkfi_sdk::crypto::note::AeadEncryptedNote;
+    use darkfi_sdk::crypto::pasta_prelude::{Field, Group, PrimeField};
+    use darkfi_sdk::crypto::{Blind, FuncId, Keypair, PublicKey};
+    use darkfi_sdk::pasta::pallas;
+    use darkfi_serial::AsyncEncodable;
+
+    fn make_output(to: &PublicKey, value: u64) -> Output {
+        let note = MoneyNote {
+            value,
+            token_id: *DARK_TOKEN_ID,
+            coin_blind: Blind::random(&mut rand_core::OsRng),
+            value_blind: Blind::random(&mut rand_core::OsRng),
+            token_blind: Blind::random(&mut rand_core::OsRng),
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            memo: Vec::new(),
+        };
+        let enc = AeadEncryptedNote::encrypt(&note, to, &mut rand_core::OsRng).unwrap();
+        Output {
+            coin: Coin::from(pallas::Base::from(value)),
+            value_commit: pallas::Point::identity(),
+            token_commit: pallas::Base::ZERO,
+            note: enc,
+            tx_local: false,
+        }
+    }
+
+    async fn build_transfer_outputs(outputs: Vec<Output>) -> Vec<(u32, AeadEncryptedNote)> {
+        let params = MoneyTransferParamsV1 {
+            inputs: Vec::new(),
+            outputs,
+        };
+        let mut data = vec![MoneyFunction::TransferV1 as u8];
+        params.encode_async(&mut data).await.unwrap();
+        let call = darkfi_sdk::tx::ContractCall {
+            contract_id: *MONEY_CONTRACT_ID,
+            data,
+        };
+        let tx = TransactionBuilder::new(ContractCallLeaf::new(call, vec![], vec![]), vec![])
+            .unwrap()
+            .build()
+            .unwrap();
+        crate::ops_dispatch::visible_money_output_notes(&tx)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn broadcast_clue_plan_handles_shuffled_change_at_0_payment_at_1() {
+        let sender = Keypair::random(&mut rand_core::OsRng);
+        let recipient = Keypair::random(&mut rand_core::OsRng);
+        let (sender_sk, sender_pk) = clue_keypair_for_address(
+            sender.secret.inner().to_repr().as_ref(),
+            0x01,
+            &sender.public.to_bytes(),
+        )
+        .unwrap();
+        let (recipient_sk, recipient_pk) = clue_keypair_for_address(
+            recipient.secret.inner().to_repr().as_ref(),
+            0x01,
+            &recipient.public.to_bytes(),
+        )
+        .unwrap();
+
+        // Shuffled transfer: change at output 0, payment at output 1.
+        let outputs = build_transfer_outputs(vec![
+            make_output(&sender.public, 700),
+            make_output(&recipient.public, 300),
+        ])
+        .await;
+
+        let (idx, primary, extra) = plan_broadcast_omr_clues(
+            &outputs,
+            Some(&[sender.secret]),
+            Some(&sender_pk),
+            Some(&recipient_pk),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            idx, 1,
+            "payment output at index 1 must get the primary clue"
+        );
+        assert_eq!(extra.len(), 1);
+        assert_eq!(
+            extra[0].output_index, 0,
+            "change output at index 0 must get a self clue in extra_omr_clues"
+        );
+        assert_ne!(primary, extra[0].omr_clue);
+
+        let is_pertinent = |sk: &darkfi_lightwalletd::unifomr::RlweSecretKey, bytes: &[u8]| {
+            let ct = parse_and_validate_clue(bytes).unwrap();
+            sk.decrypt_error(&ct)
+                .into_iter()
+                .all(|e| e.abs() <= CLUE_ERROR_BOUND)
+        };
+        assert!(is_pertinent(&recipient_sk, &primary));
+        assert!(is_pertinent(&sender_sk, &extra[0].omr_clue));
+
+        // Walletless with --to MUST require --clue-output-index.
+        let err = plan_broadcast_omr_clues(&outputs, None, None, Some(&recipient_pk), true, None)
+            .unwrap_err();
+        assert!(err.contains("--clue-output-index"), "{err}");
+
+        // Walletless with out-of-bounds --clue-output-index is rejected.
+        let err =
+            plan_broadcast_omr_clues(&outputs, None, None, Some(&recipient_pk), true, Some(2))
+                .unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // Walletless with explicit --clue-output-index 1 attaches recipient clue at 1.
+        let (idx, primary, extra) =
+            plan_broadcast_omr_clues(&outputs, None, None, Some(&recipient_pk), true, Some(1))
+                .unwrap();
+        assert_eq!(idx, 1);
+        assert!(extra.is_empty());
+        assert!(is_pertinent(&recipient_sk, &primary));
+
+        // Our own change output is never the payment.
+        let err = plan_broadcast_omr_clues(
+            &outputs,
+            Some(&[sender.secret]),
+            Some(&sender_pk),
+            Some(&recipient_pk),
+            true,
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(err.contains("output of this wallet"), "{err}");
+
+        // An open wallet that did not build the transaction owns no output.
+        // Clueing every output would tell the recipient the change is theirs.
+        let stranger = Keypair::random(&mut rand_core::OsRng);
+        let plan_as_stranger = |index| {
+            plan_broadcast_omr_clues(
+                &outputs,
+                Some(&[stranger.secret]),
+                None,
+                Some(&recipient_pk),
+                true,
+                index,
+            )
+        };
+        let err = plan_as_stranger(None).unwrap_err();
+        assert!(err.contains("--clue-output-index"), "{err}");
+        let (idx, primary, extra) = plan_as_stranger(Some(1)).unwrap();
+        assert_eq!(idx, 1);
+        assert!(extra.is_empty(), "only the named output gets a clue");
+        assert!(is_pertinent(&recipient_sk, &primary));
     }
 }
