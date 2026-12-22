@@ -1,0 +1,14 @@
+# A team handle can replace these users once the team is visible and has write access.
+/.github/ @nighthawk24 @tw0po1nt
+/src/db/ @nighthawk24 @tw0po1nt
+/src/sync/ @nighthawk24 @tw0po1nt
+/src/client.rs @nighthawk24 @tw0po1nt
+/src/tor.rs @nighthawk24 @tw0po1nt
+/proto/ @nighthawk24 @tw0po1nt
+/deny.toml @nighthawk24 @tw0po1nt
+/SECURITY.md @nighthawk24 @tw0po1nt
+/Cargo.toml @nighthawk24 @tw0po1nt
+/Cargo.lock @nighthawk24 @tw0po1nt
+/src/secret_wrap.rs @nighthawk24 @tw0po1nt
+/src/wallet.rs @nighthawk24 @tw0po1nt
+/src/send.rs @nighthawk24 @tw0po1nt
