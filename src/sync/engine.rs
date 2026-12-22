@@ -1042,6 +1042,7 @@ impl SyncEngine {
         if start > scan_end {
             return Ok(());
         }
+        let replayed_all = stored_tree.is_none() && start == 0;
         let mut tree = match stored_tree {
             Some(bytes) => darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&bytes))
                 .map_err(|e| format!("Failed to decode MerkleTree: {e}"))?,
@@ -1078,8 +1079,14 @@ impl SyncEngine {
                 positions.len()
             );
         }
-        let complete = verified || self.db.merkle_from_genesis();
-        self.save_money_tree(&tree, scan_end, complete, &positions)
+        let origin = if verified {
+            TreeOrigin::Confirmed
+        } else if replayed_all {
+            TreeOrigin::Replayed
+        } else {
+            self.db.tree_origin()
+        };
+        self.save_money_tree(&tree, scan_end, origin, &positions)
     }
 
     /// Compare a replayed root with the chain's root at `height`.
@@ -1130,7 +1137,7 @@ impl SyncEngine {
 
     /// Forget the stored Money tree. The next sync replays it from height 0.
     fn reset_money_tree(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.save_money_tree(&genesis_money_tree(), 0, false, &[])?;
+        self.save_money_tree(&genesis_money_tree(), 0, TreeOrigin::Unknown, &[])?;
         self.db.delete_meta("tree_applied_height")?;
         Ok(())
     }
@@ -1259,7 +1266,7 @@ impl SyncEngine {
     /// onto a fresh dummy leaf. Never append a birthday window onto a dummy-only tree.
     ///
     /// The replayed root is checked at the highest snapshot it passes. Without that
-    /// check the tree is saved but `merkle_from_genesis` stays unset.
+    /// check the tree is saved as [`TreeOrigin::Replayed`].
     pub(super) async fn ensure_genesis_merkle(
         &self,
         probe: &mut impl RebuildProbe,
@@ -1269,20 +1276,19 @@ impl SyncEngine {
         if scan_start == 0 {
             return Ok(());
         }
-        let has_tree_state = self.db.get_meta("tree_state")?.is_some();
-        let applied = self.tree_applied_height();
-        if has_tree_state
-            && self.db.merkle_from_genesis()
-            && applied.saturating_add(1) >= scan_start
-        {
-            return Ok(());
-        }
-        let end = scan_start - 1;
-        let start_from = if has_tree_state && self.db.merkle_from_genesis() {
-            applied.saturating_add(1)
+        let origin = match self.db.get_meta("tree_state")? {
+            Some(_) => self.db.tree_origin(),
+            None => TreeOrigin::Unknown,
+        };
+        // An unconfirmed replay is continued, not repeated: a later root covers
+        // all of it, and a mismatch resets the tree.
+        let resume = origin != TreeOrigin::Unknown;
+        let start_from = if resume {
+            self.tree_applied_height().saturating_add(1)
         } else {
             0
         };
+        let end = scan_start - 1;
         if start_from > end {
             return Ok(());
         }
@@ -1291,12 +1297,11 @@ impl SyncEngine {
              (note scan starts at {scan_start}; pre-history must still be in the tree)..."
         );
         let owned = self.owned_commitment_set()?;
-        let mut tree = if has_tree_state && self.db.merkle_from_genesis() {
+        let mut tree = if resume {
             self.load_money_tree()?
         } else {
             genesis_money_tree()
         };
-        let complete = has_tree_state && self.db.merkle_from_genesis();
         let mut snapshot = SnapshotRoot::within(start_from, end);
         let mut positions = Vec::new();
         let mut state = CommitmentApplyState {
@@ -1330,8 +1335,14 @@ impl SyncEngine {
                 positions.len()
             );
         }
-        let verified = self.confirm_snapshot(probe, snapshot).await?;
-        self.save_money_tree(&tree, end, complete || verified, &positions)
+        let confirmed =
+            self.confirm_snapshot(probe, snapshot).await? || origin == TreeOrigin::Confirmed;
+        let origin = if confirmed {
+            TreeOrigin::Confirmed
+        } else {
+            TreeOrigin::Replayed
+        };
+        self.save_money_tree(&tree, end, origin, &positions)
     }
 
     pub(super) fn trial_cursor(&self) -> Option<u32> {
@@ -1366,7 +1377,7 @@ impl SyncEngine {
         &self,
         tree: &MerkleTree,
         applied_height: u32,
-        merkle_from_genesis: bool,
+        origin: TreeOrigin,
         leaf_positions: &[([u8; 32], u32)],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut out = Vec::new();
@@ -1376,7 +1387,7 @@ impl SyncEngine {
             },
         )?;
         self.db
-            .save_money_tree_state(&out, applied_height, merkle_from_genesis, leaf_positions)?;
+            .save_money_tree_state(&out, applied_height, origin, leaf_positions)?;
         Ok(())
     }
 
@@ -1492,7 +1503,7 @@ impl SyncEngine {
                 return Ok(None);
             }
         };
-        self.save_money_tree(&tree, height, true, &[])?;
+        self.save_money_tree(&tree, height, TreeOrigin::Confirmed, &[])?;
         if anchor_tree_state_servable(height) {
             let _ = self.db.record_synced_block_hash(height, &verified_hash);
         }
@@ -2450,7 +2461,12 @@ impl SyncEngine {
                     verify_rebuilt_tree_state(state.tree, current_tip, &st)?;
                     // Match `drk`: checkpoint the tip so rewind/witness depth > 0 stay valid.
                     let _ = state.tree.checkpoint(current_tip as usize);
-                    self.save_money_tree(state.tree, current_tip, true, state.leaf_positions)?;
+                    self.save_money_tree(
+                        state.tree,
+                        current_tip,
+                        TreeOrigin::Confirmed,
+                        state.leaf_positions,
+                    )?;
                     return Ok((extra_appended, current_tip));
                 }
                 Err(ts_err) => {

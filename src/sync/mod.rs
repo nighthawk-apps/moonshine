@@ -48,7 +48,7 @@
 //!   anything matched
 
 use crate::client::LightwalletClient;
-use crate::db::WalletDb;
+use crate::db::{TreeOrigin, WalletDb};
 use darkfi_sdk::crypto::{MerkleNode, MerkleTree};
 use darkfi_sdk::pasta::pallas;
 

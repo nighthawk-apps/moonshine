@@ -80,6 +80,8 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
+pub use queries::TreeOrigin;
+
 /// SQLite `user_version` stamped on every wallet this build creates.
 /// A file at any other version is refused, so no upgrade path can mint a new
 /// `wrap_key` over existing rows. The one exception is a 3.2.10 wallet: same

@@ -1,5 +1,26 @@
 use super::*;
 
+/// What is known about the stored Money tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeOrigin {
+    /// It may lack the coins below the wallet's birthday.
+    Unknown,
+    /// Replayed from height 0, but the server had no root to compare with yet.
+    Replayed,
+    /// Replayed from height 0 or installed from a snapshot, with a matching root.
+    Confirmed,
+}
+
+impl TreeOrigin {
+    fn meta_value(self) -> Option<&'static [u8; 1]> {
+        match self {
+            Self::Unknown => None,
+            Self::Replayed => Some(b"0"),
+            Self::Confirmed => Some(b"1"),
+        }
+    }
+}
+
 impl WalletDb {
     /// Rows changed by the last statement. `INSERT OR IGNORE` that skipped is 0.
     pub fn changed(&self) -> bool {
@@ -143,14 +164,14 @@ impl WalletDb {
         self.delete_meta(&Self::omr_pool_meta_key(server_url, network))
     }
 
-    /// Atomically persist `tree_state`, `tree_applied_height`, `merkle_from_genesis`, and
+    /// Atomically persist `tree_state`, `tree_applied_height`, the tree's `origin`, and
     /// the leaf positions of owned notes in a single SQLite transaction, so a crash or an
     /// error cannot leave a note pointing into a tree that was never saved.
     pub fn save_money_tree_state(
         &self,
         tree_bytes: &[u8],
         applied_height: u32,
-        merkle_from_genesis: bool,
+        origin: TreeOrigin,
         leaf_positions: &[([u8; 32], u32)],
     ) -> SqlResult<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -168,17 +189,16 @@ impl WalletDb {
             "INSERT OR REPLACE INTO wallet_meta (key, value) VALUES ('tree_applied_height', ?1)",
             params![applied_height.to_le_bytes().as_slice()],
         )?;
-        if merkle_from_genesis {
-            tx.execute(
+        match origin.meta_value() {
+            Some(value) => tx.execute(
                 "INSERT OR REPLACE INTO wallet_meta (key, value) VALUES (?1, ?2)",
-                params![Self::META_MERKLE_FROM_GENESIS, b"1".as_slice()],
-            )?;
-        } else {
-            tx.execute(
+                params![Self::META_MERKLE_FROM_GENESIS, value.as_slice()],
+            )?,
+            None => tx.execute(
                 "DELETE FROM wallet_meta WHERE key = ?1",
                 params![Self::META_MERKLE_FROM_GENESIS],
-            )?;
-        }
+            )?,
+        };
         tx.commit()
     }
 
@@ -188,8 +208,18 @@ impl WalletDb {
     /// stored (Money `Custom(5)` / `TransferMerkleRootNotFound`).
     const META_MERKLE_FROM_GENESIS: &'static str = "merkle_from_genesis";
 
+    /// Whether the stored tree starts at height 0 and its root was seen on chain.
+    /// Spending needs this.
     pub fn merkle_from_genesis(&self) -> bool {
-        matches!(self.get_meta(Self::META_MERKLE_FROM_GENESIS), Ok(Some(v)) if v == b"1")
+        self.tree_origin() == TreeOrigin::Confirmed
+    }
+
+    pub fn tree_origin(&self) -> TreeOrigin {
+        match self.get_meta(Self::META_MERKLE_FROM_GENESIS) {
+            Ok(Some(v)) if v == b"1" => TreeOrigin::Confirmed,
+            Ok(Some(v)) if v == b"0" => TreeOrigin::Replayed,
+            _ => TreeOrigin::Unknown,
+        }
     }
 
     #[cfg(test)]

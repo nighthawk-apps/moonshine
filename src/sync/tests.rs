@@ -1467,6 +1467,8 @@ struct ScriptedChain {
     served: Vec<u32>,
     withheld: Option<u32>,
     tree_state_calls: Vec<u32>,
+    /// First height of every commitment request.
+    fetched_from: Vec<u32>,
 }
 
 impl ScriptedChain {
@@ -1477,6 +1479,7 @@ impl ScriptedChain {
             served: served.to_vec(),
             withheld: None,
             tree_state_calls: vec![],
+            fetched_from: vec![],
         }
     }
 
@@ -1525,6 +1528,7 @@ impl super::engine::RebuildProbe for ScriptedChain {
         pad_start: u32,
         pad_end: u32,
     ) -> Result<Vec<crate::client::proto::NoteCommitmentUpdate>, Box<dyn std::error::Error>> {
+        self.fetched_from.push(pad_start);
         Ok(self
             .coins
             .range(pad_start..=pad_end)
@@ -1614,6 +1618,52 @@ async fn genesis_backfill_marks_the_tree_complete_only_after_a_root_match() {
         .unwrap();
     assert!(!engine.db.merkle_from_genesis());
     assert_eq!(engine.tree_applied_height(), 2099);
+}
+
+/// A catch-up takes many windows. While the server cannot confirm the tree, each
+/// of them must continue the replay instead of starting it over at height 0.
+#[tokio::test]
+async fn an_unconfirmed_replay_is_continued_not_repeated() {
+    let mut chain = ScriptedChain::new(&[0, 5, 1024, 2047, 2060, 2100, 2200, 2300], &[2300]);
+    let engine = engine_owning(&chain, &[2060]);
+    let tip = ScriptedChain::tip(2300);
+    for (start, end) in [(2050, 2099), (2100, 2199)] {
+        engine
+            .ensure_genesis_merkle(&mut chain, start, 2300)
+            .await
+            .unwrap();
+        engine
+            .apply_note_commitments(&mut chain, start, end, &tip)
+            .await
+            .unwrap();
+        assert!(!engine.db.merkle_from_genesis(), "nothing confirmed it yet");
+    }
+    let from_genesis = chain.fetched_from.iter().filter(|h| **h == 0).count();
+    assert_eq!(from_genesis, 1, "{:?}", chain.fetched_from);
+
+    // The first root the server does have covers all of it.
+    engine
+        .apply_note_commitments(&mut chain, 2200, 2300, &tip)
+        .await
+        .unwrap();
+    assert!(engine.db.merkle_from_genesis());
+    // Dummy leaf, then the coins at 0, 5, 1024 and 2047.
+    assert_eq!(engine.db.leaf_position_for_test("tx2060"), Some(5));
+
+    // A coin the server withheld earlier shows at that root, and nothing is kept.
+    let mut chain = ScriptedChain::new(&[0, 5, 2060, 2100], &[2100]);
+    chain.withheld = Some(5);
+    let engine = engine_owning(&chain, &[]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap_err();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Unknown);
+    assert_eq!(engine.tree_applied_recorded(), None);
 }
 
 #[tokio::test]
@@ -1873,7 +1923,7 @@ fn commitment_updates_enforce_order_uniqueness_and_shape_and_save_atomically() {
         )
         .unwrap();
     let err = engine
-        .save_money_tree(&tree, 11, true, &positions)
+        .save_money_tree(&tree, 11, TreeOrigin::Confirmed, &positions)
         .unwrap_err();
     assert!(err.to_string().contains("simulated disk full"), "{err}");
     assert!(engine.db.get_meta("tree_state").unwrap().is_none());
@@ -1883,7 +1933,9 @@ fn commitment_updates_enforce_order_uniqueness_and_shape_and_save_atomically() {
         .db
         .exec_sql_for_test("DROP TRIGGER fail_leaf_pos;")
         .unwrap();
-    engine.save_money_tree(&tree, 11, true, &positions).unwrap();
+    engine
+        .save_money_tree(&tree, 11, TreeOrigin::Confirmed, &positions)
+        .unwrap();
     assert_eq!(engine.db.leaf_position_for_test("deadbeef"), Some(1));
 }
 
