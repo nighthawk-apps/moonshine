@@ -193,6 +193,9 @@ message CompactOutputBody {
   // 3=TransferV1, 4=AuthTokenMintV1, 5=AuthTokenFreezeV1, 6=TokenMintV1,
   // 7=BurnV1). Always recorded: 0 is FeeV1, never "unknown".
   uint32 func_code = 9;
+  // Unix time of the block in seconds, repeated on every output. 0 from a
+  // server that does not send it yet.
+  uint64 timestamp = 10;
 }
 
 // A compact representation of a DarkFi block, stripped of ZK proofs and

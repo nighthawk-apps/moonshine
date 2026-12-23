@@ -2185,6 +2185,8 @@ impl SyncEngine {
                         &token_hex,
                         note.memo.as_deref(),
                     )?;
+                    self.db
+                        .set_transaction_time(&tx_hash_hex, block.timestamp)?;
                     if fresh_note {
                         let (kind, detail) = match self.db.get_transaction(&tx_hash_hex) {
                             Ok(Some(row)) if row.direction == "outgoing" => {

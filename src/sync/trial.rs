@@ -7,6 +7,7 @@ pub(super) fn compact_blocks_from_output_bodies(
     struct HeightAcc {
         hash: Vec<u8>,
         prev_hash: Vec<u8>,
+        timestamp: u64,
         txs: BTreeMap<Vec<u8>, Vec<crate::client::proto::CompactOutput>>,
     }
     let mut by_height: BTreeMap<u32, HeightAcc> = BTreeMap::new();
@@ -38,6 +39,7 @@ pub(super) fn compact_blocks_from_output_bodies(
             std::collections::btree_map::Entry::Vacant(v) => v.insert(HeightAcc {
                 hash: body.hash,
                 prev_hash: body.prev_hash,
+                timestamp: body.timestamp,
                 txs: BTreeMap::new(),
             }),
             std::collections::btree_map::Entry::Occupied(o) => {
@@ -77,7 +79,7 @@ pub(super) fn compact_blocks_from_output_bodies(
             height,
             hash: acc.hash,
             prev_hash: acc.prev_hash,
-            timestamp: 0,
+            timestamp: acc.timestamp,
             txs: acc
                 .txs
                 .into_iter()

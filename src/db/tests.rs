@@ -767,6 +767,17 @@ fn test_invalidate_above_height_removes_transactions() {
 }
 
 #[test]
+fn a_transaction_shows_the_time_of_its_block() {
+    let db = WalletDb::in_memory().unwrap();
+    db.insert_transaction("hash_100", 100, "incoming", 1000, "DRK", None, None)
+        .unwrap();
+    db.set_transaction_time("hash_100", 1_766_000_000).unwrap();
+    db.set_transaction_time("hash_100", 0).unwrap();
+    let rows = db.list_transactions(1).unwrap();
+    assert_eq!(rows[0].timestamp, "2025-12-17 19:33:20");
+}
+
+#[test]
 fn test_insert_transaction_promotes_mempool_height() {
     let db = WalletDb::in_memory().unwrap();
     db.insert_transaction(

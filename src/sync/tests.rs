@@ -1741,6 +1741,7 @@ fn compact_blocks_from_output_bodies_validates_hashes_conflicts_and_duplicates()
         omr_clue: vec![],
         omr_metadata_enc: vec![],
         func_code: 0,
+        timestamp: 1_766_000_000,
     };
 
     // Valid bodies with distinct coins at the same height/tx.

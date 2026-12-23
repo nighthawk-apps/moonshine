@@ -1326,6 +1326,19 @@ impl WalletDb {
         Ok(())
     }
 
+    /// Date a transaction by its block. A new row starts with the time of the
+    /// scan. `block_time` is 0 from a server that does not send block times.
+    pub fn set_transaction_time(&self, hash: &str, block_time: u64) -> SqlResult<()> {
+        let Some(at) = i64::try_from(block_time).ok().filter(|at| *at > 0) else {
+            return Ok(());
+        };
+        self.conn.execute(
+            "UPDATE transactions SET timestamp = datetime(?2, 'unixepoch') WHERE hash = ?1",
+            params![hash, at],
+        )?;
+        Ok(())
+    }
+
     /// Insert a transaction record.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_transaction(
