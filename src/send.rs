@@ -567,19 +567,14 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     }
 
     let tx_hash = format!("{}", tx.hash());
+    let inputs = SpentInputs {
+        nullifiers: &built.spent_nullifiers,
+        commitments: &built.spent_commitments,
+    };
     if no_broadcast {
         // Stamp at the newest tip seen, not a lagging sync cursor, so the
         // hold outlasts a manual broadcast of the saved tx.
-        let reserved_at = w.db.reservation_height(None);
-        let mut marked = 0usize;
-        for nf in &built.spent_nullifiers {
-            marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);
-        }
-        for commit in &built.spent_commitments {
-            marked +=
-                w.db.reserve_note_by_commitment(commit, reserved_at)
-                    .unwrap_or(0);
-        }
+        let marked = inputs.reserve(&w.db, w.db.reservation_height(None));
         println!("Skipping broadcast (--no-broadcast).");
         println!(
             "Reserved {marked} local note update(s); hex at {}",
@@ -624,16 +619,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                     .await
                     .ok()
                     .map(|t| t.height);
-                let reserved_at = w.db.reservation_height(chain_tip);
-                let mut marked = 0usize;
-                for nf in &built.spent_nullifiers {
-                    marked += w.db.reserve_note(nf, reserved_at).unwrap_or(0);
-                }
-                for commit in &built.spent_commitments {
-                    marked +=
-                        w.db.reserve_note_by_commitment(commit, reserved_at)
-                            .unwrap_or(0);
-                }
+                let marked = inputs.reserve(&w.db, w.db.reservation_height(chain_tip));
                 if marked == 0 {
                     eprintln!(
                         "Warning: broadcast OK but no local notes marked spent — \
@@ -698,6 +684,29 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                     println!("UnifOMR clue hint stored (24h TTL) — confirm while LWD indexes.");
                 }
             }
+            Err(e) if e.may_have_landed() => {
+                eprintln!("TX hex written to {}", last_tx_path.display());
+                let chain_tip = broadcast_client
+                    .get_chain_tip()
+                    .await
+                    .ok()
+                    .map(|t| t.height);
+                inputs.reserve(&w.db, w.db.reservation_height(chain_tip));
+                w.db.insert_transaction(
+                    &tx_hash,
+                    0,
+                    "outgoing",
+                    amount_atomic as i64,
+                    &token,
+                    Some(&to),
+                    memo.as_deref(),
+                )?;
+                return Err(client::lost_answer_message(
+                    &tx_hash,
+                    &sync::redact_sync_error(&e.to_string()),
+                )
+                .into());
+            }
             Err(e) => {
                 eprintln!("TX hex written to {}", last_tx_path.display());
                 let hint_note = if has_omr_clues {
@@ -718,6 +727,27 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     println!("Explorer: {}/tx/{}", config.explorer_base_url(), tx_hash);
     println!("Last tx hex: {}", last_tx_path.display());
     Ok(())
+}
+
+/// The coins a transfer spends.
+struct SpentInputs<'a> {
+    nullifiers: &'a [Vec<u8>],
+    commitments: &'a [Vec<u8>],
+}
+
+impl SpentInputs<'_> {
+    /// Keep the coins out of the next send. Returns how many rows changed.
+    fn reserve(&self, db: &crate::db::WalletDb, height: u32) -> usize {
+        let by_nullifier = self.nullifiers.iter().map(|nf| db.reserve_note(nf, height));
+        let by_commitment = self
+            .commitments
+            .iter()
+            .map(|commitment| db.reserve_note_by_commitment(commitment, height));
+        by_nullifier
+            .chain(by_commitment)
+            .map(|rows| rows.unwrap_or(0))
+            .sum()
+    }
 }
 
 /// Compact indices of all non-self payment outputs across `total_outputs`
@@ -813,6 +843,41 @@ mod broadcast_helper_tests {
     use darkfi_sdk::crypto::pasta_prelude::PrimeField;
 
     use super::*;
+
+    #[test]
+    fn reserved_inputs_cannot_be_spent_again() {
+        let db = crate::db::WalletDb::in_memory().unwrap();
+        for (id, value) in [(1u8, 5), (2, 7), (3, 11)] {
+            db.insert_note(
+                &format!("tx{id}"),
+                0,
+                value,
+                "DRK",
+                &[id],
+                10,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&[id; 32]),
+                Some(&[id]),
+                None,
+            )
+            .unwrap();
+        }
+        let inputs = SpentInputs {
+            nullifiers: &[vec![1]],
+            commitments: &[vec![2; 32]],
+        };
+        assert_eq!(inputs.reserve(&db, 100), 2);
+        assert_eq!(db.confirmed_balance("DRK").unwrap(), 11);
+        // A transaction that never landed gives its coins back.
+        assert_eq!(db.release_stale_reservations(109, 8).unwrap(), 2);
+        assert_eq!(db.confirmed_balance("DRK").unwrap(), 23);
+    }
 
     #[test]
     fn test_payment_indices_from_self() {

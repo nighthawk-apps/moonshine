@@ -860,7 +860,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                     Err(e) => {
-                        let reason = sync::redact_sync_error(&e.to_string());
+                        let mut reason = sync::redact_sync_error(&e.to_string());
+                        if e.may_have_landed() {
+                            reason.push_str(" (the transaction may have been sent)");
+                        }
                         tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &reason);
                         return Err(format!("Broadcast failed: {reason}").into());
                     }

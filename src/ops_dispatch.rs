@@ -980,8 +980,8 @@ struct BroadcastRecord<'a> {
 }
 
 /// Reserve the spent inputs and add the history row for a transaction darkfid
-/// accepted, so neither a rejected clue nor a slow mempool poll lets a retry
-/// double-spend the same coins.
+/// accepted, or may have accepted, so neither a rejected clue, a slow mempool
+/// poll nor a lost answer lets a retry double-spend the same coins.
 fn record_accepted(
     db: &crate::db::WalletDb,
     record: &BroadcastRecord<'_>,
@@ -1179,7 +1179,7 @@ async fn broadcast_builder(
         (Vec::new(), Vec::new(), 0)
     };
 
-    let resp = client
+    let answer = client
         .send_transaction(
             raw,
             primary_clue.clone(),
@@ -1187,13 +1187,19 @@ async fn broadcast_builder(
             extra_clues.clone(),
             payment_index,
         )
-        .await?;
-    if let Err(rpc_err) = crate::client::check_send_response_error(&resp) {
-        return Err(format!("SendTransaction error: {rpc_err}").into());
+        .await;
+    match &answer {
+        Ok(resp) => crate::client::check_send_response_error(resp)
+            .map_err(|rpc_err| format!("SendTransaction error: {rpc_err}"))?,
+        Err(e) if !e.may_have_landed() => return Err(e.to_string().into()),
+        Err(_) => {}
     }
     let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
     let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
     spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
+    let clue_check = answer.as_ref().map_or(Ok(()), |resp| {
+        crate::client::check_send_clue_accepted(resp, &primary_clue, &extra_clues)
+    });
     let sent = record_accepted(
         &w.db,
         &BroadcastRecord {
@@ -1204,8 +1210,13 @@ async fn broadcast_builder(
         },
         &spent,
         w.db.reservation_height(chain_tip),
-        crate::client::check_send_clue_accepted(&resp, &primary_clue, &extra_clues),
+        clue_check,
     );
+    let resp = answer.map_err(|e| {
+        eprintln!("TX hex written to {}", last_tx_path.display());
+        let reason = crate::sync::redact_sync_error(&e.to_string());
+        crate::client::lost_answer_message(&tx_hash, &reason)
+    })?;
     let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
         resp.tx_hash
             .clone()

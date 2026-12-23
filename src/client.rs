@@ -526,8 +526,11 @@ impl LightwalletClient {
         omr_metadata_enc: Vec<u8>,
         extra_omr_clues: Vec<proto::OutputOmrClue>,
         omr_clue_output_index: u32,
-    ) -> Result<proto::SendResponse, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
+    ) -> Result<proto::SendResponse, SendError> {
+        let mut client = self.rpc().await.map_err(|e| SendError {
+            message: e.to_string(),
+            may_have_landed: false,
+        })?;
         let req = proto::RawTransaction {
             data: raw_tx,
             omr_clue,
@@ -535,8 +538,13 @@ impl LightwalletClient {
             omr_metadata_enc,
             extra_omr_clues,
         };
-        let response = client.send_transaction(req).await?;
-        Ok(response.into_inner())
+        match client.send_transaction(req).await {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) => Err(SendError {
+                may_have_landed: status_may_follow_a_broadcast(&status),
+                message: status.to_string(),
+            }),
+        }
     }
 
     /// Fetch a raw serialized transaction by hash (mempool or mined chain).
@@ -905,6 +913,56 @@ pub(crate) fn assemble_pir_responses(
     Ok(responses)
 }
 
+/// A `SendTransaction` call without an answer from darkfid.
+#[derive(Debug)]
+pub struct SendError {
+    message: String,
+    may_have_landed: bool,
+}
+
+impl SendError {
+    /// Whether the network may hold the transaction anyway. Its inputs must then
+    /// stay reserved, or a retry pays twice.
+    pub fn may_have_landed(&self) -> bool {
+        self.may_have_landed
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for SendError {}
+
+/// lightwalletd answers these codes before it hands the transaction to darkfid.
+/// Every other one, such as a lost connection or a timeout, can follow a
+/// broadcast that worked.
+fn status_may_follow_a_broadcast(status: &tonic::Status) -> bool {
+    use tonic::Code;
+    !matches!(
+        status.code(),
+        Code::InvalidArgument
+            | Code::ResourceExhausted
+            | Code::Unimplemented
+            | Code::Unauthenticated
+            | Code::PermissionDenied
+            | Code::FailedPrecondition
+            | Code::OutOfRange
+            | Code::NotFound
+    ) && !status.message().contains("pre-broadcast")
+}
+
+/// What to tell the user when [`SendError::may_have_landed`] is true.
+pub(crate) fn lost_answer_message(tx_hash: &str, reason: &str) -> String {
+    format!(
+        "lightwalletd did not confirm the broadcast ({reason}). The transaction may have been sent, \
+         so its coins stay reserved for {} blocks. Sync and look for {tx_hash} before you send again.",
+        crate::db::WalletDb::RESERVATION_GRACE_BLOCKS
+    )
+}
+
 /// Check `SendTransaction` RPC error string (`""` and `"0"` mean accepted).
 pub(crate) fn check_send_response_error(resp: &proto::SendResponse) -> Result<(), String> {
     if !resp.error.is_empty() && resp.error != "0" {
@@ -1011,6 +1069,45 @@ pub(crate) fn select_clue_key_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lost answer and a refusal need opposite handling: after the first the
+    /// coins of the transaction must stay reserved.
+    #[tokio::test]
+    async fn a_lost_answer_is_not_a_rejection() {
+        use tokio::io::AsyncReadExt;
+
+        async fn send(port: u16) -> SendError {
+            LightwalletClient::new(&format!("http://127.0.0.1:{port}"), None)
+                .send_transaction(vec![1], vec![], vec![], vec![], 0)
+                .await
+                .unwrap_err()
+        }
+        // The server takes the request and hangs up before it answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = [0u8; 4096];
+            assert!(socket.read(&mut seen).await.unwrap() > 0);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+        assert!(send(port).await.may_have_landed());
+        server.await.unwrap();
+        // Nothing listens there any more, so nothing was sent.
+        assert!(!send(port).await.may_have_landed());
+
+        let landed = |code, message: &str| {
+            status_may_follow_a_broadcast(&tonic::Status::new(code, message.to_string()))
+        };
+        assert!(landed(tonic::Code::Unavailable, "backend unavailable"));
+        assert!(landed(tonic::Code::DeadlineExceeded, "timeout after 30s"));
+        assert!(!landed(tonic::Code::InvalidArgument, "empty"));
+        assert!(!landed(tonic::Code::ResourceExhausted, "too many requests"));
+        assert!(!landed(
+            tonic::Code::Unavailable,
+            "SendTransaction pre-broadcast server busy"
+        ));
+    }
 
     #[test]
     fn proto_version_major_lockstep() {
