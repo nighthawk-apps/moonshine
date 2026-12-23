@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-scan"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "blake2b_simd",
  "chacha20poly1305",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-unifomr"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "blake3",
  "fhe",
