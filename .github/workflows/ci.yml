@@ -16,7 +16,7 @@ env:
   # its own warnings via [lints.rust].
   # Sibling path deps. DARKFI_PIN must match docs/darkfi-pin.md.
   DARKFI_PIN: 5d4ee050f62d6f4c36c4e0c87b09f7371fe04abd
-  LIGHTWALLETD_PIN: 67bb4e0cc11bb02f9f54b677443593e56c98e380
+  LIGHTWALLETD_PIN: 4d08f015b4ac2c66814209ddcb125b0d957c27c4
   BLACKHAWK_PIN: eafede03e46d9263263a5b5dcbb43ecc16345924
 
 # Path deps expect siblings:
