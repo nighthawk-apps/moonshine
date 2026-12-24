@@ -1963,3 +1963,99 @@ fn classify_optional_func_stream_ignores_only_unimplemented() {
     let other: Result<u32, Box<dyn std::error::Error>> = Err("transport error".into());
     assert!(classify_optional_func_stream(other).is_err());
 }
+
+/// A wallet synced to 5000 with a pending send meets a server at 500.
+async fn engine_after_a_chain_reset() -> SyncEngine {
+    let db = WalletDb::in_memory().unwrap();
+    db.insert_note(
+        "held",
+        0,
+        1000,
+        "DRK",
+        &[1],
+        10,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&[1; 32]),
+        Some(&[1]),
+        None,
+    )
+    .unwrap();
+    db.note_seen_tip(5_000).unwrap();
+    db.set_sync_height(5_000).unwrap();
+    db.reserve_note(&[1], db.reservation_height(None)).unwrap();
+    // Nothing on this path needs darkfid.
+    let url = crate::broadcast::tests::spawn_lightwalletd("http://127.0.0.1:1").await;
+    SyncEngine::new(db, &url, vec![], None, 0x01, false, false, false)
+}
+
+#[tokio::test]
+async fn a_tip_regression_restarts_the_hold_at_the_served_tip() {
+    use crate::broadcast::tests::TIP;
+    const GRACE: u32 = WalletDb::RESERVATION_GRACE_BLOCKS;
+    let engine = engine_after_a_chain_reset().await;
+    let result = engine.sync_once().await.unwrap();
+    assert!(result.rewound);
+    assert_eq!(engine.db.last_seen_tip(), Some(TIP));
+    assert_eq!(engine.db.confirmed_balance("DRK").unwrap(), 0);
+    let released = |tip| engine.db.release_stale_reservations(tip, GRACE).unwrap();
+    assert_eq!(released(TIP + GRACE), 0);
+    assert_eq!(released(TIP + GRACE + 1), 1);
+}
+
+/// The fallback deletes every note, so the scan has to start over to find
+/// them, and to confirm the sent transactions again.
+#[test]
+fn a_failed_rewind_rescans_from_the_start() {
+    let db = WalletDb::in_memory().unwrap();
+    db.insert_transaction("sent", 50, "outgoing", 300, "DRK", Some("alice"), None)
+        .unwrap();
+    db.set_sync_height(200).unwrap();
+    db.exec_sql_for_test(
+        "CREATE TRIGGER fail_rewind BEFORE DELETE ON wallet_meta \
+         WHEN OLD.key = 'tree_state' AND (SELECT COUNT(*) FROM sync_state WHERE last_synced_height = 200) \
+         AND (SELECT COUNT(*) FROM notes) > 0 \
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
+    )
+    .unwrap();
+    db.set_meta("tree_state", &[1]).unwrap();
+    db.insert_note(
+        "old",
+        0,
+        1000,
+        "DRK",
+        &[1],
+        10,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        db,
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        false,
+        false,
+    );
+    engine.perform_reorg_rewind(150).unwrap();
+    assert!(engine.db.list_unspent().unwrap().is_empty());
+    assert_eq!(engine.db.get_sync_state().unwrap().0, 0);
+    let row = engine.db.get_transaction("sent").unwrap().unwrap();
+    assert_eq!((row.block_height, row.direction.as_str()), (0, "outgoing"));
+}

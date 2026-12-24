@@ -189,7 +189,8 @@ mod tests {
         db.invalidate_above_height(4200).unwrap();
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 400);
         // Releasing stale reservation restores tx5 (proving it was not pruned).
-        assert_eq!(db.release_stale_reservations(5020, 8).unwrap(), 1);
+        let grace = WalletDb::RESERVATION_GRACE_BLOCKS;
+        assert_eq!(db.release_stale_reservations(5020, grace).unwrap(), 1);
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 900);
     }
 }

@@ -177,7 +177,9 @@ impl WalletDb {
         let tx = self.conn.unchecked_transaction()?;
         for (commitment, position) in leaf_positions {
             tx.execute(
-                "UPDATE notes SET leaf_position = ?1 WHERE commitment = ?2 AND spent = 0",
+                &format!(
+                    "UPDATE notes SET leaf_position = ?1 WHERE commitment = ?2 AND {SPENDABLE_OR_HELD}"
+                ),
                 params![position, commitment.as_slice()],
             )?;
         }
@@ -402,9 +404,18 @@ impl WalletDb {
     ) -> SqlResult<i64> {
         let wrapped_owner =
             owner_secret.map(|s| crate::secret_wrap::wrap_secret(s, &self.wrap_key));
+        // A rescan or a reorg deleted this coin while a pending send held it.
+        let held_at = match nullifier {
+            Some(nf) => self
+                .carried_holds()?
+                .into_iter()
+                .find(|(held, _)| held == nf)
+                .map(|(_, height)| height),
+            None => None,
+        };
         self.conn.execute(
-            "INSERT OR IGNORE INTO notes (tx_hash, output_index, value_raw, token_id, serial_number, nullifier, block_height, memo, coin_blind, value_blind, token_blind, spend_hook, user_data, leaf_position, commitment, owner_secret)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT OR IGNORE INTO notes (tx_hash, output_index, value_raw, token_id, serial_number, nullifier, block_height, memo, coin_blind, value_blind, token_blind, spend_hook, user_data, leaf_position, commitment, owner_secret, spent, reserved_height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17 IS NOT NULL, ?17)",
             params![
                 tx_hash,
                 output_index,
@@ -422,6 +433,7 @@ impl WalletDb {
                 leaf_position,
                 commitment,
                 wrapped_owner,
+                held_at,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -457,8 +469,13 @@ impl WalletDb {
     }
 
     /// Blocks after a broadcast reservation before sync may spend the note again.
-    /// Matches the mempool window in which an unconfirmed tx can still land.
-    pub const RESERVATION_GRACE_BLOCKS: u32 = 8;
+    ///
+    /// The tip we count from is the last *confirmed* block. darkfid confirms a
+    /// block only once the fork is `threshold` blocks past it (11 on mainnet, 6
+    /// on testnet), so a transaction mined at once already shows its nullifier
+    /// up to 11 blocks after the tip the hold was stamped with. A shorter grace
+    /// freed the coins of normal sends. The rest is time in the mempool.
+    pub const RESERVATION_GRACE_BLOCKS: u32 = 40;
 
     /// Height to record for a broadcast reservation: the later of the wallet's
     /// synced height and the server's chain tip. Sync releases a reservation
@@ -474,17 +491,106 @@ impl WalletDb {
             .max(chain_tip.unwrap_or(0))
     }
 
-    /// Highest chain tip any sync has read from lightwalletd.
+    /// Chain tip the latest sync read from lightwalletd.
     pub fn last_seen_tip(&self) -> Option<u32> {
         let raw = self.get_meta(LAST_SEEN_TIP_KEY).ok()??;
         Some(u32::from_le_bytes(raw.get(..4)?.try_into().ok()?))
     }
 
+    /// Record the served chain tip, and restart any hold stamped above it there.
+    ///
+    /// After a chain reset such a hold would last until the new chain reached
+    /// the old height. It restarts at the tip and not at the height a rewind
+    /// goes back to, because the rescan up to the tip would then outlast it.
     pub fn note_seen_tip(&self, tip: u32) -> SqlResult<()> {
-        if self.last_seen_tip().is_some_and(|seen| seen >= tip) {
-            return Ok(());
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            &format!("UPDATE notes SET reserved_height = ?1 WHERE {HELD} AND reserved_height > ?1"),
+            params![tip],
+        )?;
+        let mut carried = self.carried_holds()?;
+        if carried.iter().any(|(_, height)| *height > tip) {
+            for (_, height) in &mut carried {
+                *height = tip.min(*height);
+            }
+            self.set_carried_holds(&carried)?;
         }
-        self.set_meta(LAST_SEEN_TIP_KEY, &tip.to_le_bytes())
+        if self.last_seen_tip() != Some(tip) {
+            self.set_meta(LAST_SEEN_TIP_KEY, &tip.to_le_bytes())?;
+        }
+        tx.commit()
+    }
+
+    /// Holds of deleted notes, as `(nullifier, reserved_height)`. A rescan and a
+    /// reorg delete notes that the next sync finds again, and a pending send may
+    /// still spend them. [`Self::insert_note`] puts the hold back.
+    fn carried_holds(&self) -> SqlResult<Vec<(Vec<u8>, u32)>> {
+        let raw = self.get_meta(CARRIED_HOLDS_KEY)?.unwrap_or_default();
+        let mut rest = raw.as_slice();
+        let mut out = Vec::new();
+        while let Some((height, tail)) = rest.split_first_chunk::<4>()
+            && let Some((len, tail)) = tail.split_first()
+            && let Some((nullifier, tail)) = tail.split_at_checked(usize::from(*len))
+        {
+            out.push((nullifier.to_vec(), u32::from_le_bytes(*height)));
+            rest = tail;
+        }
+        Ok(out)
+    }
+
+    fn set_carried_holds(&self, holds: &[(Vec<u8>, u32)]) -> SqlResult<()> {
+        if holds.is_empty() {
+            return self.delete_meta(CARRIED_HOLDS_KEY);
+        }
+        let mut raw = Vec::new();
+        for (nullifier, height) in holds {
+            let Ok(len) = u8::try_from(nullifier.len()) else {
+                continue;
+            };
+            raw.extend_from_slice(&height.to_le_bytes());
+            raw.push(len);
+            raw.extend_from_slice(nullifier);
+        }
+        self.set_meta(CARRIED_HOLDS_KEY, &raw)
+    }
+
+    /// Carry the holds of notes above `height`, or of all notes, which the
+    /// caller is about to delete in the same SQLite transaction.
+    fn carry_holds_above(&self, height: Option<u32>) -> SqlResult<()> {
+        let mut holds = self.carried_holds()?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT nullifier, reserved_height FROM notes \
+             WHERE {HELD} AND nullifier IS NOT NULL AND (?1 IS NULL OR block_height > ?1)"
+        ))?;
+        let rows = stmt.query_map(params![height], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        for row in rows {
+            let (nullifier, height) = row?;
+            holds.retain(|(held, _)| *held != nullifier);
+            holds.push((nullifier, height));
+        }
+        self.set_carried_holds(&holds)
+    }
+
+    /// Hold a coin that a raw transaction spends, from `height` on.
+    ///
+    /// Unlike [`Self::reserve_note`] this moves an existing hold, which may date
+    /// from a `send --no-broadcast` long ago. A coin whose spend is confirmed,
+    /// or that was marked spent without a hold, is left alone. Returns the
+    /// value and token of the coin if it is held now.
+    pub fn hold_note(&self, nullifier: &[u8], height: u32) -> SqlResult<Option<(i64, String)>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                &format!(
+                    "UPDATE notes SET spent = 1, reserved_height = ?2 \
+                     WHERE nullifier = ?1 AND {SPENDABLE_OR_HELD} RETURNING value_raw, token_id"
+                ),
+                params![nullifier, height],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
     }
 
     /// Reserve a note at `height` so the next send cannot reuse it before the
@@ -515,6 +621,12 @@ impl WalletDb {
             return Ok(0);
         }
         let oldest_kept = tip - grace;
+        let mut carried = self.carried_holds()?;
+        let count = carried.len();
+        carried.retain(|(_, height)| *height >= oldest_kept);
+        if carried.len() != count {
+            self.set_carried_holds(&carried)?;
+        }
         let rows = self.conn.execute(
             "UPDATE notes SET spent = 0, reserved_height = NULL \
              WHERE spent = 1 AND spent_height IS NULL AND reserved_height IS NOT NULL \
@@ -1031,11 +1143,21 @@ impl WalletDb {
         Ok(out)
     }
 
-    /// Clear notes/tx history and Merkle tree, then rewind sync height (rescan).
+    /// Clear notes, received history and the Merkle tree, then rewind the sync
+    /// height (rescan).
+    ///
+    /// Two things are not on the chain and stay. Sent transactions keep their
+    /// recipient and memo, and the scan confirms them again. Coins of a pending
+    /// send are held again when the scan finds them.
     pub fn reset_for_rescan(&self, height: u32) -> SqlResult<()> {
         let tx = self.conn.unchecked_transaction()?;
+        self.carry_holds_above(None)?;
         tx.execute("DELETE FROM notes", [])?;
-        tx.execute("DELETE FROM transactions", [])?;
+        tx.execute("DELETE FROM transactions WHERE direction <> 'outgoing'", [])?;
+        tx.execute(
+            "UPDATE transactions SET block_height = 0 WHERE block_height > ?1",
+            params![height],
+        )?;
         tx.execute(
             "DELETE FROM wallet_meta WHERE key IN \
              ('tree_state', 'tree_applied_height', ?1, 'trial_synced_height', ?2, ?3)",
@@ -1063,7 +1185,8 @@ impl WalletDb {
         Ok(())
     }
 
-    /// Invalidate notes and transactions above a given height (reorg recovery).
+    /// Invalidate notes and received transactions above a given height, and mark
+    /// sent ones unconfirmed (reorg recovery).
     ///
     /// Runs inside an atomic SQLite transaction. Preserves confirmed data below
     /// the fork point while clearing the Merkle frontier (`tree_state`,
@@ -1076,10 +1199,19 @@ impl WalletDb {
         let prev_trial = self.get_meta("trial_synced_height")?;
 
         let tx = self.conn.unchecked_transaction()?;
+        // A pending send may still land on the new chain, so a hold outlives the
+        // reorg even if the note itself does not.
+        self.carry_holds_above(Some(height))?;
         let notes_deleted =
             tx.execute("DELETE FROM notes WHERE block_height > ?1", params![height])?;
         let txs_deleted = tx.execute(
-            "DELETE FROM transactions WHERE block_height > ?1",
+            "DELETE FROM transactions WHERE block_height > ?1 AND direction <> 'outgoing'",
+            params![height],
+        )?;
+        // A sent transaction is unconfirmed again. Its recipient and memo are
+        // not on the chain, so the row stays for the scan to confirm.
+        tx.execute(
+            "UPDATE transactions SET block_height = 0 WHERE block_height > ?1",
             params![height],
         )?;
         // Unspend only notes whose nullifier was in a block above the fork.
@@ -1091,15 +1223,12 @@ impl WalletDb {
              WHERE spent = 1 AND spent_height IS NOT NULL AND spent_height > ?1",
             params![height],
         )?;
-        // Release pending broadcast reservations placed on blocks above the fork.
+        // Clear cached leaf positions on surviving unspent and held notes because
+        // the Merkle frontier is dropped below and will be rebuilt on next sync.
         tx.execute(
-            "UPDATE notes SET spent = 0, reserved_height = NULL \
-             WHERE spent_height IS NULL AND reserved_height IS NOT NULL AND reserved_height > ?1",
-            params![height],
+            &format!("UPDATE notes SET leaf_position = NULL WHERE {SPENDABLE_OR_HELD}"),
+            [],
         )?;
-        // Clear cached leaf positions on surviving unspent notes because the
-        // Merkle frontier is dropped below and will be rebuilt on next sync.
-        tx.execute("UPDATE notes SET leaf_position = NULL WHERE spent = 0", [])?;
         // The Merkle frontier included the orphaned blocks. Drop tree_state,
         // tree_applied_height, and merkle_from_genesis together so ensure_genesis_merkle
         // rebuilds cleanly from genesis instead of appending onto an empty/stale tree.
@@ -1464,3 +1593,10 @@ impl WalletDb {
 }
 
 const LAST_SEEN_TIP_KEY: &str = "last_seen_tip";
+const CARRIED_HOLDS_KEY: &str = "carried_holds";
+
+/// SQL: a broadcast reserved the note, and its nullifier is not on chain yet.
+const HELD: &str = "(spent = 1 AND spent_height IS NULL AND reserved_height IS NOT NULL)";
+/// SQL: the note is unspent, or will be again if the send that holds it fails.
+pub(super) const SPENDABLE_OR_HELD: &str =
+    "(spent = 0 OR (spent_height IS NULL AND reserved_height IS NOT NULL))";

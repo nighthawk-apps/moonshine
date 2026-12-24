@@ -875,7 +875,9 @@ mod broadcast_helper_tests {
         assert_eq!(inputs.reserve(&db, 100), 2);
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 11);
         // A transaction that never landed gives its coins back.
-        assert_eq!(db.release_stale_reservations(109, 8).unwrap(), 2);
+        let grace = crate::db::WalletDb::RESERVATION_GRACE_BLOCKS;
+        let released = db.release_stale_reservations(101 + grace, grace);
+        assert_eq!(released.unwrap(), 2);
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 23);
     }
 

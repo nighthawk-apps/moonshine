@@ -374,10 +374,11 @@ impl WalletDb {
     /// which is important during sync when notes are discovered before tree positions
     /// are assigned.
     pub fn list_owned_commitments(&self) -> SqlResult<Vec<Vec<u8>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT commitment FROM notes WHERE spent = 0 \
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT commitment FROM notes WHERE {} \
              AND commitment IS NOT NULL AND length(commitment) = 32",
-        )?;
+            super::queries::SPENDABLE_OR_HELD
+        ))?;
         let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
         rows.collect()
     }

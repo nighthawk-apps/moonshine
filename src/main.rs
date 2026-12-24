@@ -22,6 +22,7 @@ use std::io::IsTerminal;
 use std::str::FromStr;
 
 mod amount;
+mod broadcast;
 mod client;
 mod coins;
 mod config;
@@ -793,81 +794,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     );
                     (0u32, Vec::new(), Vec::new())
                 };
-                tx_status::phase("broadcast");
-                let tx_hash = tx_hash_hex(&raw_tx);
-                let fallback_hash_bytes = tx_hash_bytes(&raw_tx);
-                match client
-                    .send_transaction(
-                        raw_tx,
-                        omr_clue.clone(),
-                        vec![],
-                        extra_omr_clues.clone(),
-                        omr_clue_output_index,
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        if let Err(rpc_err) = client::check_send_response_error(&resp) {
-                            tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &rpc_err);
-                            return Err(format!("Broadcast error: {rpc_err}").into());
-                        } else if let Err(clue_err) =
-                            client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
-                        {
-                            tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &clue_err);
-                            return Err(format!("Broadcast error: {clue_err}").into());
-                        } else {
-                            let hash_bytes = if resp.tx_hash.len() == 32 {
-                                resp.tx_hash.clone()
-                            } else {
-                                fallback_hash_bytes.unwrap_or_default()
-                            };
-                            match client.confirm_transaction_in_mempool(&hash_bytes).await {
-                                Ok(()) => {
-                                    if resp.clue_accepted {
-                                        println!(
-                                            "Broadcasted via lightwalletd (confirmed in mempool; UnifOMR clue hint stored, 24h TTL)"
-                                        );
-                                    } else {
-                                        println!(
-                                            "Broadcasted via lightwalletd (confirmed in mempool; awaiting block confirmation)."
-                                        );
-                                    }
-                                    tx_status::emit(
-                                        "broadcast",
-                                        "broadcast",
-                                        "success",
-                                        "confirming",
-                                        &tx_hash,
-                                        Some(0),
-                                        "",
-                                        None,
-                                        "",
-                                        "",
-                                    );
-                                }
-                                Err(e) => {
-                                    let reason =
-                                        format!("not confirmed in lightwalletd mempool: {e}");
-                                    tx_status::emit_failure(
-                                        "broadcast",
-                                        "broadcast",
-                                        &tx_hash,
-                                        &reason,
-                                    );
-                                    return Err(format!("Broadcast error: {reason}").into());
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let mut reason = sync::redact_sync_error(&e.to_string());
-                        if e.may_have_landed() {
-                            reason.push_str(" (the transaction may have been sent)");
-                        }
-                        tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &reason);
-                        return Err(format!("Broadcast failed: {reason}").into());
-                    }
-                }
+                broadcast::broadcast_raw_tx(
+                    &mut client,
+                    maybe_wallet.as_ref(),
+                    raw_tx,
+                    omr_clue_output_index,
+                    omr_clue,
+                    extra_omr_clues,
+                )
+                .await?;
             }
             TxSubcommand::Inspect { file, verify } => {
                 let path = file.unwrap_or_else(|| wallet::Wallet::last_tx_path(&args.wallet_name));
@@ -1152,6 +1087,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             w.db.reset_for_rescan(0)?;
             println!(
                 "Wallet state cleared and sync reset for birthday height {}. \
+                 Sent transactions are kept. \
                  Run `moonshine sync` to rescan notes and restore the Money Merkle tree.",
                 birthday
             );
@@ -1480,23 +1416,6 @@ fn confirm_wallet_delete(name: &str) -> Result<(), Box<dyn Error>> {
         return Err("Wallet not deleted.".into());
     }
     Ok(())
-}
-
-fn tx_hash_hex(raw: &[u8]) -> String {
-    use darkfi::tx::Transaction;
-    use darkfi_serial::Decodable;
-    match Transaction::decode(&mut std::io::Cursor::new(raw)) {
-        Ok(tx) => format!("{}", tx.hash()),
-        Err(_) => "-".into(),
-    }
-}
-
-fn tx_hash_bytes(raw: &[u8]) -> Option<Vec<u8>> {
-    use darkfi::tx::Transaction;
-    use darkfi_serial::Decodable;
-    Transaction::decode(&mut std::io::Cursor::new(raw))
-        .ok()
-        .map(|tx| tx.hash().inner().to_vec())
 }
 
 fn display_kind<'a>(kind: &'a str, direction: &'a str) -> &'a str {

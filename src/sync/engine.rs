@@ -76,7 +76,9 @@ impl SyncEngine {
 
         let tip = client.get_chain_tip().await?;
         let tip_height = tip.height;
-        let _ = self.db.note_seen_tip(tip_height);
+        // Before the regression check: a lower tip moves the holds down to it,
+        // and the rewind below then leaves them alone.
+        self.db.note_seen_tip(tip_height)?;
 
         let (last_synced, birthday) = self.db.get_sync_state()?;
 
@@ -469,7 +471,8 @@ impl SyncEngine {
                     "Failed to invalidate above {}: {e} — falling back to full rescan",
                     rewind_to
                 );
-                if let Err(reset_err) = self.db.reset_for_rescan(rewind_to) {
+                // This deletes every note, so the scan has to start over.
+                if let Err(reset_err) = self.db.reset_for_rescan(0) {
                     tracing::error!(
                         "reset_for_rescan also failed: {reset_err} — setting sync height only"
                     );

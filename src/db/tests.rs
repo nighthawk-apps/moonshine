@@ -1,6 +1,8 @@
 #[allow(unused_imports)]
 use super::*;
 
+const GRACE: u32 = WalletDb::RESERVATION_GRACE_BLOCKS;
+
 #[test]
 fn test_db_initialize() {
     let db = WalletDb::in_memory().unwrap();
@@ -377,13 +379,19 @@ fn test_release_stale_reservations_keeps_confirmed_spends() {
     assert_eq!(db.reserve_note(&[1], 100).unwrap(), 1);
     assert_eq!(db.mark_note_spent_at(&[2], Some(100)).unwrap(), 1);
     // Still inside the grace window.
-    assert_eq!(db.release_stale_reservations(107, 8).unwrap(), 0);
+    assert_eq!(db.release_stale_reservations(99 + GRACE, GRACE).unwrap(), 0);
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
     // Chain moved on; the unconfirmed reservation is spendable again.
-    assert_eq!(db.release_stale_reservations(109, 8).unwrap(), 1);
+    assert_eq!(
+        db.release_stale_reservations(101 + GRACE, GRACE).unwrap(),
+        1
+    );
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 1000);
     // Confirmed spend stays spent.
-    assert_eq!(db.release_stale_reservations(200, 8).unwrap(), 0);
+    assert_eq!(
+        db.release_stale_reservations(200 + GRACE, GRACE).unwrap(),
+        0
+    );
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 1000);
 }
 
@@ -753,17 +761,39 @@ fn test_invalidate_above_height_removes_transactions() {
     let db = WalletDb::in_memory().unwrap();
     db.insert_transaction("hash_100", 100, "incoming", 1000, "DRK", None, None)
         .unwrap();
-    db.insert_transaction("hash_200", 200, "outgoing", 500, "DRK", None, None)
-        .unwrap();
+    db.insert_transaction(
+        "hash_200",
+        200,
+        "outgoing",
+        500,
+        "DRK",
+        Some("alice"),
+        Some("rent"),
+    )
+    .unwrap();
     db.insert_transaction("hash_300", 300, "incoming", 200, "DRK", None, None)
         .unwrap();
 
     let (_, txs_del) = db.invalidate_above_height(150).unwrap();
-    assert_eq!(txs_del, 2);
+    assert_eq!(txs_del, 1);
 
     let remaining = db.list_transactions(100).unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].hash, "hash_100");
+    let heights: Vec<_> = remaining
+        .iter()
+        .map(|tx| (tx.hash.as_str(), tx.block_height))
+        .collect();
+    // The sent transaction is unconfirmed again, not forgotten.
+    assert_eq!(heights, [("hash_100", 100), ("hash_200", 0)]);
+
+    // The new chain mines it, and the scan finds its change.
+    assert_eq!(db.confirm_transaction("hash_200", 160).unwrap(), 1);
+    db.upsert_incoming_transaction("hash_200", 160, 40, "DRK", None)
+        .unwrap();
+    let row = db.get_transaction("hash_200").unwrap().unwrap();
+    assert_eq!((row.direction.as_str(), row.value_raw), ("outgoing", 500));
+    assert_eq!(row.block_height, 160);
+    assert_eq!(row.counterparty.as_deref(), Some("alice"));
+    assert_eq!(row.memo.as_deref(), Some("rent"));
 }
 
 #[test]
@@ -1189,7 +1219,7 @@ fn reservation_height_uses_chain_tip_when_wallet_lags() {
     assert_eq!(db.reserve_note(&[3], at).unwrap(), 1);
     // The next sync sees tip 505: a reservation stamped at the old sync height
     // (100) would be released here, before the sync scans up to the spend.
-    assert_eq!(db.release_stale_reservations(505, 8).unwrap(), 0);
+    assert_eq!(db.release_stale_reservations(505, GRACE).unwrap(), 0);
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
     // No tip from the server falls back to the synced height; never lower.
     assert_eq!(db.reservation_height(None), 100);
@@ -1200,9 +1230,8 @@ fn reservation_height_uses_chain_tip_when_wallet_lags() {
 fn reservation_height_falls_back_to_last_seen_tip() {
     let db = WalletDb::in_memory().unwrap();
     assert_eq!(db.reservation_height(None), 0);
-    db.note_seen_tip(5_000).unwrap();
-    // Older tips never lower it.
     db.note_seen_tip(4_000).unwrap();
+    db.note_seen_tip(5_000).unwrap();
     assert_eq!(db.last_seen_tip(), Some(5_000));
     // Tip read failed after broadcast: still stamped at the newest known tip.
     assert_eq!(db.reservation_height(None), 5_000);
@@ -1557,4 +1586,197 @@ fn anchor_pruning_keeps_snapshot_anchors() {
     assert!(anchors.contains(&(interval, [0xaa; 32])));
     assert!(anchors.contains(&(2 * interval, [0xbb; 32])));
     assert_eq!(anchors.last().unwrap().0, 2 * interval + 300);
+}
+
+/// A 1000 DRK note whose serial, nullifier and commitment follow from `id`.
+fn insert_simple_note(db: &WalletDb, id: u8, height: u32) {
+    db.insert_note(
+        &format!("note{id}"),
+        0,
+        1000,
+        "DRK",
+        &[id],
+        height,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&[id; 32]),
+        Some(&[id]),
+        Some(&[9u8; 32]),
+    )
+    .unwrap();
+}
+
+/// The served tip is the last confirmed block. A mainnet transaction is
+/// proposed up to 11 blocks above it, and may wait in the mempool before that.
+#[test]
+fn a_hold_outlasts_the_wait_for_confirmation() {
+    let db = WalletDb::in_memory().unwrap();
+    insert_simple_note(&db, 1, 10);
+    db.reserve_note(&[1], 100).unwrap();
+    let mined_at = 100 + 11 + 5;
+    assert_eq!(db.release_stale_reservations(mined_at, GRACE).unwrap(), 0);
+}
+
+/// The transaction may still be in the mempool of the new chain.
+#[test]
+fn a_reorg_keeps_the_hold_of_a_pending_send() {
+    let db = WalletDb::in_memory().unwrap();
+    insert_simple_note(&db, 1, 10);
+    // Created above the fork: the row goes, and the scan finds the coin again.
+    insert_simple_note(&db, 2, 115);
+    db.reserve_note(&[1], 120).unwrap();
+    db.reserve_note(&[2], 120).unwrap();
+
+    db.invalidate_above_height(110).unwrap();
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
+    insert_simple_note(&db, 2, 114);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
+
+    // Both come back once the chain has passed the hold.
+    assert_eq!(
+        db.release_stale_reservations(120 + GRACE, GRACE).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.release_stale_reservations(121 + GRACE, GRACE).unwrap(),
+        2
+    );
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
+}
+
+/// After a chain reset the old tip means nothing. A hold stamped with it would
+/// last until the new chain got there.
+#[test]
+fn a_lower_tip_lowers_the_holds_with_it() {
+    let db = WalletDb::in_memory().unwrap();
+    insert_simple_note(&db, 1, 10);
+    insert_simple_note(&db, 2, 10);
+    insert_simple_note(&db, 3, 10);
+    db.note_seen_tip(5_000).unwrap();
+    db.reserve_note(&[1], db.reservation_height(None)).unwrap();
+    db.reserve_note(&[2], 290).unwrap();
+    db.mark_note_spent_at(&[3], Some(4_000)).unwrap();
+
+    db.note_seen_tip(300).unwrap();
+    assert_eq!(db.last_seen_tip(), Some(300));
+    assert_eq!(db.reservation_height(None), 300);
+    // The hold restarts at the current tip. A lower one keeps its height.
+    let released = |tip| db.release_stale_reservations(tip, GRACE).unwrap();
+    assert_eq!(released(290 + GRACE), 0);
+    assert_eq!(released(291 + GRACE), 1);
+    assert_eq!(released(300 + GRACE), 0);
+    assert_eq!(released(301 + GRACE), 1);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
+}
+
+/// The chain knows nothing about who was paid, or what the memo said.
+#[test]
+fn a_rescan_keeps_sent_transactions() {
+    let db = WalletDb::in_memory().unwrap();
+    db.insert_transaction(
+        "sent",
+        50,
+        "outgoing",
+        300,
+        "DRK",
+        Some("alice"),
+        Some("rent"),
+    )
+    .unwrap();
+    db.insert_transaction("got", 60, "incoming", 500, "DRK", None, None)
+        .unwrap();
+    db.reset_for_rescan(0).unwrap();
+
+    let rows = db.list_transactions(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].hash.as_str(), rows[0].block_height), ("sent", 0));
+
+    // The scan finds the change of the payment.
+    db.upsert_incoming_transaction("sent", 51, 700, "DRK", None)
+        .unwrap();
+    let row = db.get_transaction("sent").unwrap().unwrap();
+    assert_eq!((row.direction.as_str(), row.value_raw), ("outgoing", 300));
+    assert_eq!(row.block_height, 51);
+    assert_eq!(row.counterparty.as_deref(), Some("alice"));
+    assert_eq!(row.memo.as_deref(), Some("rent"));
+}
+
+/// A rescan deletes every note and finds it again. The coins of a pending send
+/// must not become spendable on the way.
+#[test]
+fn a_rescan_keeps_the_hold_of_a_pending_send() {
+    let db = WalletDb::in_memory().unwrap();
+    for id in 1..=3 {
+        insert_simple_note(&db, id, 10);
+    }
+    db.reserve_note(&[1], 120).unwrap();
+    db.reserve_note(&[2], 120).unwrap();
+
+    // Twice: a second rescan before the first sync finds no notes to read.
+    db.reset_for_rescan(0).unwrap();
+    db.reset_for_rescan(0).unwrap();
+    for id in 1..=3 {
+        insert_simple_note(&db, id, 10);
+        assert!(db.changed(), "the scan counts a found note");
+    }
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 1000);
+
+    // One send lands, the other never does.
+    assert_eq!(db.mark_note_spent_at(&[1], Some(125)).unwrap(), 1);
+    assert_eq!(
+        db.release_stale_reservations(121 + GRACE, GRACE).unwrap(),
+        1
+    );
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
+
+    // An expired hold does not come back with the next rescan.
+    db.reset_for_rescan(0).unwrap();
+    insert_simple_note(&db, 2, 10);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 1000);
+}
+
+/// A tree rebuilt while a coin is held must mark that coin too, or it cannot
+/// be spent once the hold ends.
+#[test]
+fn a_held_note_keeps_its_place_in_the_tree() {
+    let db = WalletDb::in_memory().unwrap();
+    insert_simple_note(&db, 1, 10);
+    insert_simple_note(&db, 2, 10);
+    db.reserve_note(&[1], 100).unwrap();
+    db.mark_note_spent_at(&[2], Some(90)).unwrap();
+    assert_eq!(db.list_owned_commitments().unwrap(), [vec![1u8; 32]]);
+    db.save_money_tree_state(&[0xAA], 100, TreeOrigin::Confirmed, &[([1; 32], 7)])
+        .unwrap();
+    db.release_stale_reservations(101 + GRACE, GRACE).unwrap();
+    assert_eq!(db.leaf_position_for_test("note1"), Some(7));
+}
+
+/// Broadcasting a raw transaction moves an old hold up. It must not touch a
+/// confirmed spend, or a coin spent before holds existed: a hold on either
+/// would lapse and make a spent coin look spendable.
+#[test]
+fn holding_a_coin_leaves_finished_spends_alone() {
+    let db = WalletDb::in_memory().unwrap();
+    for id in 1..=4 {
+        insert_simple_note(&db, id, 10);
+    }
+    db.reserve_note(&[2], 100).unwrap();
+    db.mark_note_spent_at(&[3], Some(90)).unwrap();
+    db.mark_note_spent(&[4]).unwrap();
+    let held = |id: u8| db.hold_note(&[id], 500).unwrap();
+    let coin = Some((1000, "DRK".to_string()));
+    assert_eq!(held(1), coin);
+    assert_eq!(held(2), coin);
+    assert_eq!(held(3), None);
+    assert_eq!(held(4), None);
+    assert_eq!(held(5), None);
+    let released = |tip| db.release_stale_reservations(tip, GRACE).unwrap();
+    assert_eq!(released(500 + GRACE), 0);
+    assert_eq!(released(501 + GRACE), 2);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
 }
