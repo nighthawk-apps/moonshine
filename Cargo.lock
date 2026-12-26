@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-scan"
-version = "0.4.11"
+version = "0.4.12"
 dependencies = [
  "blake2b_simd",
  "chacha20poly1305",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "blackhawk-unifomr"
-version = "0.4.11"
+version = "0.4.12"
 dependencies = [
  "blake3",
  "fhe",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "darkfi-lightwalletd"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "bincode 1.3.3",
  "blackhawk-unifomr",
@@ -1839,7 +1839,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5aff1f0186c59926b5e4200b54134f866e60357cc81a4d75b2123076ce1cbaf"
 dependencies = [
  "derive-deftly-macros",
- "heck 0.4.1",
+ "heck 0.5.0",
 ]
 
 [[package]]
@@ -1848,9 +1848,9 @@ version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a55ae0ea66831b3b723247bb90ec652458772f4fbe79dd329dd58678f41d78e"
 dependencies = [
- "heck 0.4.1",
- "indexmap 1.9.3",
- "itertools 0.14.0",
+ "heck 0.5.0",
+ "indexmap 2.15.0",
+ "itertools 0.15.0",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "moonshine"
-version = "3.3.5"
+version = "3.4.0"
 dependencies = [
  "argon2",
  "arti-client",
@@ -4696,8 +4696,8 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "heck 0.4.1",
- "itertools 0.14.0",
+ "heck 0.5.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -4718,7 +4718,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6160,7 +6160,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
