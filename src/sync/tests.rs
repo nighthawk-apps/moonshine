@@ -1789,6 +1789,26 @@ fn compact_blocks_from_output_bodies_validates_hashes_conflicts_and_duplicates()
     ])
     .unwrap_err();
     assert!(err.contains("repeated"), "{err}");
+
+    // Conflicting non-zero timestamp at one height rejected.
+    let mut different_ts = mk_body(10, vec![1; 32], vec![0; 32], 0xA2, 0x02);
+    different_ts.timestamp = 1_766_000_001;
+    let err = compact_blocks_from_output_bodies(vec![
+        mk_body(10, vec![1; 32], vec![0; 32], 0xA1, 0x01),
+        different_ts,
+    ])
+    .unwrap_err();
+    assert!(err.contains("disagree on timestamp"), "{err}");
+
+    // Zero timestamp followed by non-zero fills the block timestamp.
+    let mut zero_ts = mk_body(10, vec![1; 32], vec![0; 32], 0xA1, 0x01);
+    zero_ts.timestamp = 0;
+    let blocks = compact_blocks_from_output_bodies(vec![
+        zero_ts,
+        mk_body(10, vec![1; 32], vec![0; 32], 0xA2, 0x02),
+    ])
+    .unwrap();
+    assert_eq!(blocks[0].timestamp, 1_766_000_000);
 }
 
 #[test]
@@ -1995,7 +2015,7 @@ async fn engine_after_a_chain_reset() -> SyncEngine {
 }
 
 #[tokio::test]
-async fn a_tip_regression_restarts_the_hold_at_the_served_tip() {
+async fn a_tip_regression_does_not_lower_the_hold() {
     use crate::broadcast::tests::TIP;
     const GRACE: u32 = WalletDb::RESERVATION_GRACE_BLOCKS;
     let engine = engine_after_a_chain_reset().await;
@@ -2004,8 +2024,9 @@ async fn a_tip_regression_restarts_the_hold_at_the_served_tip() {
     assert_eq!(engine.db.last_seen_tip(), Some(TIP));
     assert_eq!(engine.db.confirmed_balance("DRK").unwrap(), 0);
     let released = |tip| engine.db.release_stale_reservations(tip, GRACE).unwrap();
-    assert_eq!(released(TIP + GRACE), 0);
-    assert_eq!(released(TIP + GRACE + 1), 1);
+    assert_eq!(released(TIP + GRACE + 1), 0);
+    assert_eq!(released(5_000), 0);
+    assert_eq!(released(5_000 + GRACE + 1), 1);
 }
 
 /// The fallback deletes every note, so the scan has to start over to find

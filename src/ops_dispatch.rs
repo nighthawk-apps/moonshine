@@ -990,9 +990,15 @@ fn record_accepted(
     clue_check: Result<(), String>,
 ) -> Broadcast {
     for nf in spent_nullifiers.iter().filter(|nf| !nf.is_empty()) {
-        let _ = db.reserve_note(nf, reserved_at);
+        if let Err(e) = db.reserve_note(nf, reserved_at) {
+            eprintln!(
+                "Warning: failed to reserve note {} locally: {}",
+                hex::encode(nf),
+                e
+            );
+        }
     }
-    let _ = db.insert_typed(
+    if let Err(e) = db.insert_typed(
         record.tx_hash,
         0,
         "outgoing",
@@ -1001,7 +1007,12 @@ fn record_accepted(
         record.token,
         None,
         None,
-    );
+    ) {
+        eprintln!(
+            "Warning: failed to record transaction {} locally: {}",
+            record.tx_hash, e
+        );
+    }
     Broadcast {
         tx_hash: record.tx_hash.to_string(),
         clue_warning: clue_check.err(),
@@ -1179,6 +1190,38 @@ async fn broadcast_builder(
         (Vec::new(), Vec::new(), 0)
     };
 
+    // Reserve inputs and record the pending outgoing row *before* calling
+    // send_transaction so a crash or lost answer cannot double-spend.
+    let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
+    spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
+    let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
+    let prior_nf_holds: Vec<(&[u8], Option<u32>)> = spent
+        .iter()
+        .copied()
+        .filter(|nf| !nf.is_empty())
+        .filter_map(|nf| w.db.note_hold_state(nf).ok().flatten().map(|prev| (nf, prev)))
+        .collect();
+    let _ = record_accepted(
+        &w.db,
+        &BroadcastRecord {
+            tx_hash: &tx_hash,
+            kind,
+            token,
+            amount,
+        },
+        &spent,
+        w.db.reservation_height(None),
+        Ok(()),
+    );
+    let undo_pending = |db: &crate::db::WalletDb| {
+        for (nf, prev) in &prior_nf_holds {
+            let _ = db.restore_note_hold(nf, *prev);
+        }
+        if !had_tx {
+            let _ = db.delete_unconfirmed_transaction(&tx_hash);
+        }
+    };
+
     let answer = client
         .send_transaction(
             raw,
@@ -1189,29 +1232,25 @@ async fn broadcast_builder(
         )
         .await;
     match &answer {
-        Ok(resp) => crate::client::check_send_response_error(resp)
-            .map_err(|rpc_err| format!("SendTransaction error: {rpc_err}"))?,
-        Err(e) if !e.may_have_landed() => return Err(e.to_string().into()),
+        Ok(resp) => {
+            if let Err(rpc_err) = crate::client::check_send_response_error(resp) {
+                undo_pending(&w.db);
+                return Err(format!("SendTransaction error: {rpc_err}").into());
+            }
+        }
+        Err(e) if !e.may_have_landed() => {
+            undo_pending(&w.db);
+            return Err(e.to_string().into());
+        }
         Err(_) => {}
     }
-    let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
-    let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
-    spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
     let clue_check = answer.as_ref().map_or(Ok(()), |resp| {
         crate::client::check_send_clue_accepted(resp, &primary_clue, &extra_clues)
     });
-    let sent = record_accepted(
-        &w.db,
-        &BroadcastRecord {
-            tx_hash: &tx_hash,
-            kind,
-            token,
-            amount,
-        },
-        &spent,
-        w.db.reservation_height(chain_tip),
-        clue_check,
-    );
+    let sent = Broadcast {
+        tx_hash: tx_hash.clone(),
+        clue_warning: clue_check.err(),
+    };
     let resp = answer.map_err(|e| {
         eprintln!("TX hex written to {}", last_tx_path.display());
         let reason = crate::sync::redact_sync_error(&e.to_string());

@@ -85,7 +85,7 @@ async fn remember_broadcast(
     let height = w.db.reservation_height(chain_tip);
     let native = WalletDb::dark_token_id_hex();
     let mut held = 0;
-    let mut left: BTreeMap<String, i64> = BTreeMap::new();
+    let mut left: BTreeMap<String, i128> = BTreeMap::new();
     for nullifier in nullifiers {
         let Some((value, token)) = w.db.hold_note(&nullifier, height)? else {
             continue;
@@ -96,7 +96,7 @@ async fn remember_broadcast(
         } else {
             token
         };
-        *left.entry(token).or_default() += value;
+        *left.entry(token).or_default() += i128::from(value);
     }
     if held == 0 {
         return Ok(0);
@@ -115,14 +115,15 @@ async fn remember_broadcast(
         };
         *left
             .entry(hex::encode(note.token_id.to_bytes()))
-            .or_default() -= i64::try_from(note.value)?;
+            .or_default() -= i128::from(note.value);
     }
-    let native_left = left.remove(&native).unwrap_or(0) - i64::try_from(fee)?;
+    let native_left = left.remove(&native).unwrap_or(0) - i128::from(fee);
     // A token payment also spends DRK, for the fee. Name the token.
     let (token, amount) = left
         .into_iter()
         .find(|(_, amount)| *amount > 0)
         .unwrap_or_else(|| ("DRK".into(), native_left.max(0)));
+    let amount = i64::try_from(amount)?;
     w.db.insert_transaction(
         &tx.hash().to_string(),
         0,
@@ -135,22 +136,71 @@ async fn remember_broadcast(
     Ok(held)
 }
 
-/// [`remember_broadcast`] for a transaction that is, or may be, on its way. A
-/// failure here must not hide that, so it is only reported.
-async fn remember_or_warn(
-    client: &mut client::LightwalletClient,
+/// Snapshot of prior hold states and transaction existence so a definitive
+/// pre-broadcast rejection can undo the pre-broadcast reservation cleanly.
+struct PreBroadcastSnapshot {
+    tx_hash: String,
+    had_tx: bool,
+    prior_holds: Vec<(Vec<u8>, Option<u32>)>,
+}
+
+impl PreBroadcastSnapshot {
+    fn capture(w: &wallet::Wallet, tx: &Transaction) -> Self {
+        let tx_hash = tx.hash().to_string();
+        let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
+        let prior_holds = inputs_and_fee(tx)
+            .map(|(nfs, _)| {
+                nfs.into_iter()
+                    .filter_map(|nf| {
+                        w.db.note_hold_state(&nf)
+                            .ok()
+                            .flatten()
+                            .map(|prev| (nf.to_vec(), prev))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            tx_hash,
+            had_tx,
+            prior_holds,
+        }
+    }
+
+    fn undo(self, w: &wallet::Wallet) {
+        for (nf, prev) in self.prior_holds {
+            if let Err(e) = w.db.restore_note_hold(&nf, prev) {
+                eprintln!(
+                    "Warning: failed to restore note hold {}: {e}",
+                    hex::encode(&nf)
+                );
+            }
+        }
+        if !self.had_tx
+            && let Err(e) = w.db.delete_unconfirmed_transaction(&self.tx_hash)
+        {
+            eprintln!("Warning: failed to remove rejected pending tx locally: {e}");
+        }
+    }
+}
+
+/// [`remember_broadcast`] before calling `send_transaction`, using the last
+/// seen tip (without an extra RPC). Returns a snapshot to undo on a definitive
+/// pre-broadcast rejection.
+async fn remember_before_broadcast(
     wallet: Option<&wallet::Wallet>,
     tx: Option<&Transaction>,
-) {
+) -> Option<PreBroadcastSnapshot> {
     let (Some(w), Some(tx)) = (wallet, tx) else {
-        return;
+        return None;
     };
-    let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
-    match remember_broadcast(w, tx, chain_tip).await {
+    let snapshot = PreBroadcastSnapshot::capture(w, tx);
+    match remember_broadcast(w, tx, None).await {
         Ok(0) => {}
         Ok(held) => println!("Reserved {held} coin(s) of this wallet that the transaction spends."),
         Err(e) => eprintln!("Warning: failed to record the transaction locally: {e}"),
     }
+    Some(snapshot)
 }
 
 /// Send a raw transaction for `tx broadcast` and wait until lightwalletd has it.
@@ -167,6 +217,9 @@ pub(crate) async fn broadcast_raw_tx(
     let tx_hash = tx
         .as_ref()
         .map_or_else(|| "-".to_string(), |tx| tx.hash().to_string());
+    // Reserve inputs and record the pending outgoing row *before* sending so
+    // a crash, clue warning, or lost response cannot double-spend.
+    let pending = remember_before_broadcast(wallet, tx.as_ref()).await;
     match client
         .send_transaction(
             raw_tx,
@@ -179,12 +232,12 @@ pub(crate) async fn broadcast_raw_tx(
     {
         Ok(resp) => {
             if let Err(rpc_err) = client::check_send_response_error(&resp) {
+                if let (Some(w), Some(snap)) = (wallet, pending) {
+                    snap.undo(w);
+                }
                 tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &rpc_err);
                 return Err(format!("Broadcast error: {rpc_err}").into());
             }
-            // The transaction is on its way. Remember it before anything below
-            // can fail, or a retry would spend the same coins again.
-            remember_or_warn(client, wallet, tx.as_ref()).await;
             if let Err(clue_err) =
                 client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
             {
@@ -231,8 +284,9 @@ pub(crate) async fn broadcast_raw_tx(
         Err(e) => {
             let mut reason = sync::redact_sync_error(&e.to_string());
             if e.may_have_landed() {
-                remember_or_warn(client, wallet, tx.as_ref()).await;
                 reason.push_str(" (the transaction may have been sent)");
+            } else if let (Some(w), Some(snap)) = (wallet, pending) {
+                snap.undo(w);
             }
             tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &reason);
             return Err(format!("Broadcast failed: {reason}").into());
@@ -373,6 +427,7 @@ pub(crate) mod tests {
             .unwrap();
         }
         db.reserve_note(&nullifier(1).to_bytes(), 100).unwrap();
+        db.note_seen_tip(TIP).unwrap();
         wallet::Wallet {
             name: "test".into(),
             db,

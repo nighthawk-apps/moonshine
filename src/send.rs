@@ -581,7 +581,45 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             last_tx_path.display()
         );
     } else {
-        // Auto-broadcast via lightwalletd
+        // Auto-broadcast via lightwalletd.
+        // Reserve input notes and record the pending outgoing row *before*
+        // sending so a crash, clue warning, or lost response cannot double-spend.
+        let reserved_at = w.db.reservation_height(None);
+        let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
+        let (marked, prior_nf_holds, new_commitments) = inputs.reserve_pending(&w.db, reserved_at);
+        if marked == 0 {
+            eprintln!(
+                "Warning: no local notes marked spent before broadcast — \
+                 refuse a second send until sync marks nullifiers."
+            );
+        } else {
+            println!(
+                "Reserved {marked} local note update(s) so the next send cannot double-spend."
+            );
+        }
+        if let Err(e) = w.db.insert_transaction(
+            &tx_hash,
+            0, // block height unknown until confirmed
+            "outgoing",
+            amount_atomic as i64,
+            &token,
+            Some(&to), // counterparty = recipient
+            memo.as_deref(),
+        ) {
+            eprintln!("Warning: failed to record transaction locally: {}", e);
+        }
+        let undo_pending = |db: &crate::db::WalletDb| {
+            for (nf, prev) in &prior_nf_holds {
+                let _ = db.restore_note_hold(nf, *prev);
+            }
+            for cm in &new_commitments {
+                let _ = db.release_reservation_by_commitment(cm);
+            }
+            if !had_tx {
+                let _ = db.delete_unconfirmed_transaction(&tx_hash);
+            }
+        };
+
         tx_status::phase("broadcast");
         println!("\nBroadcasting transaction...");
         let mut broadcast_client = crate::client::LightwalletClient::new(
@@ -601,6 +639,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         {
             Ok(resp) => {
                 if let Err(rpc_err) = client::check_send_response_error(&resp) {
+                    undo_pending(&w.db);
                     eprintln!("TX hex written to {}", last_tx_path.display());
                     let hint_note = if has_omr_clues {
                         " Refusing manual/darkfid fallback so the UnifOMR clue hint stays live."
@@ -611,35 +650,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                         "lightwalletd SendTransaction error: {rpc_err}.{hint_note}"
                     )
                     .into());
-                }
-                // Transaction was accepted by darkfid; reserve inputs and record history
-                // immediately so a clue warning or slow mempool poll cannot double-spend.
-                let chain_tip = broadcast_client
-                    .get_chain_tip()
-                    .await
-                    .ok()
-                    .map(|t| t.height);
-                let marked = inputs.reserve(&w.db, w.db.reservation_height(chain_tip));
-                if marked == 0 {
-                    eprintln!(
-                        "Warning: broadcast OK but no local notes marked spent — \
-                         refuse a second send until sync marks nullifiers."
-                    );
-                } else {
-                    println!(
-                        "Reserved {marked} local note update(s) so the next send cannot double-spend."
-                    );
-                }
-                if let Err(e) = w.db.insert_transaction(
-                    &tx_hash,
-                    0, // block height unknown until confirmed
-                    "outgoing",
-                    amount_atomic as i64,
-                    &token,
-                    Some(&to), // counterparty = recipient
-                    memo.as_deref(),
-                ) {
-                    eprintln!("Warning: failed to record transaction locally: {}", e);
                 }
                 if let Err(clue_err) =
                     client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
@@ -686,21 +696,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             }
             Err(e) if e.may_have_landed() => {
                 eprintln!("TX hex written to {}", last_tx_path.display());
-                let chain_tip = broadcast_client
-                    .get_chain_tip()
-                    .await
-                    .ok()
-                    .map(|t| t.height);
-                inputs.reserve(&w.db, w.db.reservation_height(chain_tip));
-                w.db.insert_transaction(
-                    &tx_hash,
-                    0,
-                    "outgoing",
-                    amount_atomic as i64,
-                    &token,
-                    Some(&to),
-                    memo.as_deref(),
-                )?;
                 return Err(client::lost_answer_message(
                     &tx_hash,
                     &sync::redact_sync_error(&e.to_string()),
@@ -708,6 +703,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                 .into());
             }
             Err(e) => {
+                undo_pending(&w.db);
                 eprintln!("TX hex written to {}", last_tx_path.display());
                 let hint_note = if has_omr_clues {
                     " UnifOMR requires SendTransaction so the clue hint is stored (24h TTL)."
@@ -747,6 +743,47 @@ impl SpentInputs<'_> {
             .chain(by_commitment)
             .map(|rows| rows.unwrap_or(0))
             .sum()
+    }
+
+    /// Reserve coins before `send_transaction` and return enough state to
+    /// undo only the changes this call made if the server rejects pre-broadcast.
+    fn reserve_pending(
+        &self,
+        db: &crate::db::WalletDb,
+        height: u32,
+    ) -> (usize, Vec<(Vec<u8>, Option<u32>)>, Vec<Vec<u8>>) {
+        let mut prior_nf_holds = Vec::new();
+        let mut marked = 0usize;
+        for nf in self.nullifiers {
+            if let Ok(Some(prev)) = db.note_hold_state(nf) {
+                prior_nf_holds.push((nf.clone(), prev));
+            }
+            match db.reserve_note(nf, height) {
+                Ok(n) => marked += n,
+                Err(e) => eprintln!(
+                    "Warning: failed to reserve note {} locally: {}",
+                    hex::encode(nf),
+                    e
+                ),
+            }
+        }
+        let mut new_commitments = Vec::new();
+        for cm in self.commitments {
+            match db.reserve_note_by_commitment(cm, height) {
+                Ok(n) => {
+                    marked += n;
+                    if n > 0 {
+                        new_commitments.push(cm.clone());
+                    }
+                }
+                Err(e) => eprintln!(
+                    "Warning: failed to reserve note commitment {} locally: {}",
+                    hex::encode(cm),
+                    e
+                ),
+            }
+        }
+        (marked, prior_nf_holds, new_commitments)
     }
 }
 

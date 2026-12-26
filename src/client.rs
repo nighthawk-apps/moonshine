@@ -941,7 +941,7 @@ impl Error for SendError {}
 /// broadcast that worked.
 fn status_may_follow_a_broadcast(status: &tonic::Status) -> bool {
     use tonic::Code;
-    !matches!(
+    let is_definitive_pre_broadcast = matches!(
         status.code(),
         Code::InvalidArgument
             | Code::ResourceExhausted
@@ -951,7 +951,22 @@ fn status_may_follow_a_broadcast(status: &tonic::Status) -> bool {
             | Code::FailedPrecondition
             | Code::OutOfRange
             | Code::NotFound
-    ) && !status.message().contains("pre-broadcast")
+    );
+    if is_definitive_pre_broadcast {
+        return false;
+    }
+    // Only honor the "pre-broadcast" message substring on explicit pre-broadcast
+    // codes — never on Unavailable, DeadlineExceeded, Internal, or Unknown.
+    let allows_pre_broadcast_msg = matches!(
+        status.code(),
+        Code::InvalidArgument
+            | Code::FailedPrecondition
+            | Code::PermissionDenied
+            | Code::Unauthenticated
+            | Code::ResourceExhausted
+            | Code::NotFound
+    );
+    !(allows_pre_broadcast_msg && status.message().contains("pre-broadcast"))
 }
 
 /// What to tell the user when [`SendError::may_have_landed`] is true.
@@ -1103,9 +1118,21 @@ mod tests {
         assert!(landed(tonic::Code::DeadlineExceeded, "timeout after 30s"));
         assert!(!landed(tonic::Code::InvalidArgument, "empty"));
         assert!(!landed(tonic::Code::ResourceExhausted, "too many requests"));
-        assert!(!landed(
+        assert!(landed(
             tonic::Code::Unavailable,
             "SendTransaction pre-broadcast server busy"
+        ));
+        assert!(landed(
+            tonic::Code::DeadlineExceeded,
+            "SendTransaction pre-broadcast timeout"
+        ));
+        assert!(landed(
+            tonic::Code::Internal,
+            "SendTransaction pre-broadcast internal error"
+        ));
+        assert!(landed(
+            tonic::Code::Unknown,
+            "SendTransaction pre-broadcast unknown error"
         ));
     }
 

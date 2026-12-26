@@ -405,15 +405,19 @@ impl WalletDb {
         let wrapped_owner =
             owner_secret.map(|s| crate::secret_wrap::wrap_secret(s, &self.wrap_key));
         // A rescan or a reorg deleted this coin while a pending send held it.
-        let held_at = match nullifier {
-            Some(nf) => self
-                .carried_holds()?
-                .into_iter()
-                .find(|(held, _)| held == nf)
-                .map(|(_, height)| height),
-            None => None,
+        let (held_at, carried_rest) = match nullifier {
+            Some(nf) => {
+                let mut holds = self.carried_holds()?;
+                if let Some(pos) = holds.iter().position(|(held, _)| held == nf) {
+                    let (_, height) = holds.swap_remove(pos);
+                    (Some(height), Some(holds))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
         };
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO notes (tx_hash, output_index, value_raw, token_id, serial_number, nullifier, block_height, memo, coin_blind, value_blind, token_blind, spend_hook, user_data, leaf_position, commitment, owner_secret, spent, reserved_height)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17 IS NOT NULL, ?17)",
             params![
@@ -436,6 +440,11 @@ impl WalletDb {
                 held_at,
             ],
         )?;
+        if inserted > 0
+            && let Some(holds) = carried_rest
+        {
+            self.set_carried_holds(&holds)?;
+        }
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -497,28 +506,16 @@ impl WalletDb {
         Some(u32::from_le_bytes(raw.get(..4)?.try_into().ok()?))
     }
 
-    /// Record the served chain tip, and restart any hold stamped above it there.
+    /// Record the served chain tip.
     ///
-    /// After a chain reset such a hold would last until the new chain reached
-    /// the old height. It restarts at the tip and not at the height a rewind
-    /// goes back to, because the rescan up to the tip would then outlast it.
+    /// Does not lower `reserved_height` or `carried_holds`: a single unverified
+    /// tip response from a lagging or malicious server must not shorten holds
+    /// and risk double-spending in-flight transactions.
     pub fn note_seen_tip(&self, tip: u32) -> SqlResult<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            &format!("UPDATE notes SET reserved_height = ?1 WHERE {HELD} AND reserved_height > ?1"),
-            params![tip],
-        )?;
-        let mut carried = self.carried_holds()?;
-        if carried.iter().any(|(_, height)| *height > tip) {
-            for (_, height) in &mut carried {
-                *height = tip.min(*height);
-            }
-            self.set_carried_holds(&carried)?;
-        }
         if self.last_seen_tip() != Some(tip) {
             self.set_meta(LAST_SEEN_TIP_KEY, &tip.to_le_bytes())?;
         }
-        tx.commit()
+        Ok(())
     }
 
     /// Holds of deleted notes, as `(nullifier, reserved_height)`. A rescan and a
@@ -612,6 +609,58 @@ impl WalletDb {
             params![commitment, height],
         )?;
         Ok(rows)
+    }
+
+    /// Return the current `reserved_height` of a spendable or held note, if present.
+    /// Returns `Some(None)` if unspent, `Some(Some(h))` if held at `h`, `None` otherwise.
+    pub fn note_hold_state(&self, nullifier: &[u8]) -> SqlResult<Option<Option<u32>>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT reserved_height FROM notes \
+                     WHERE nullifier = ?1 AND {SPENDABLE_OR_HELD}"
+                ),
+                params![nullifier],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Restore a note's hold state after a definitive pre-broadcast rejection.
+    /// Confirmed spends (`spent_height IS NOT NULL`) are left untouched.
+    pub fn restore_note_hold(&self, nullifier: &[u8], prev_height: Option<u32>) -> SqlResult<usize> {
+        match prev_height {
+            Some(h) => self.conn.execute(
+                "UPDATE notes SET spent = 1, reserved_height = ?2 \
+                 WHERE nullifier = ?1 AND spent_height IS NULL",
+                params![nullifier, h],
+            ),
+            None => self.conn.execute(
+                "UPDATE notes SET spent = 0, reserved_height = NULL \
+                 WHERE nullifier = ?1 AND spent = 1 AND spent_height IS NULL",
+                params![nullifier],
+            ),
+        }
+    }
+
+    /// Release an unconfirmed reservation by commitment after a definitive
+    /// pre-broadcast rejection. Confirmed spends are left untouched.
+    pub fn release_reservation_by_commitment(&self, commitment: &[u8]) -> SqlResult<usize> {
+        self.conn.execute(
+            "UPDATE notes SET spent = 0, reserved_height = NULL \
+             WHERE commitment = ?1 AND spent = 1 AND spent_height IS NULL",
+            params![commitment],
+        )
+    }
+
+    /// Delete an unconfirmed pending transaction row (`block_height = 0`) after
+    /// a definitive pre-broadcast rejection.
+    pub fn delete_unconfirmed_transaction(&self, hash: &str) -> SqlResult<usize> {
+        self.conn.execute(
+            "DELETE FROM transactions WHERE hash = ?1 AND block_height = 0",
+            params![hash],
+        )
     }
 
     /// Unspend broadcast reservations the chain has moved past without a nullifier.

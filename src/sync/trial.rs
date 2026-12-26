@@ -56,6 +56,16 @@ pub(super) fn compact_blocks_from_output_bodies(
                         body.height
                     ));
                 }
+                if body.timestamp != 0 {
+                    if acc.timestamp == 0 {
+                        acc.timestamp = body.timestamp;
+                    } else if acc.timestamp != body.timestamp {
+                        return Err(format!(
+                            "CompactOutputBody entries disagree on timestamp at height {}",
+                            body.height
+                        ));
+                    }
+                }
                 acc
             }
         };

@@ -1649,10 +1649,10 @@ fn a_reorg_keeps_the_hold_of_a_pending_send() {
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
 }
 
-/// After a chain reset the old tip means nothing. A hold stamped with it would
-/// last until the new chain got there.
+/// A single lower served tip from a lagging or malicious server must not
+/// lower `reserved_height` and prematurely release in-flight holds.
 #[test]
-fn a_lower_tip_lowers_the_holds_with_it() {
+fn a_lower_tip_does_not_lower_holds() {
     let db = WalletDb::in_memory().unwrap();
     insert_simple_note(&db, 1, 10);
     insert_simple_note(&db, 2, 10);
@@ -1662,16 +1662,35 @@ fn a_lower_tip_lowers_the_holds_with_it() {
     db.reserve_note(&[2], 290).unwrap();
     db.mark_note_spent_at(&[3], Some(4_000)).unwrap();
 
-    db.note_seen_tip(300).unwrap();
-    assert_eq!(db.last_seen_tip(), Some(300));
-    assert_eq!(db.reservation_height(None), 300);
-    // The hold restarts at the current tip. A lower one keeps its height.
+    db.note_seen_tip(100).unwrap();
+    assert_eq!(db.last_seen_tip(), Some(100));
+    // Note 1 (reserved at 5000) must NOT be released at 5000 (or at 100 + GRACE + 1).
     let released = |tip| db.release_stale_reservations(tip, GRACE).unwrap();
-    assert_eq!(released(290 + GRACE), 0);
-    assert_eq!(released(291 + GRACE), 1);
-    assert_eq!(released(300 + GRACE), 0);
-    assert_eq!(released(301 + GRACE), 1);
+    assert_eq!(released(100 + GRACE + 1), 0);
+    assert_eq!(released(5_000), 1); // only note 2 (reserved at 290) is released
+    assert_eq!(released(5_000 + GRACE), 0);
+    assert_eq!(released(5_000 + GRACE + 1), 1);
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 2000);
+}
+
+#[test]
+fn insert_note_removes_restored_nullifier_from_carried_holds() {
+    let db = WalletDb::in_memory().unwrap();
+    insert_simple_note(&db, 1, 10);
+    db.reserve_note(&[1], 500).unwrap();
+    // Resetting for rescan moves the active hold into `carried_holds`.
+    db.reset_for_rescan(0).unwrap();
+    assert!(db.get_meta("carried_holds").unwrap().is_some());
+
+    // Reinserting the note restores the hold on the note and removes it from `carried_holds`.
+    insert_simple_note(&db, 1, 10);
+    assert!(db.get_meta("carried_holds").unwrap().is_none());
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
+    assert_eq!(db.release_stale_reservations(500 + GRACE, GRACE).unwrap(), 0);
+    assert_eq!(
+        db.release_stale_reservations(500 + GRACE + 1, GRACE).unwrap(),
+        1
+    );
 }
 
 /// The chain knows nothing about who was paid, or what the memo said.

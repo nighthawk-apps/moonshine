@@ -2075,29 +2075,32 @@ impl SyncEngine {
                 .confirm_transaction(&tx_hash_hex, block.height)
                 .unwrap_or(0)
                 > 0
-                && let Ok(Some(row)) = self.db.get_transaction(&tx_hash_hex)
             {
-                let kind = if row.kind.is_empty() || row.kind == "transfer" {
-                    if row.direction == "incoming" {
-                        "receive"
+                self.db
+                    .set_transaction_time(&tx_hash_hex, block.timestamp)?;
+                if let Ok(Some(row)) = self.db.get_transaction(&tx_hash_hex) {
+                    let kind = if row.kind.is_empty() || row.kind == "transfer" {
+                        if row.direction == "incoming" {
+                            "receive"
+                        } else {
+                            "send"
+                        }
                     } else {
-                        "send"
-                    }
-                } else {
-                    row.kind.as_str()
-                };
-                crate::tx_status::emit(
-                    kind,
-                    "sync",
-                    "success",
-                    "confirmed",
-                    &row.hash,
-                    Some(row.block_height),
-                    &row.token_id,
-                    Some(row.value_raw as u64),
-                    "",
-                    "",
-                );
+                        row.kind.as_str()
+                    };
+                    crate::tx_status::emit(
+                        kind,
+                        "sync",
+                        "success",
+                        "confirmed",
+                        &row.hash,
+                        Some(row.block_height),
+                        &row.token_id,
+                        Some(row.value_raw as u64),
+                        "",
+                        "",
+                    );
+                }
             }
             for (idx, output) in tx.outputs.iter().enumerate() {
                 if tx.tx_hash.len() != 32 {
