@@ -92,12 +92,20 @@ async fn capture_and_remember_broadcast(
         let mut held = 0;
         let mut left: BTreeMap<String, i128> = BTreeMap::new();
         for nullifier in &nullifiers {
-            if let Some(prev) = w.db.note_hold_state(nullifier)? {
-                prior_holds.push((nullifier.to_vec(), prev));
-            }
-            let Some((value, token)) = w.db.hold_note(nullifier, reserved_at)? else {
+            let Some(prev) = w.db.note_hold_state(nullifier)? else {
                 continue;
             };
+            // Another send may hold the coin at this tip. A stamp of its own keeps
+            // that one's undo from freeing a coin this transaction spends.
+            let stamp = prev.map_or(reserved_at, |held| reserved_at.max(held.saturating_add(1)));
+            let Some((value, token)) = w.db.hold_note(nullifier, stamp)? else {
+                continue;
+            };
+            prior_holds.push(PriorHold {
+                nullifier: nullifier.to_vec(),
+                prev,
+                stamp,
+            });
             held += 1;
             let token = if WalletDb::is_drk_token(&token) {
                 native.clone()
@@ -139,7 +147,6 @@ async fn capture_and_remember_broadcast(
         PreBroadcastSnapshot {
             tx_hash,
             had_tx,
-            reserved_at,
             prior_holds,
         },
     ))
@@ -150,17 +157,25 @@ async fn capture_and_remember_broadcast(
 struct PreBroadcastSnapshot {
     tx_hash: String,
     had_tx: bool,
-    reserved_at: u32,
-    prior_holds: Vec<(Vec<u8>, Option<u32>)>,
+    prior_holds: Vec<PriorHold>,
+}
+
+/// A coin this broadcast held at `stamp`, and the hold it had before.
+struct PriorHold {
+    nullifier: Vec<u8>,
+    prev: Option<u32>,
+    stamp: u32,
 }
 
 impl PreBroadcastSnapshot {
     fn undo(self, w: &wallet::Wallet) {
-        for (nf, prev) in self.prior_holds {
-            if let Err(e) = w.db.restore_note_hold(&nf, prev, self.reserved_at) {
+        for hold in self.prior_holds {
+            let restored =
+                w.db.restore_note_hold(&hold.nullifier, hold.prev, hold.stamp);
+            if let Err(e) = restored {
                 eprintln!(
                     "Warning: failed to restore note hold {}: {e}",
-                    hex::encode(&nf)
+                    hex::encode(&hold.nullifier)
                 );
             }
         }
@@ -623,6 +638,26 @@ pub(crate) mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    /// Two transactions spend the same coins at the same tip. The server refuses
+    /// the first after the second was sent.
+    #[tokio::test]
+    async fn a_refused_broadcast_leaves_the_coins_of_another_one_held() {
+        let own = Keypair::random(&mut rand_core::OsRng);
+        let w = wallet_with_coins(&own);
+        let mut snapshots = Vec::new();
+        for _ in 0..2 {
+            let (raw, _) = payment(&own.public);
+            let tx = Transaction::decode(&mut std::io::Cursor::new(&raw)).unwrap();
+            let (held, snapshot) = capture_and_remember_broadcast(&w, &tx, Some(TIP))
+                .await
+                .unwrap();
+            assert_eq!(held, 2);
+            snapshots.push(snapshot);
+        }
+        snapshots.remove(0).undo(&w);
+        assert_eq!(w.db.confirmed_balance("DRK").unwrap(), 0);
     }
 
     #[tokio::test]

@@ -2029,6 +2029,19 @@ async fn a_tip_regression_does_not_lower_the_hold() {
     assert_eq!(released(5_000 + GRACE + 1), 1);
 }
 
+/// The server's block is one the wallet scanned: it is behind, not on another chain.
+#[tokio::test]
+async fn a_server_that_is_behind_does_not_undo_the_scan() {
+    use crate::broadcast::tests::TIP;
+    for (served, rewound) in [([5; 32], false), ([6; 32], true)] {
+        let engine = engine_after_a_chain_reset().await;
+        engine.db.record_synced_block_hash(TIP, &served).unwrap();
+        let result = engine.sync_once().await.unwrap();
+        assert_eq!(result.rewound, rewound);
+        assert_eq!(engine.db.get_sync_state().unwrap().0 == 5_000, !rewound);
+    }
+}
+
 /// The fallback deletes every note, so the scan has to start over to find
 /// them, and to confirm the sent transactions again.
 #[test]

@@ -85,7 +85,25 @@ impl SyncEngine {
         // Reorg / tip regression: invalidate notes + txs above fork point, then rewind.
         // Never clamp above `tip_height` (avoids an infinite loop when `tip_height < birthday`).
         if tip_height < last_synced {
-            let rewind_to = reorg_rewind_height(tip_height);
+            let mut rewind_to = reorg_rewind_height(tip_height);
+            match self.ancestor_below(&mut client, &tip).await? {
+                TipBelow::SameChain => {
+                    tracing::warn!(
+                        "Server is at {tip_height}, behind last synced {last_synced}; \
+                         keeping what the wallet scanned"
+                    );
+                    return Ok(SyncResult {
+                        blocks_scanned: 0,
+                        notes_found: 0,
+                        notes_spent: 0,
+                        tip_height,
+                        tip_stale: true,
+                        rewound: false,
+                    });
+                }
+                TipBelow::Replaced(ancestor) => rewind_to = rewind_to.min(ancestor),
+                TipBelow::Unknown => {}
+            }
             tracing::warn!(
                 "Chain tip {} is below last synced {} — rewinding sync height to {}",
                 tip_height,
@@ -483,6 +501,28 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Whether a tip below the wallet's cursor is on the chain the wallet scanned.
+    ///
+    /// Compares the highest block at or below the tip whose hash is stored. If the
+    /// chain forked above that block, the hash check at the cursor finds it once
+    /// the server is past the cursor.
+    async fn ancestor_below(
+        &self,
+        client: &mut LightwalletClient,
+        tip: &crate::client::proto::ChainTip,
+    ) -> Result<TipBelow, Box<dyn std::error::Error>> {
+        let anchors = self.db.get_synced_block_anchors()?;
+        let Some(&(height, _)) = anchors.iter().rev().find(|(h, _)| *h <= tip.height) else {
+            return Ok(TipBelow::Unknown);
+        };
+        Ok(
+            match self.detect_hash_reorg_ancestor(client, height, tip).await? {
+                None => TipBelow::SameChain,
+                Some(ancestor) => TipBelow::Replaced(ancestor),
+            },
+        )
+    }
+
     /// Verify block hash continuity at `last_synced`. Returns `Some(common_ancestor)`
     /// when a same-height or longer-chain reorg is detected.
     pub(super) async fn detect_hash_reorg_ancestor(
@@ -685,6 +725,14 @@ impl SyncEngine {
 
 /// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
 /// Intentionally exposes no unpadded single-block `GetBlock` method.
+/// What a tip below the wallet's cursor means. See [`SyncEngine::ancestor_below`].
+enum TipBelow {
+    SameChain,
+    Replaced(u32),
+    /// No hash is stored for that height or any before it.
+    Unknown,
+}
+
 pub(super) trait ReorgProbe {
     async fn output_bodies_window(
         &mut self,

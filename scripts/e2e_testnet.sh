@@ -274,7 +274,7 @@ if [ -n "$LIGHTWALLETD_URL" ]; then
     LWD_HOST="${LWD_HOST_PORT%:*}"
     LWD_PORT="${LWD_HOST_PORT##*:}"
     if timeout 2 bash -c "</dev/tcp/$LWD_HOST/$LWD_PORT" 2>/dev/null || \
-       ss -tln | grep -q ":$LWD_PORT " || \
+       grep -q ":$LWD_PORT " <<< "$(ss -tln)" || \
        curl -sS -m 2 "$LIGHTWALLETD_HTTP" >/dev/null 2>&1; then
         report PASS "external lightwalletd reachable ($LIGHTWALLETD_HTTP)"
         LIGHTWALLETD_PID="external"
