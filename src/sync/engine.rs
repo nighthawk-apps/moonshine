@@ -723,8 +723,6 @@ impl SyncEngine {
     }
 }
 
-/// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
-/// Intentionally exposes no unpadded single-block `GetBlock` method.
 /// What a tip below the wallet's cursor means. See [`SyncEngine::ancestor_below`].
 enum TipBelow {
     SameChain,
@@ -733,6 +731,8 @@ enum TipBelow {
     Unknown,
 }
 
+/// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
+/// Intentionally exposes no unpadded single-block `GetBlock` method.
 pub(super) trait ReorgProbe {
     async fn output_bodies_window(
         &mut self,

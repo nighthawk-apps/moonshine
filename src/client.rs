@@ -938,10 +938,10 @@ impl Error for SendError {}
 
 /// lightwalletd answers these codes before it hands the transaction to darkfid.
 /// Every other one, such as a lost connection or a timeout, can follow a
-/// broadcast that worked.
+/// broadcast that worked, whatever its message says.
 fn status_may_follow_a_broadcast(status: &tonic::Status) -> bool {
     use tonic::Code;
-    let is_definitive_pre_broadcast = matches!(
+    !matches!(
         status.code(),
         Code::InvalidArgument
             | Code::ResourceExhausted
@@ -951,22 +951,7 @@ fn status_may_follow_a_broadcast(status: &tonic::Status) -> bool {
             | Code::FailedPrecondition
             | Code::OutOfRange
             | Code::NotFound
-    );
-    if is_definitive_pre_broadcast {
-        return false;
-    }
-    // Only honor the "pre-broadcast" message substring on explicit pre-broadcast
-    // codes — never on Unavailable, DeadlineExceeded, Internal, or Unknown.
-    let allows_pre_broadcast_msg = matches!(
-        status.code(),
-        Code::InvalidArgument
-            | Code::FailedPrecondition
-            | Code::PermissionDenied
-            | Code::Unauthenticated
-            | Code::ResourceExhausted
-            | Code::NotFound
-    );
-    !(allows_pre_broadcast_msg && status.message().contains("pre-broadcast"))
+    )
 }
 
 /// What to tell the user when [`SendError::may_have_landed`] is true.

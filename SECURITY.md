@@ -24,7 +24,7 @@ Please include:
 
 ## Supported Versions
 
-Security fixes are maintained on the current release series (`3.3.x` / `master`). Older releases are unsupported.
+Security fixes are maintained on the current release series (`3.4.x` / `master`). Older releases are unsupported.
 
 ## Scope
 
