@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use crate::ops_dispatch::decrypt_verified_money_note;
 use darkfi::{
     tx::{ContractCallLeaf, Transaction, TransactionBuilder},
     zk::{proof::ProvingKey, vm::ZkCircuit, vm_heap::empty_witnesses},
@@ -29,7 +30,7 @@ use darkfi_money_contract::{
         fee_v1::{FeeCallInput, FeeCallOutput, create_fee_proof},
         transfer_v1::{TransferCallBuilder, TransferCallInput, TransferCallOutput},
     },
-    model::{CoinAttributes, DARK_TOKEN_ID, MoneyFeeParamsV1, MoneyTransferParamsV1, TokenId},
+    model::{DARK_TOKEN_ID, MoneyFeeParamsV1, MoneyTransferParamsV1, TokenId},
 };
 use darkfi_sdk::bridgetree::Hashable;
 use darkfi_sdk::crypto::pasta_prelude::{Field, Group, PrimeField};
@@ -321,7 +322,7 @@ fn self_output_indices(
         if output.tx_local {
             continue;
         }
-        if output.note.decrypt::<MoneyNote>(secret).is_ok() {
+        if decrypt_verified_money_note(&output.coin, &output.note, secret).is_some() {
             ours.push(idx);
         }
         idx += 1;
@@ -580,23 +581,6 @@ pub async fn build_transaction_extended(
             let mut local_tree = MerkleTree::new(1);
             local_tree.append(MerkleNode::from(pallas::Base::ZERO));
             let output = &mut params.outputs[chosen_idx];
-            let derived = CoinAttributes {
-                public_key: PublicKey::from_secret(secret),
-                value: note.value,
-                token_id: note.token_id,
-                spend_hook: note.spend_hook,
-                user_data: note.user_data,
-                blind: note.coin_blind,
-            }
-            .to_coin();
-            if derived != output.coin {
-                return Err(format!(
-                    "tx-local change coin mismatch: output={} derived={}",
-                    hex::encode(output.coin.inner().to_repr()),
-                    hex::encode(derived.inner().to_repr())
-                )
-                .into());
-            }
             output.tx_local = true;
             local_tree.append(MerkleNode::from(output.coin.inner()));
             let leaf_position = local_tree.mark().ok_or("tx-local merkle mark failed")?;
@@ -785,7 +769,7 @@ pub async fn build_transaction_extended(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use darkfi_money_contract::model::{DARK_TOKEN_ID, Output};
+    use darkfi_money_contract::model::{CoinAttributes, DARK_TOKEN_ID, Output};
     use darkfi_sdk::crypto::pedersen::pedersen_commitment_u64;
 
     fn make_own_coin_at(value: u64, token_id: TokenId, spend_hook: FuncId, pos: u64) -> OwnCoin {

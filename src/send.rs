@@ -574,7 +574,8 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     if no_broadcast {
         // Stamp at the newest tip seen, not a lagging sync cursor, so the
         // hold outlasts a manual broadcast of the saved tx.
-        let marked = inputs.reserve(&w.db, w.db.reservation_height(None));
+        let height = w.db.reservation_height(None);
+        let marked = w.db.with_immediate_tx(|| inputs.reserve(&w.db, height))?;
         println!("Skipping broadcast (--no-broadcast).");
         println!(
             "Reserved {marked} local note update(s); hex at {}",
@@ -596,8 +597,21 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             .ok()
             .map(|t| t.height);
         let reserved_at = w.db.reservation_height(chain_tip);
-        let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
-        let (marked, prior_nf_holds, new_commitments) = inputs.reserve_pending(&w.db, reserved_at);
+        let amount_i64 = i64::try_from(amount_atomic)
+            .map_err(|_| format!("Send amount {amount_atomic} exceeds i64::MAX"))?;
+        let marked = w.db.with_immediate_tx::<_, Box<dyn Error>>(|| {
+            let marked = inputs.reserve(&w.db, reserved_at)?;
+            w.db.insert_transaction(
+                &tx_hash,
+                0, // block height unknown until confirmed
+                "outgoing",
+                amount_i64,
+                &token,
+                Some(&to), // counterparty = recipient
+                memo.as_deref(),
+            )?;
+            Ok(marked)
+        })?;
         if marked == 0 {
             eprintln!(
                 "Warning: no local notes marked spent before broadcast — \
@@ -608,29 +622,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                 "Reserved {marked} local note update(s) so the next send cannot double-spend."
             );
         }
-        if let Err(e) = w.db.insert_transaction(
-            &tx_hash,
-            0, // block height unknown until confirmed
-            "outgoing",
-            amount_atomic as i64,
-            &token,
-            Some(&to), // counterparty = recipient
-            memo.as_deref(),
-        ) {
-            eprintln!("Warning: failed to record transaction locally: {}", e);
-        }
-        let undo_pending = |db: &crate::db::WalletDb| {
-            for (nf, prev) in &prior_nf_holds {
-                let _ = db.restore_note_hold(nf, *prev);
-            }
-            for cm in &new_commitments {
-                let _ = db.release_reservation_by_commitment(cm);
-            }
-            if !had_tx {
-                let _ = db.delete_unconfirmed_transaction(&tx_hash);
-            }
-        };
-
         tx_status::phase("broadcast");
         println!("\nBroadcasting transaction...");
         match broadcast_client
@@ -645,7 +636,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         {
             Ok(resp) => {
                 if let Err(rpc_err) = client::check_send_response_error(&resp) {
-                    undo_pending(&w.db);
+                    inputs.release(&w.db, reserved_at, &tx_hash);
                     eprintln!("TX hex written to {}", last_tx_path.display());
                     let hint_note = if has_omr_clues {
                         " Refusing manual/darkfid fallback so the UnifOMR clue hint stays live."
@@ -653,7 +644,8 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                         ""
                     };
                     return Err(format!(
-                        "lightwalletd SendTransaction error: {rpc_err}.{hint_note}"
+                        "lightwalletd SendTransaction error: {}.{hint_note}",
+                        sync::redact_sync_error(&rpc_err)
                     )
                     .into());
                 }
@@ -663,16 +655,9 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                     eprintln!("TX hex written to {}", last_tx_path.display());
                     return Err(clue_err.into());
                 }
-                let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
-                    resp.tx_hash
-                        .clone()
-                        .try_into()
-                        .unwrap_or(*tx.hash().inner())
-                } else {
-                    *tx.hash().inner()
-                };
+                // Not `resp.tx_hash`: the server could name another transaction there.
                 if let Err(e) = broadcast_client
-                    .confirm_transaction_in_mempool(&confirm_hash)
+                    .confirm_transaction_in_mempool(tx.hash().inner())
                     .await
                 {
                     eprintln!("TX hex written to {}", last_tx_path.display());
@@ -710,7 +695,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                 .into());
             }
             Err(e) => {
-                undo_pending(&w.db);
+                inputs.release(&w.db, reserved_at, &tx_hash);
                 eprintln!("TX hex written to {}", last_tx_path.display());
                 let hint_note = if has_omr_clues {
                     " UnifOMR requires SendTransaction so the clue hint is stored (24h TTL)."
@@ -733,67 +718,51 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
 }
 
 /// The coins a transfer spends.
-struct SpentInputs<'a> {
-    nullifiers: &'a [Vec<u8>],
-    commitments: &'a [Vec<u8>],
+pub(crate) struct SpentInputs<'a> {
+    pub(crate) nullifiers: &'a [Vec<u8>],
+    pub(crate) commitments: &'a [Vec<u8>],
 }
 
-/// Nullifiers of reserved coins, with the hold each had before.
-type PriorHolds = Vec<(Vec<u8>, Option<u32>)>;
-
 impl SpentInputs<'_> {
-    /// Keep the coins out of the next send. Returns how many rows changed.
-    fn reserve(&self, db: &crate::db::WalletDb, height: u32) -> usize {
-        let by_nullifier = self.nullifiers.iter().map(|nf| db.reserve_note(nf, height));
-        let by_commitment = self
-            .commitments
-            .iter()
-            .map(|commitment| db.reserve_note_by_commitment(commitment, height));
-        by_nullifier
-            .chain(by_commitment)
-            .map(|rows| rows.unwrap_or(0))
-            .sum()
-    }
-
-    /// Reserve coins before `send_transaction` and return enough state to
-    /// undo only the changes this call made if the server rejects pre-broadcast.
-    fn reserve_pending(
+    /// Keep the coins of a transaction this wallet just built out of the next
+    /// one. Returns how many rows changed. Fails when another transaction took
+    /// one of them in the meantime. Call it inside `with_immediate_tx`.
+    pub(crate) fn reserve(
         &self,
         db: &crate::db::WalletDb,
         height: u32,
-    ) -> (usize, PriorHolds, Vec<Vec<u8>>) {
-        let mut prior_nf_holds = Vec::new();
-        let mut marked = 0usize;
-        for nf in self.nullifiers {
-            if let Ok(Some(prev)) = db.note_hold_state(nf) {
-                prior_nf_holds.push((nf.clone(), prev));
-            }
-            match db.reserve_note(nf, height) {
-                Ok(n) => marked += n,
-                Err(e) => eprintln!(
-                    "Warning: failed to reserve note {} locally: {}",
-                    hex::encode(nf),
-                    e
-                ),
-            }
-        }
-        let mut new_commitments = Vec::new();
-        for cm in self.commitments {
-            match db.reserve_note_by_commitment(cm, height) {
-                Ok(n) => {
-                    marked += n;
-                    if n > 0 {
-                        new_commitments.push(cm.clone());
-                    }
+    ) -> Result<usize, Box<dyn Error>> {
+        let mut marked = 0;
+        for nullifier in self.nullifiers {
+            match db.note_hold_state(nullifier)? {
+                Some(Some(_)) => {
+                    return Err("another pending transaction already spends this coin".into());
                 }
-                Err(e) => eprintln!(
-                    "Warning: failed to reserve note commitment {} locally: {}",
-                    hex::encode(cm),
-                    e
-                ),
+                Some(None) => marked += db.reserve_note(nullifier, height)?,
+                None => {}
             }
         }
-        (marked, prior_nf_holds, new_commitments)
+        for commitment in self.commitments {
+            marked += db.reserve_note_by_commitment(commitment, height)?;
+        }
+        Ok(marked)
+    }
+
+    /// Undo [`Self::reserve`] and the history row for a transaction that the
+    /// server refused.
+    pub(crate) fn release(&self, db: &crate::db::WalletDb, height: u32, tx_hash: &str) {
+        let undone = db.with_immediate_tx::<_, rusqlite::Error>(|| {
+            for nullifier in self.nullifiers {
+                db.restore_note_hold(nullifier, None, height)?;
+            }
+            for commitment in self.commitments {
+                db.release_reservation_by_commitment(commitment, height)?;
+            }
+            db.delete_unconfirmed_transaction(tx_hash)
+        });
+        if let Err(e) = undone {
+            eprintln!("Warning: failed to free the coins of the refused transaction: {e}");
+        }
     }
 }
 
@@ -919,13 +888,69 @@ mod broadcast_helper_tests {
             nullifiers: &[vec![1]],
             commitments: &[vec![2; 32]],
         };
-        assert_eq!(inputs.reserve(&db, 100), 2);
+        assert_eq!(inputs.reserve(&db, 100).unwrap(), 2);
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 11);
         // A transaction that never landed gives its coins back.
         let grace = crate::db::WalletDb::RESERVATION_GRACE_BLOCKS;
         let released = db.release_stale_reservations(101 + grace, grace);
         assert_eq!(released.unwrap(), 2);
         assert_eq!(db.confirmed_balance("DRK").unwrap(), 23);
+    }
+
+    /// Two `moonshine` processes can pick the same coin. The second must not send
+    /// a transaction with it, nor free it when it gives up.
+    #[test]
+    fn a_coin_that_another_process_reserved_stops_the_send() {
+        let dir = std::env::temp_dir().join(format!("moonshine-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("wallet.db");
+        let open =
+            || crate::db::WalletDb::open_with_passphrase(path.to_str().unwrap(), "test").unwrap();
+        let (first, second) = (open(), open());
+        for id in [1u8, 2] {
+            first
+                .insert_note(
+                    &format!("tx{id}"),
+                    0,
+                    10,
+                    "DRK",
+                    &[id],
+                    10,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&[id; 32]),
+                    Some(&[id]),
+                    None,
+                )
+                .unwrap();
+        }
+        let reserve = |db: &crate::db::WalletDb, coins: &[Vec<u8>], height| {
+            let inputs = SpentInputs {
+                nullifiers: coins,
+                commitments: &[],
+            };
+            db.with_immediate_tx(|| inputs.reserve(db, height)).is_ok()
+        };
+        assert!(reserve(&first, &[vec![1]], 100));
+        assert!(!reserve(&second, &[vec![2], vec![1]], 100));
+        // Coin 2 was reserved before the send found coin 1 taken.
+        assert_eq!(second.confirmed_balance("DRK").unwrap(), 10);
+
+        let inputs = SpentInputs {
+            nullifiers: &[vec![1]],
+            commitments: &[],
+        };
+        inputs.release(&second, 90, "none");
+        assert_eq!(second.confirmed_balance("DRK").unwrap(), 10);
+        inputs.release(&first, 100, "none");
+        assert_eq!(second.confirmed_balance("DRK").unwrap(), 20);
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

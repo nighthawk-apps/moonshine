@@ -23,7 +23,6 @@ use std::error::Error;
 
 use darkfi::tx::Transaction;
 use darkfi_money_contract::MoneyFunction;
-use darkfi_money_contract::client::MoneyNote;
 use darkfi_money_contract::model::{
     Input, MoneyBurnParamsV1, MoneyFeeParamsV1, MoneyTransferParamsV1,
 };
@@ -71,69 +70,79 @@ fn inputs_and_fee(tx: &Transaction) -> Result<(Nullifiers, u64), Box<dyn Error>>
 }
 
 /// Hold the wallet's coins that `tx` spends and add it to the history, as `send`
-/// does. Returns how many coins are held; 0 if the wallet has none in it.
+/// does. Returns how many coins are held, 0 if the wallet has none in it, and
+/// what to undo when the server refuses the transaction.
 ///
 /// The amount is what leaves the wallet: its coins spent, minus the outputs it
 /// can open, minus the fee. The recipient and the memo are sealed for the
 /// recipient, so they stay empty. A row that `send` already wrote is kept.
-async fn remember_broadcast(
+async fn capture_and_remember_broadcast(
     w: &wallet::Wallet,
     tx: &Transaction,
     chain_tip: Option<u32>,
-) -> Result<usize, Box<dyn Error>> {
+) -> Result<(usize, PreBroadcastSnapshot), Box<dyn Error>> {
     let (nullifiers, fee) = inputs_and_fee(tx)?;
-    let height = w.db.reservation_height(chain_tip);
+    let visible_outputs = ops_dispatch::visible_money_output_notes(tx).await?;
+    let tx_hash = tx.hash().to_string();
+    let reserved_at = w.db.reservation_height(chain_tip);
     let native = WalletDb::dark_token_id_hex();
-    let mut held = 0;
-    let mut left: BTreeMap<String, i128> = BTreeMap::new();
-    for nullifier in nullifiers {
-        let Some((value, token)) = w.db.hold_note(&nullifier, height)? else {
-            continue;
-        };
-        held += 1;
-        let token = if WalletDb::is_drk_token(&token) {
-            native.clone()
-        } else {
-            token
-        };
-        *left.entry(token).or_default() += i128::from(value);
-    }
-    if held == 0 {
-        return Ok(0);
-    }
-
-    let mut secrets = ops_dispatch::collect_wallet_secrets(w)?;
-    for raw in w.db.get_all_dao_notes_secrets()? {
-        secrets.extend(SecretKey::from_bytes(raw.as_slice().try_into()?).ok());
-    }
-    for (_, sealed) in ops_dispatch::visible_money_output_notes(tx).await? {
-        let Some(note) = secrets
-            .iter()
-            .find_map(|secret| sealed.decrypt::<MoneyNote>(secret).ok())
-        else {
-            continue;
-        };
-        *left
-            .entry(hex::encode(note.token_id.to_bytes()))
-            .or_default() -= i128::from(note.value);
-    }
-    let native_left = left.remove(&native).unwrap_or(0) - i128::from(fee);
-    // A token payment also spends DRK, for the fee. Name the token.
-    let (token, amount) = left
-        .into_iter()
-        .find(|(_, amount)| *amount > 0)
-        .unwrap_or_else(|| ("DRK".into(), native_left.max(0)));
-    let amount = i64::try_from(amount)?;
-    w.db.insert_transaction(
-        &tx.hash().to_string(),
-        0,
-        "outgoing",
-        amount,
-        &token,
-        None,
-        None,
-    )?;
-    Ok(held)
+    let (held, had_tx, prior_holds) = w.db.with_immediate_tx::<_, Box<dyn Error>>(|| {
+        let had_tx = w.db.get_transaction(&tx_hash)?.is_some();
+        let mut prior_holds = Vec::new();
+        let mut held = 0;
+        let mut left: BTreeMap<String, i128> = BTreeMap::new();
+        for nullifier in &nullifiers {
+            if let Some(prev) = w.db.note_hold_state(nullifier)? {
+                prior_holds.push((nullifier.to_vec(), prev));
+            }
+            let Some((value, token)) = w.db.hold_note(nullifier, reserved_at)? else {
+                continue;
+            };
+            held += 1;
+            let token = if WalletDb::is_drk_token(&token) {
+                native.clone()
+            } else {
+                token
+            };
+            *left.entry(token).or_default() += i128::from(value);
+        }
+        if held == 0 {
+            return Ok((0, had_tx, prior_holds));
+        }
+        let mut secrets = ops_dispatch::collect_wallet_secrets(w)?;
+        for raw in w.db.get_all_dao_notes_secrets()? {
+            secrets.extend(SecretKey::from_bytes(raw.as_slice().try_into()?).ok());
+        }
+        for (_, coin, sealed) in &visible_outputs {
+            let Some(note) = secrets
+                .iter()
+                .find_map(|secret| ops_dispatch::decrypt_verified_money_note(coin, sealed, secret))
+            else {
+                continue;
+            };
+            *left
+                .entry(hex::encode(note.token_id.to_bytes()))
+                .or_default() -= i128::from(note.value);
+        }
+        let native_left = left.remove(&native).unwrap_or(0) - i128::from(fee);
+        // A token payment also spends DRK, for the fee. Name the token.
+        let (token, amount) = left
+            .into_iter()
+            .find(|(_, amount)| *amount > 0)
+            .unwrap_or_else(|| ("DRK".into(), native_left.max(0)));
+        let amount = i64::try_from(amount)?;
+        w.db.insert_transaction(&tx_hash, 0, "outgoing", amount, &token, None, None)?;
+        Ok((held, had_tx, prior_holds))
+    })?;
+    Ok((
+        held,
+        PreBroadcastSnapshot {
+            tx_hash,
+            had_tx,
+            reserved_at,
+            prior_holds,
+        },
+    ))
 }
 
 /// Snapshot of prior hold states and transaction existence so a definitive
@@ -141,35 +150,14 @@ async fn remember_broadcast(
 struct PreBroadcastSnapshot {
     tx_hash: String,
     had_tx: bool,
+    reserved_at: u32,
     prior_holds: Vec<(Vec<u8>, Option<u32>)>,
 }
 
 impl PreBroadcastSnapshot {
-    fn capture(w: &wallet::Wallet, tx: &Transaction) -> Self {
-        let tx_hash = tx.hash().to_string();
-        let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
-        let prior_holds = inputs_and_fee(tx)
-            .map(|(nfs, _)| {
-                nfs.into_iter()
-                    .filter_map(|nf| {
-                        w.db.note_hold_state(&nf)
-                            .ok()
-                            .flatten()
-                            .map(|prev| (nf.to_vec(), prev))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            tx_hash,
-            had_tx,
-            prior_holds,
-        }
-    }
-
     fn undo(self, w: &wallet::Wallet) {
         for (nf, prev) in self.prior_holds {
-            if let Err(e) = w.db.restore_note_hold(&nf, prev) {
+            if let Err(e) = w.db.restore_note_hold(&nf, prev, self.reserved_at) {
                 eprintln!(
                     "Warning: failed to restore note hold {}: {e}",
                     hex::encode(&nf)
@@ -184,25 +172,23 @@ impl PreBroadcastSnapshot {
     }
 }
 
-/// [`remember_broadcast`] before calling `send_transaction`. Reads the chain tip
+/// Record and reserve spent coins before calling `send_transaction`. Reads the chain tip
 /// first: a hold stamped with the tip of an old sync lapses on the next one.
-/// Returns a snapshot to undo on a definitive pre-broadcast rejection.
+/// Fails closed if the DB reservation cannot be committed.
 async fn remember_before_broadcast(
     client: &mut client::LightwalletClient,
     wallet: Option<&wallet::Wallet>,
     tx: Option<&Transaction>,
-) -> Option<PreBroadcastSnapshot> {
+) -> Result<Option<PreBroadcastSnapshot>, Box<dyn Error>> {
     let (Some(w), Some(tx)) = (wallet, tx) else {
-        return None;
+        return Ok(None);
     };
-    let snapshot = PreBroadcastSnapshot::capture(w, tx);
     let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
-    match remember_broadcast(w, tx, chain_tip).await {
-        Ok(0) => {}
-        Ok(held) => println!("Reserved {held} coin(s) of this wallet that the transaction spends."),
-        Err(e) => eprintln!("Warning: failed to record the transaction locally: {e}"),
+    let (held, snapshot) = capture_and_remember_broadcast(w, tx, chain_tip).await?;
+    if held > 0 {
+        println!("Reserved {held} coin(s) of this wallet that the transaction spends.");
     }
-    Some(snapshot)
+    Ok(Some(snapshot))
 }
 
 /// Send a raw transaction for `tx broadcast` and wait until lightwalletd has it.
@@ -221,7 +207,7 @@ pub(crate) async fn broadcast_raw_tx(
         .map_or_else(|| "-".to_string(), |tx| tx.hash().to_string());
     // Reserve inputs and record the pending outgoing row *before* sending so
     // a crash, clue warning, or lost response cannot double-spend.
-    let pending = remember_before_broadcast(client, wallet, tx.as_ref()).await;
+    let pending = remember_before_broadcast(client, wallet, tx.as_ref()).await?;
     match client
         .send_transaction(
             raw_tx,
@@ -237,8 +223,9 @@ pub(crate) async fn broadcast_raw_tx(
                 if let (Some(w), Some(snap)) = (wallet, pending) {
                     snap.undo(w);
                 }
-                tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &rpc_err);
-                return Err(format!("Broadcast error: {rpc_err}").into());
+                let redacted = sync::redact_sync_error(&rpc_err);
+                tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &redacted);
+                return Err(format!("Broadcast error: {redacted}").into());
             }
             if let Err(clue_err) =
                 client::check_send_clue_accepted(&resp, &omr_clue, &extra_omr_clues)
@@ -246,11 +233,8 @@ pub(crate) async fn broadcast_raw_tx(
                 tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &clue_err);
                 return Err(format!("Broadcast error: {clue_err}").into());
             } else {
-                let hash_bytes = if resp.tx_hash.len() == 32 {
-                    resp.tx_hash.clone()
-                } else {
-                    tx.map(|tx| tx.hash().inner().to_vec()).unwrap_or_default()
-                };
+                // The server could name another transaction in its answer.
+                let hash_bytes = tx.map_or(resp.tx_hash.clone(), |tx| tx.hash().inner().to_vec());
                 match client.confirm_transaction_in_mempool(&hash_bytes).await {
                     Ok(()) => {
                         if resp.clue_accepted {
@@ -314,7 +298,8 @@ pub(crate) mod tests {
     use darkfi_money_contract::MoneyFunction;
     use darkfi_money_contract::client::MoneyNote;
     use darkfi_money_contract::model::{
-        Coin, DARK_TOKEN_ID, Input, MoneyFeeParamsV1, MoneyTransferParamsV1, Nullifier, Output,
+        CoinAttributes, DARK_TOKEN_ID, Input, MoneyFeeParamsV1, MoneyTransferParamsV1, Nullifier,
+        Output,
     };
     use darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID;
     use darkfi_sdk::crypto::note::AeadEncryptedNote;
@@ -351,18 +336,28 @@ pub(crate) mod tests {
     }
 
     fn output(to: &PublicKey, value: u64) -> Output {
+        let coin_blind = Blind::random(&mut rand_core::OsRng);
         let note = MoneyNote {
             value,
             token_id: *DARK_TOKEN_ID,
-            coin_blind: Blind::random(&mut rand_core::OsRng),
+            coin_blind,
             value_blind: Blind::random(&mut rand_core::OsRng),
             token_blind: Blind::random(&mut rand_core::OsRng),
             spend_hook: FuncId::none(),
             user_data: pallas::Base::ZERO,
             memo: Vec::new(),
         };
+        let coin = CoinAttributes {
+            public_key: *to,
+            value,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            blind: coin_blind,
+        }
+        .to_coin();
         Output {
-            coin: Coin::from(pallas::Base::from(value)),
+            coin,
             value_commit: pallas::Point::identity(),
             token_commit: pallas::Base::ZERO,
             note: AeadEncryptedNote::encrypt(&note, to, &mut rand_core::OsRng).unwrap(),
@@ -566,6 +561,27 @@ pub(crate) mod tests {
 
         // The mempool poll fails after the transaction was accepted.
         let darkfid = spawn_darkfid(accepted, vec![in_mempool, BUSY.into()]).await;
+        let mut client = connect(&darkfid).await;
+        let w = wallet_with_coins(&own);
+        let err = broadcast_raw_tx(&mut client, Some(&w), raw, 0, vec![], vec![])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not confirmed"), "{err}");
+        assert_remembered(&w, &hash);
+    }
+
+    /// The server names a transaction in its answer. Asking for that one would
+    /// confirm a payment that is not in the mempool.
+    #[tokio::test]
+    async fn a_broadcast_is_confirmed_by_its_own_hash() {
+        let own = Keypair::random(&mut rand_core::OsRng);
+        let (raw, hash) = payment(&own.public);
+        let other = "ab".repeat(32);
+        let darkfid = spawn_darkfid(
+            format!(r#""result":"{other}""#),
+            vec![format!(r#""result":["{other}"]"#)],
+        )
+        .await;
         let mut client = connect(&darkfid).await;
         let w = wallet_with_coins(&own);
         let err = broadcast_raw_tx(&mut client, Some(&w), raw, 0, vec![], vec![])

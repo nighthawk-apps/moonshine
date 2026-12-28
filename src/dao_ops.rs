@@ -36,6 +36,7 @@ use darkfi_sdk::{
         contract_id::{DAO_CONTRACT_ID, MONEY_CONTRACT_ID},
         note::{AeadEncryptedNote, ElGamalEncryptedNote},
         pasta_prelude::PrimeField,
+        pedersen::pedersen_commitment_u64,
         poseidon_hash,
         smt::{EMPTY_NODES_FP, MemoryStorageFp, PoseidonFp, SmtMemoryFp},
         util::{fp_mod_fv, fp_to_u64},
@@ -446,8 +447,8 @@ pub async fn build_propose_builder(
     let treasury_avail: u64 = treasury_coins
         .iter()
         .filter(|c| c.note.token_id == token_id)
-        .map(|c| c.note.value)
-        .sum();
+        .try_fold(0u64, |acc, c| acc.checked_add(c.note.value))
+        .ok_or("DAO treasury balance overflow")?;
     if treasury_avail < amount {
         return Err(format!(
             "DAO '{dao_name}' treasury has {treasury_avail} atomic of {token_id}, need {amount}"
@@ -767,7 +768,7 @@ pub async fn build_exec_builder(
     }
     if !early && current_blockwindow < window_end {
         return Err(format!(
-            "Voting window is still open ({current_blockwindow} < {window_end}); drop `--early false` to execute early once the quorum is reached"
+            "Voting window is still open ({current_blockwindow} < {window_end}); drop `--early=false` to execute early once the quorum is reached"
         )
         .into());
     }
@@ -956,6 +957,15 @@ pub async fn build_exec_builder(
     Ok((tx_builder, spent_nullifiers))
 }
 
+/// The payload of `Dao::Vote` in `CompactDaoCall`: the note, the nullifiers, and
+/// the commitments to the yes votes and to all votes.
+type VotePayload = (
+    ElGamalEncryptedNote<4>,
+    Vec<Nullifier>,
+    pallas::Point,
+    pallas::Point,
+);
+
 struct DecodedVote {
     option: bool,
     yes_vote_blind: darkfi_sdk::crypto::ScalarBlind,
@@ -964,38 +974,53 @@ struct DecodedVote {
     nullifiers: Vec<Nullifier>,
 }
 
+/// Open a vote and compare it with its commitments, which the contract checked.
+/// The note has no authentication: whoever passes it on can shift its values.
+fn open_vote(payload: &[u8], votes_sk: &SecretKey) -> Option<DecodedVote> {
+    let (note, nullifiers, yes_commit, all_commit) = deserialize::<VotePayload>(payload).ok()?;
+    let [option, yes_blind, value, all_blind] = note.decrypt_unsafe(votes_sk).ok()?;
+    let option = match fp_to_u64(option)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let vote = DecodedVote {
+        option,
+        yes_vote_blind: Blind(fp_mod_fv(yes_blind)),
+        all_vote_value: fp_to_u64(value)?,
+        all_vote_blind: Blind(fp_mod_fv(all_blind)),
+        nullifiers,
+    };
+    let yes = if option { vote.all_vote_value } else { 0 };
+    let matches = pedersen_commitment_u64(yes, vote.yes_vote_blind) == yes_commit
+        && pedersen_commitment_u64(vote.all_vote_value, vote.all_vote_blind) == all_commit;
+    matches.then_some(vote)
+}
+
+/// The votes on a proposal. One that cannot be read must not hide the others,
+/// and the contract takes every nullifier once.
 fn decode_votes_for_proposal(
     db: &WalletDb,
     proposal_bulla: &DaoProposalBulla,
     votes_sk: &SecretKey,
 ) -> Result<Vec<DecodedVote>, Box<dyn Error>> {
     let target = proposal_bulla.inner().to_repr();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (_h, _tx, kind, bulla, payload) in db.list_all_dao_calls_asc()? {
+    for (height, _tx, kind, bulla, payload) in db.list_all_dao_calls_asc()? {
         if kind != DAO_KIND_VOTE || bulla.as_slice() != target.as_slice() {
             continue;
         }
-        let (note, nullifiers): (ElGamalEncryptedNote<4>, Vec<Nullifier>) =
-            deserialize(&payload).map_err(|e| format!("vote payload decode: {e}"))?;
-        let Ok(opened) = note.decrypt_unsafe(votes_sk) else {
+        let Some(vote) = open_vote(&payload, votes_sk) else {
+            eprintln!("Warning: skipped a vote in block {height} that does not match the chain");
             continue;
         };
-        let Some(opt) = fp_to_u64(opened[0]) else {
-            continue;
-        };
-        let Some(all_val) = fp_to_u64(opened[2]) else {
-            continue;
-        };
-        if opt > 1 {
+        let spent: HashSet<_> = vote.nullifiers.iter().map(Nullifier::to_bytes).collect();
+        if spent.is_empty() || spent.len() != vote.nullifiers.len() || !seen.is_disjoint(&spent) {
             continue;
         }
-        out.push(DecodedVote {
-            option: opt != 0,
-            yes_vote_blind: Blind(fp_mod_fv(opened[1])),
-            all_vote_value: all_val,
-            all_vote_blind: Blind(fp_mod_fv(opened[3])),
-            nullifiers,
-        });
+        seen.extend(spent);
+        out.push(vote);
     }
     Ok(out)
 }
@@ -1037,6 +1062,9 @@ fn resolve_proposal(
     if let Some((_pb, db_str, prop_bytes, attrs_bytes, mut mint_h, _tx_h, _exec_h, exec_tx)) =
         db.get_dao_proposal(&b58)?
     {
+        if db_str != dao_bulla.to_string() {
+            return Err(format!("proposal '{proposal_bulla}' is cached for another DAO").into());
+        }
         let proposal: DaoProposal = deserialize(&prop_bytes)?;
         check_proposal(&proposal, dao_bulla, proposal_bulla)?;
         let attrs = attrs_bytes
@@ -1052,7 +1080,6 @@ fn resolve_proposal(
                 }
             }
         }
-        let _ = db_str;
         return Ok((proposal, attrs, mint_h, exec_tx));
     }
 
@@ -1065,12 +1092,16 @@ fn resolve_proposal(
         if kind != DAO_KIND_PROPOSE || bulla.as_slice() != target.as_slice() {
             continue;
         }
-        let (_token_commit, note): (pallas::Base, AeadEncryptedNote) =
-            deserialize(&payload).map_err(|e| format!("propose payload decode: {e}"))?;
-        let proposal = note
-            .decrypt::<DaoProposal>(&proposals_sk)
-            .map_err(|_| "failed to decrypt proposal with proposals_secret_key")?;
-        check_proposal(&proposal, dao_bulla, proposal_bulla)?;
+        let Ok((_token_commit, note)) = deserialize::<(pallas::Base, AeadEncryptedNote)>(&payload)
+        else {
+            continue;
+        };
+        let Ok(proposal) = note.decrypt::<DaoProposal>(&proposals_sk) else {
+            continue;
+        };
+        if check_proposal(&proposal, dao_bulla, proposal_bulla).is_err() {
+            continue;
+        }
         let prop_bytes = darkfi_serial::serialize(&proposal);
         let tx_hex = hex::encode(&tx);
         db.upsert_dao_proposal(
@@ -1413,12 +1444,81 @@ mod tests {
         let honest = proposal(5, dao_bulla);
         assert!(resolve(&honest, &honest).is_ok());
 
-        let err = resolve(&proposal(5, dao_bulla), &proposal(6, dao_bulla)).unwrap_err();
-        assert!(err.contains("do not match"), "{err}");
+        assert!(resolve(&proposal(5, dao_bulla), &proposal(6, dao_bulla)).is_err());
 
         let other = proposal(5, DaoBulla::from_bytes([1u8; 32]).unwrap());
-        let err = resolve(&other, &other).unwrap_err();
-        assert!(err.contains("another DAO"), "{err}");
+        assert!(resolve(&other, &other).is_err());
+
+        // A bad row before the right one does not hide it.
+        let valid = proposal(7, dao_bulla);
+        let valid_bulla = valid.to_bulla();
+        let sealed = |terms: &DaoProposal| {
+            let key = &parsed.dao.proposals_public_key;
+            let note = AeadEncryptedNote::encrypt(terms, key, &mut OsRng).unwrap();
+            darkfi_serial::serialize(&(pallas::Base::ZERO, note))
+        };
+        let rows = [
+            b"garbage".to_vec(),
+            sealed(&proposal(8, dao_bulla)),
+            sealed(&valid),
+        ];
+        for (height, payload) in (11..).zip(rows) {
+            let bulla = valid_bulla.inner().to_repr();
+            db.insert_dao_call(height, &[0xA0; 32], DAO_KIND_PROPOSE, &bulla, &payload)
+                .unwrap();
+        }
+        let (resolved, _, h, _) = resolve_proposal(&db, &parsed, &dao_bulla, &valid_bulla).unwrap();
+        assert_eq!(resolved.duration_blockwindows, 7);
+        assert_eq!(h, Some(13));
+    }
+
+    /// Only votes that the contract accepted count, each once.
+    #[test]
+    fn votes_that_are_not_on_chain_like_this_are_skipped() {
+        let db = WalletDb::in_memory().unwrap();
+        let toml = create_dao(&db, "VoteDAO", 10, 20, 30, 0.5, "DRK").unwrap();
+        let parsed = parse_dao_with_roles(&toml, &db).unwrap();
+        let bulla = DaoProposalBulla::from_bytes([7u8; 32]).unwrap();
+        let vote = |yes: u64, value: u64, nullifiers: &[u64]| -> VotePayload {
+            let commit = |value, blind: u64| {
+                pedersen_commitment_u64(value, Blind(fp_mod_fv(pallas::Base::from(blind))))
+            };
+            let values = [yes, 5, value, 6].map(pallas::Base::from);
+            let key = &parsed.dao.votes_public_key;
+            let ephemeral = SecretKey::random(&mut OsRng);
+            let note = ElGamalEncryptedNote::encrypt_unsafe(values, &ephemeral, key).unwrap();
+            let nullifiers = nullifiers
+                .iter()
+                .map(|n| Nullifier::from(pallas::Base::from(*n)));
+            (
+                note,
+                nullifiers.collect(),
+                commit(yes * value, 5),
+                commit(value, 6),
+            )
+        };
+        let mut forged = vote(1, 60, &[33]);
+        forged.0.encrypted_values[2] += pallas::Base::from(1000u64);
+        let mut no_as_yes = vote(0, 60, &[33]);
+        no_as_yes.0.encrypted_values[0] += pallas::Base::from(1u64);
+        let rows = [
+            b"garbage".to_vec(),
+            darkfi_serial::serialize(&vote(1, 50, &[])),
+            darkfi_serial::serialize(&vote(1, 50, &[11, 11])),
+            darkfi_serial::serialize(&forged),
+            darkfi_serial::serialize(&no_as_yes),
+            darkfi_serial::serialize(&vote(1, 100, &[11])),
+            darkfi_serial::serialize(&vote(1, 200, &[22, 11])),
+            darkfi_serial::serialize(&vote(0, 40, &[22])),
+        ];
+        for (height, payload) in (10..).zip(rows) {
+            let target = bulla.inner().to_repr();
+            db.insert_dao_call(height, &[1; 32], DAO_KIND_VOTE, &target, &payload)
+                .unwrap();
+        }
+        let votes = decode_votes_for_proposal(&db, &bulla, &parsed.votes_sk.unwrap()).unwrap();
+        let counted: Vec<_> = votes.iter().map(|v| (v.option, v.all_vote_value)).collect();
+        assert_eq!(counted, [(true, 100), (false, 40)]);
     }
 
     #[test]

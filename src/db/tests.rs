@@ -1664,6 +1664,10 @@ fn a_lower_tip_does_not_lower_holds() {
 
     db.note_seen_tip(100).unwrap();
     assert_eq!(db.last_seen_tip(), Some(100));
+    // A hold from such a tip would never lapse.
+    db.note_seen_tip(u32::MAX).unwrap();
+    assert_eq!(db.last_seen_tip(), Some(100));
+    assert_eq!(db.reservation_height(Some(u32::MAX)), 100);
     // Note 1 (reserved at 5000) must NOT be released at 5000 (or at 100 + GRACE + 1).
     let released = |tip| db.release_stale_reservations(tip, GRACE).unwrap();
     assert_eq!(released(100 + GRACE + 1), 0);

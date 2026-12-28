@@ -1842,19 +1842,17 @@ impl SyncEngine {
             Ok(n) => eprintln!("  recomputed nullifiers for {n} unspent notes"),
             Err(e) => eprintln!("  warning: recompute nullifiers failed: {e}"),
         }
-        match self
+        let spent = self
             .apply_nullifiers_range(&mut client, 0, final_tip, final_tip)
             .await
-        {
-            Ok(spent) => {
-                if spent > 0 {
-                    eprintln!("  marked {spent} notes spent from chain nullifiers");
-                }
-            }
-            Err(e) => eprintln!(
-                "  warning: nullifier rescan failed: {}",
-                redact_sync_error(&e.to_string())
-            ),
+            .map_err(|e| {
+                format!(
+                    "nullifier rescan failed: {}",
+                    redact_sync_error(&e.to_string())
+                )
+            })?;
+        if spent > 0 {
+            eprintln!("  marked {spent} notes spent from chain nullifiers");
         }
         Ok((appended, marked, final_tip))
     }

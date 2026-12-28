@@ -316,9 +316,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             })?;
                         let tip = client.get_chain_tip().await.map_err(|e| {
                             format!(
-                                "Could not read the chain tip from {} to set the wallet birthday: {e}. \
+                                "Could not read the chain tip from {} to set the wallet birthday: {}. \
                                  No wallet was created. Retry, or pass --birthday <height>.",
-                                config.server_url
+                                sync::redact_sync_error(&config.server_url),
+                                sync::redact_sync_error(&e.to_string())
                             )
                         })?;
                         u32::try_from(wallet::checkpoint_birthday(u64::from(tip.height)))?
@@ -1484,7 +1485,11 @@ fn plan_detection_key_export(
 /// - When walletless and `--to` is set, requires explicit `--clue-output-index`
 ///   within bounds of the transaction's visible Money outputs.
 fn plan_broadcast_omr_clues(
-    outputs: &[(u32, darkfi_sdk::crypto::note::AeadEncryptedNote)],
+    outputs: &[(
+        u32,
+        darkfi_money_contract::model::Coin,
+        darkfi_sdk::crypto::note::AeadEncryptedNote,
+    )],
     wallet_secrets: Option<&[darkfi_sdk::crypto::SecretKey]>,
     own_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
     recipient_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
@@ -1504,13 +1509,12 @@ fn plan_broadcast_omr_clues(
     if let Some(secrets) = wallet_secrets {
         let self_indices: Vec<u32> = outputs
             .iter()
-            .filter(|(_idx, note)| {
-                secrets.iter().any(|sk| {
-                    note.decrypt::<darkfi_money_contract::client::MoneyNote>(sk)
-                        .is_ok()
-                })
+            .filter(|(_idx, coin, note)| {
+                secrets
+                    .iter()
+                    .any(|sk| ops_dispatch::decrypt_verified_money_note(coin, note, sk).is_some())
             })
-            .map(|(idx, _)| *idx)
+            .map(|(idx, _, _)| *idx)
             .collect();
         if recipient_clue_pk.is_some() && total_outputs == 0 {
             return Err("transaction has no visible Money outputs for UnifOMR clue".into());
@@ -1687,19 +1691,29 @@ mod broadcast_clue_plan_tests {
     use darkfi_serial::AsyncEncodable;
 
     fn make_output(to: &PublicKey, value: u64) -> Output {
+        let coin_blind = Blind::random(&mut rand_core::OsRng);
         let note = MoneyNote {
             value,
             token_id: *DARK_TOKEN_ID,
-            coin_blind: Blind::random(&mut rand_core::OsRng),
+            coin_blind,
             value_blind: Blind::random(&mut rand_core::OsRng),
             token_blind: Blind::random(&mut rand_core::OsRng),
             spend_hook: FuncId::none(),
             user_data: pallas::Base::ZERO,
             memo: Vec::new(),
         };
+        let coin = darkfi_money_contract::model::CoinAttributes {
+            public_key: *to,
+            value,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            blind: coin_blind,
+        }
+        .to_coin();
         let enc = AeadEncryptedNote::encrypt(&note, to, &mut rand_core::OsRng).unwrap();
         Output {
-            coin: Coin::from(pallas::Base::from(value)),
+            coin,
             value_commit: pallas::Point::identity(),
             token_commit: pallas::Base::ZERO,
             note: enc,
@@ -1707,7 +1721,7 @@ mod broadcast_clue_plan_tests {
         }
     }
 
-    async fn build_transfer_outputs(outputs: Vec<Output>) -> Vec<(u32, AeadEncryptedNote)> {
+    async fn build_transfer_outputs(outputs: Vec<Output>) -> Vec<(u32, Coin, AeadEncryptedNote)> {
         let params = MoneyTransferParamsV1 {
             inputs: Vec::new(),
             outputs,
@@ -1893,8 +1907,9 @@ mod tests {
     #[test]
     fn early_execution_flag_takes_an_optional_value() {
         let early = |extra: &[&str]| {
-            let args = ["moonshine", "dao", "exec", "GuideDAO", "bulla"];
-            let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
+            // Before the names too, where a value of its own would swallow one.
+            let args = ["moonshine", "dao", "exec"].iter().chain(extra);
+            let cli = Cli::try_parse_from(args.chain(&["GuideDAO", "bulla"])).unwrap();
             let Command::Dao {
                 sub: ops_dispatch::DaoSubcommand::Exec { early, .. },
             } = cli.cmd
@@ -1905,6 +1920,6 @@ mod tests {
         };
         assert_eq!(early(&[]), None);
         assert_eq!(early(&["--early"]), Some(true));
-        assert_eq!(early(&["--early", "false"]), Some(false));
+        assert_eq!(early(&["--early=false"]), Some(false));
     }
 }

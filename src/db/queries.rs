@@ -485,19 +485,40 @@ impl WalletDb {
     /// up to 11 blocks after the tip the hold was stamped with. A shorter grace
     /// freed the coins of normal sends. The rest is time in the mempool.
     pub const RESERVATION_GRACE_BLOCKS: u32 = 40;
+    /// A hold from above this height could never lapse.
+    pub const MAX_VALID_CHAIN_TIP: u32 = u32::MAX - Self::RESERVATION_GRACE_BLOCKS - 1;
+
+    /// Run `f` in a transaction that takes the write lock at once, so that a
+    /// second process cannot pick the same coins. An error undoes all of it.
+    pub fn with_immediate_tx<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let done = f()?;
+        tx.commit()?;
+        Ok(done)
+    }
 
     /// Height to record for a broadcast reservation: the later of the wallet's
     /// synced height and the server's chain tip. Sync releases a reservation
     /// once the tip passes it by [`Self::RESERVATION_GRACE_BLOCKS`]; stamping a
     /// lagging sync height released it on the next sync, before that sync had
     /// scanned up to the spend, and the spent coins showed as unspent again.
+    ///
+    /// Does not look at other holds: one false tip would then spread to all later
+    /// ones.
     pub fn reservation_height(&self, chain_tip: Option<u32>) -> u32 {
         let synced = self.get_sync_state().map(|(h, _)| h).unwrap_or(0);
+        let possible = |tip: &u32| *tip <= Self::MAX_VALID_CHAIN_TIP;
         // A lagging wallet or a failed tip read must not stamp an old height:
         // the reservation would lapse before the spend can land.
         synced
-            .max(self.last_seen_tip().unwrap_or(0))
-            .max(chain_tip.unwrap_or(0))
+            .max(self.last_seen_tip().filter(possible).unwrap_or(0))
+            .max(chain_tip.filter(possible).unwrap_or(0))
     }
 
     /// Chain tip the latest sync read from lightwalletd.
@@ -510,8 +531,12 @@ impl WalletDb {
     ///
     /// Does not lower `reserved_height` or `carried_holds`: a single unverified
     /// tip response from a lagging or malicious server must not shorten holds
-    /// and risk double-spending in-flight transactions.
+    /// and risk double-spending in-flight transactions. A tip above
+    /// [`Self::MAX_VALID_CHAIN_TIP`] is ignored.
     pub fn note_seen_tip(&self, tip: u32) -> SqlResult<()> {
+        if tip > Self::MAX_VALID_CHAIN_TIP {
+            return Ok(());
+        }
         if self.last_seen_tip() != Some(tip) {
             self.set_meta(LAST_SEEN_TIP_KEY, &tip.to_le_bytes())?;
         }
@@ -628,33 +653,40 @@ impl WalletDb {
     }
 
     /// Restore a note's hold state after a definitive pre-broadcast rejection.
-    /// Confirmed spends (`spent_height IS NOT NULL`) are left untouched.
+    /// Only modifies rows still stamped at `expected_height`, and leaves
+    /// confirmed spends (`spent_height IS NOT NULL`) untouched.
     pub fn restore_note_hold(
         &self,
         nullifier: &[u8],
         prev_height: Option<u32>,
+        expected_height: u32,
     ) -> SqlResult<usize> {
         match prev_height {
             Some(h) => self.conn.execute(
                 "UPDATE notes SET spent = 1, reserved_height = ?2 \
-                 WHERE nullifier = ?1 AND spent_height IS NULL",
-                params![nullifier, h],
+                 WHERE nullifier = ?1 AND spent_height IS NULL AND reserved_height = ?3",
+                params![nullifier, h, expected_height],
             ),
             None => self.conn.execute(
                 "UPDATE notes SET spent = 0, reserved_height = NULL \
-                 WHERE nullifier = ?1 AND spent = 1 AND spent_height IS NULL",
-                params![nullifier],
+                 WHERE nullifier = ?1 AND spent = 1 AND spent_height IS NULL AND reserved_height = ?2",
+                params![nullifier, expected_height],
             ),
         }
     }
 
     /// Release an unconfirmed reservation by commitment after a definitive
-    /// pre-broadcast rejection. Confirmed spends are left untouched.
-    pub fn release_reservation_by_commitment(&self, commitment: &[u8]) -> SqlResult<usize> {
+    /// pre-broadcast rejection. Only modifies rows still stamped at
+    /// `expected_height`, leaving confirmed spends untouched.
+    pub fn release_reservation_by_commitment(
+        &self,
+        commitment: &[u8],
+        expected_height: u32,
+    ) -> SqlResult<usize> {
         self.conn.execute(
             "UPDATE notes SET spent = 0, reserved_height = NULL \
-             WHERE commitment = ?1 AND spent = 1 AND spent_height IS NULL",
-            params![commitment],
+             WHERE commitment = ?1 AND spent = 1 AND spent_height IS NULL AND reserved_height = ?2",
+            params![commitment, expected_height],
         )
     }
 

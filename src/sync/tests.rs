@@ -2080,3 +2080,52 @@ fn a_failed_rewind_rescans_from_the_start() {
     let row = engine.db.get_transaction("sent").unwrap().unwrap();
     assert_eq!((row.block_height, row.direction.as_str()), (0, "outgoing"));
 }
+
+#[test]
+fn batch_open_blocks_rejects_non_32_byte_coin() {
+    use darkfi_money_contract::{client::MoneyNote, model::DARK_TOKEN_ID};
+    use darkfi_sdk::crypto::{
+        Blind, FuncId, Keypair, note::AeadEncryptedNote, pasta_prelude::PrimeField,
+    };
+    use darkfi_sdk::pasta::pallas;
+    use darkfi_serial::Encodable;
+    use rand_core::OsRng;
+
+    let kp = Keypair::random(&mut OsRng);
+    let note = MoneyNote {
+        value: 42,
+        token_id: *DARK_TOKEN_ID,
+        spend_hook: FuncId::none(),
+        user_data: pallas::Base::from(0u64),
+        coin_blind: Blind::random(&mut OsRng),
+        value_blind: Blind::random(&mut OsRng),
+        token_blind: Blind::random(&mut OsRng),
+        memo: vec![],
+    };
+    let enc = AeadEncryptedNote::encrypt(&note, &kp.public, &mut OsRng).unwrap();
+    let mut enc_bytes = Vec::new();
+    enc.encode(&mut enc_bytes).unwrap();
+    let block = crate::client::proto::CompactBlock {
+        height: 1,
+        hash: vec![1u8; 32],
+        prev_hash: vec![0u8; 32],
+        timestamp: 1,
+        txs: vec![crate::client::proto::CompactTx {
+            tx_hash: vec![2u8; 32],
+            outputs: vec![crate::client::proto::CompactOutput {
+                coin: vec![], // invalid: not 32 bytes
+                encrypted_note: enc_bytes,
+                value_commit: vec![],
+                token_commit: vec![],
+                omr_clue: vec![],
+                omr_metadata_enc: vec![],
+                func_code: 0,
+            }],
+            nullifiers: vec![],
+            fee: 0,
+        }],
+    };
+    let sk = kp.secret.inner().to_repr().to_vec();
+    let hits = trial::batch_open_blocks(&[sk.into()], &[block]);
+    assert!(hits.is_empty(), "non-32-byte coin must never be accepted");
+}

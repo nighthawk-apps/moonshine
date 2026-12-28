@@ -505,8 +505,8 @@ pub(super) fn batch_open_blocks(
                     let note = decrypted_from_money_note(money)?;
                     // Fail closed if note attributes cannot derive a valid coin commitment.
                     let derived = derived_coin_from_note(&note, secret_bytes)?;
-                    if jobs[*index].coin.len() == 32
-                        && derived.as_slice() != jobs[*index].coin.as_slice()
+                    if jobs[*index].coin.len() != 32
+                        || derived.as_slice() != jobs[*index].coin.as_slice()
                     {
                         return None;
                     }
@@ -546,7 +546,7 @@ pub(super) fn batch_open_blocks(
             let Some(derived) = derived_coin_from_note(&note, secret_bytes) else {
                 continue;
             };
-            if coin.len() == 32 && derived.as_slice() != coin.as_slice() {
+            if coin.len() != 32 || derived.as_slice() != coin.as_slice() {
                 continue;
             }
             out.insert((block_pos, tx_pos, out_pos), (note, secret_bytes.clone()));

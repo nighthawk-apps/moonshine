@@ -3,6 +3,7 @@
 //! Mirrors `drk::append_fee_call`: prefer a decryptable tx-local TransferV1
 //! change (native token, value ≥ fee), else fall back to a wallet coin.
 
+use crate::ops_dispatch::decrypt_verified_money_note;
 use crate::tx_builder::{assert_witness_at_tip, compute_remainder_blind};
 use darkfi::zk::halo2::Field;
 use darkfi::{
@@ -246,8 +247,11 @@ pub(crate) fn select_tx_local_fee_candidate(
 )> {
     let idx = change_output_idx?;
     let output = outputs.get(idx)?;
+    if output.tx_local {
+        return None;
+    }
     for secret in wallet_secrets {
-        let Ok(note) = output.note.decrypt::<MoneyNote>(secret) else {
+        let Some(note) = decrypt_verified_money_note(&output.coin, &output.note, secret) else {
             continue;
         };
         let nullifier = Nullifier::from(poseidon_hash([secret.inner(), output.coin.inner()]));
@@ -496,6 +500,30 @@ mod tests {
                 Some(0),
             )
             .is_none()
+        );
+
+        // An output already marked tx_local must be rejected.
+        let mut already_local = mk_out(&kp, 15_000_000, FuncId::none(), vec![]);
+        already_local.tx_local = true;
+        assert!(
+            select_tx_local_fee_candidate(&[already_local], &[kp.secret], &[], 5_000_000, Some(0))
+                .is_none()
+        );
+
+        // A note whose plaintext attributes do not commit to output.coin must be rejected.
+        let mut mismatched = mk_out(&kp, 15_000_000, FuncId::none(), vec![]);
+        mismatched.coin = CoinAttributes {
+            public_key: kp.public,
+            value: 1,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            blind: Blind::random(&mut rand_core::OsRng),
+        }
+        .to_coin();
+        assert!(
+            select_tx_local_fee_candidate(&[mismatched], &[kp.secret], &[], 5_000_000, Some(0))
+                .is_none()
         );
     }
 }

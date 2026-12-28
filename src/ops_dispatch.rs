@@ -4,12 +4,15 @@ use crate::amount;
 use crate::client::LightwalletClient;
 use crate::config::Config;
 use crate::fee_attach;
+use crate::send::SpentInputs;
 use crate::tx_status;
 use crate::wallet::Wallet;
 use crate::{contract_ops, dao_ops, token};
 use clap::Subcommand;
-use darkfi_money_contract::client::OwnCoin;
+use darkfi_money_contract::client::{MoneyNote, OwnCoin};
+use darkfi_money_contract::model::{Coin, CoinAttributes};
 use darkfi_sdk::crypto::keypair::Address;
+use darkfi_sdk::crypto::note::AeadEncryptedNote;
 use darkfi_sdk::crypto::{FuncId, PublicKey, SecretKey, pasta_prelude::PrimeField};
 use darkfi_sdk::pasta::pallas;
 use darkfi_serial::Decodable;
@@ -130,7 +133,7 @@ pub enum DaoSubcommand {
         name: String,
         proposal_bulla: String,
         /// Run before the voting window ends. Decided from the window when omitted
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         early: Option<bool>,
         #[arg(long, default_value_t = 5_000_000)]
         fee: u64,
@@ -900,9 +903,28 @@ pub(crate) fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<d
     Ok(secrets)
 }
 
+/// Open the note of an output if it describes `coin`. The sender writes the
+/// note and the chain does not compare the two, so it can claim any amount.
+pub(crate) fn decrypt_verified_money_note(
+    coin: &Coin,
+    sealed: &AeadEncryptedNote,
+    secret: &SecretKey,
+) -> Option<MoneyNote> {
+    let note = sealed.decrypt::<MoneyNote>(secret).ok()?;
+    let attrs = CoinAttributes {
+        public_key: PublicKey::from_secret(*secret),
+        value: note.value,
+        token_id: note.token_id,
+        spend_hook: note.spend_hook,
+        user_data: note.user_data,
+        blind: note.coin_blind,
+    };
+    (attrs.to_coin() == *coin).then_some(note)
+}
+
 pub(crate) async fn visible_money_output_notes(
     tx: &darkfi::tx::Transaction,
-) -> Result<Vec<(u32, darkfi_sdk::crypto::note::AeadEncryptedNote)>, Box<dyn Error>> {
+) -> Result<Vec<(u32, Coin, AeadEncryptedNote)>, Box<dyn Error>> {
     use darkfi_money_contract::{
         MoneyFunction,
         model::{MoneyFeeParamsV1, MoneyTokenMintParamsV1, MoneyTransferParamsV1},
@@ -923,7 +945,7 @@ pub(crate) async fn visible_money_output_notes(
                 p.outputs
                     .into_iter()
                     .filter(|o| !o.tx_local)
-                    .map(|o| o.note)
+                    .map(|o| (o.coin, o.note))
                     .collect()
             }
             Ok(MoneyFunction::FeeV1) => {
@@ -934,18 +956,18 @@ pub(crate) async fn visible_money_output_notes(
                     if p.output.tx_local {
                         Vec::new()
                     } else {
-                        vec![p.output.note]
+                        vec![(p.output.coin, p.output.note)]
                     }
                 }
             }
             Ok(MoneyFunction::TokenMintV1) => {
                 let p = deserialize_async::<MoneyTokenMintParamsV1>(&data[1..]).await?;
-                vec![p.enc_note]
+                vec![(p.coin, p.enc_note)]
             }
             _ => Vec::new(),
         };
-        for note in notes {
-            out.push((idx, note));
+        for (coin, note) in notes {
+            out.push((idx, coin, note));
             idx = idx.saturating_add(1);
         }
     }
@@ -968,54 +990,6 @@ impl Broadcast {
             Some(warning) => Err(format!("{warning} TX hash: {}", self.tx_hash).into()),
             None => Ok(()),
         }
-    }
-}
-
-/// History fields for one broadcast transaction.
-struct BroadcastRecord<'a> {
-    tx_hash: &'a str,
-    kind: &'a str,
-    token: &'a str,
-    amount: u64,
-}
-
-/// Reserve the spent inputs and add the history row for a transaction darkfid
-/// accepted, or may have accepted, so neither a rejected clue, a slow mempool
-/// poll nor a lost answer lets a retry double-spend the same coins.
-fn record_accepted(
-    db: &crate::db::WalletDb,
-    record: &BroadcastRecord<'_>,
-    spent_nullifiers: &[&[u8]],
-    reserved_at: u32,
-    clue_check: Result<(), String>,
-) -> Broadcast {
-    for nf in spent_nullifiers.iter().filter(|nf| !nf.is_empty()) {
-        if let Err(e) = db.reserve_note(nf, reserved_at) {
-            eprintln!(
-                "Warning: failed to reserve note {} locally: {}",
-                hex::encode(nf),
-                e
-            );
-        }
-    }
-    if let Err(e) = db.insert_typed(
-        record.tx_hash,
-        0,
-        "outgoing",
-        record.kind,
-        record.amount as i64,
-        record.token,
-        None,
-        None,
-    ) {
-        eprintln!(
-            "Warning: failed to record transaction {} locally: {}",
-            record.tx_hash, e
-        );
-    }
-    Broadcast {
-        tx_hash: record.tx_hash.to_string(),
-        clue_warning: clue_check.err(),
     }
 }
 
@@ -1124,13 +1098,12 @@ async fn broadcast_builder(
         let total_outputs = outputs.len() as u32;
         let own_indexes: Vec<u32> = outputs
             .iter()
-            .filter(|(_idx, note)| {
-                wallet_secrets.iter().any(|s| {
-                    note.decrypt::<darkfi_money_contract::client::MoneyNote>(s)
-                        .is_ok()
-                })
+            .filter(|(_idx, coin, note)| {
+                wallet_secrets
+                    .iter()
+                    .any(|s| decrypt_verified_money_note(coin, note, s).is_some())
             })
-            .map(|(idx, _)| *idx)
+            .map(|(idx, _, _)| *idx)
             .collect();
         let p_idx = (0..total_outputs)
             .find(|idx| !own_indexes.contains(idx))
@@ -1194,40 +1167,21 @@ async fn broadcast_builder(
     // send_transaction so a crash or lost answer cannot double-spend.
     // Stamp at the live tip: a hold from an old sync lapses on the next one.
     let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
-    let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
-    spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
-    let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
-    let prior_nf_holds: Vec<(&[u8], Option<u32>)> = spent
-        .iter()
-        .copied()
-        .filter(|nf| !nf.is_empty())
-        .filter_map(|nf| {
-            w.db.note_hold_state(nf)
-                .ok()
-                .flatten()
-                .map(|prev| (nf, prev))
-        })
-        .collect();
-    let _ = record_accepted(
-        &w.db,
-        &BroadcastRecord {
-            tx_hash: &tx_hash,
-            kind,
-            token,
-            amount,
-        },
-        &spent,
-        w.db.reservation_height(chain_tip),
-        Ok(()),
-    );
-    let undo_pending = |db: &crate::db::WalletDb| {
-        for (nf, prev) in &prior_nf_holds {
-            let _ = db.restore_note_hold(nf, *prev);
-        }
-        if !had_tx {
-            let _ = db.delete_unconfirmed_transaction(&tx_hash);
-        }
+    let reserved_at = w.db.reservation_height(chain_tip);
+    let mut spent = vec![nf];
+    spent.extend_from_slice(extra_spent_nullifiers);
+    spent.retain(|nf| !nf.is_empty());
+    let inputs = SpentInputs {
+        nullifiers: &spent,
+        commitments: &[],
     };
+    let amount_i64 = i64::try_from(amount)
+        .map_err(|_| format!("Transaction amount {amount} exceeds i64::MAX"))?;
+    w.db.with_immediate_tx::<_, Box<dyn Error>>(|| {
+        inputs.reserve(&w.db, reserved_at)?;
+        w.db.insert_typed(&tx_hash, 0, "outgoing", kind, amount_i64, token, None, None)?;
+        Ok(())
+    })?;
 
     let answer = client
         .send_transaction(
@@ -1241,13 +1195,17 @@ async fn broadcast_builder(
     match &answer {
         Ok(resp) => {
             if let Err(rpc_err) = crate::client::check_send_response_error(resp) {
-                undo_pending(&w.db);
-                return Err(format!("SendTransaction error: {rpc_err}").into());
+                inputs.release(&w.db, reserved_at, &tx_hash);
+                return Err(format!(
+                    "SendTransaction error: {}",
+                    crate::sync::redact_sync_error(&rpc_err)
+                )
+                .into());
             }
         }
         Err(e) if !e.may_have_landed() => {
-            undo_pending(&w.db);
-            return Err(e.to_string().into());
+            inputs.release(&w.db, reserved_at, &tx_hash);
+            return Err(crate::sync::redact_sync_error(&e.to_string()).into());
         }
         Err(_) => {}
     }
@@ -1258,21 +1216,14 @@ async fn broadcast_builder(
         tx_hash: tx_hash.clone(),
         clue_warning: clue_check.err(),
     };
-    let resp = answer.map_err(|e| {
+    answer.map_err(|e| {
         eprintln!("TX hex written to {}", last_tx_path.display());
         let reason = crate::sync::redact_sync_error(&e.to_string());
         crate::client::lost_answer_message(&tx_hash, &reason)
     })?;
-    let confirm_hash: [u8; 32] = if resp.tx_hash.len() == 32 {
-        resp.tx_hash
-            .clone()
-            .try_into()
-            .unwrap_or(*tx.hash().inner())
-    } else {
-        *tx.hash().inner()
-    };
+    // Not `resp.tx_hash`: the server could name another transaction there.
     client
-        .confirm_transaction_in_mempool(&confirm_hash)
+        .confirm_transaction_in_mempool(tx.hash().inner())
         .await
         .map_err(|e| {
             eprintln!("TX hex written to {}", last_tx_path.display());
@@ -1465,18 +1416,15 @@ mod tests {
 
         let rejected = draft("rejected-clue");
         let err = broadcast_proposal(&db, &rejected, async {
-            Ok(record_accepted(
-                &db,
-                &BroadcastRecord {
-                    tx_hash: "txhash1",
-                    kind: "dao-propose",
-                    token: "DRK",
-                    amount: 5,
-                },
-                &[],
-                10,
-                crate::client::check_send_clue_accepted(&accepted_without_clue, &[0xAA], &[]),
-            ))
+            Ok(Broadcast {
+                tx_hash: "txhash1".into(),
+                clue_warning: crate::client::check_send_clue_accepted(
+                    &accepted_without_clue,
+                    &[0xAA],
+                    &[],
+                )
+                .err(),
+            })
         })
         .await
         .unwrap_err()
@@ -1486,7 +1434,6 @@ mod tests {
         let row = db.get_dao_proposal("rejected-clue").unwrap().unwrap();
         assert_eq!(row.3.as_deref(), Some([0xB1u8; 32].as_slice()));
         assert_eq!(row.5.as_deref(), Some("txhash1"));
-        assert!(db.get_transaction("txhash1").unwrap().is_some());
 
         // The mempool poll fails after the transaction was sent.
         let unconfirmed = draft("unconfirmed");
@@ -1518,22 +1465,29 @@ mod tests {
         assert!(visible_money_output_notes(&empty).await.unwrap().is_empty());
 
         let kp = Keypair::random(&mut rand_core::OsRng);
+        let coin_blind = Blind::random(&mut rand_core::OsRng);
         let note = MoneyNote {
             value: 42,
             token_id: *DARK_TOKEN_ID,
-            coin_blind: Blind::random(&mut rand_core::OsRng),
+            coin_blind,
             value_blind: Blind::random(&mut rand_core::OsRng),
             token_blind: Blind::random(&mut rand_core::OsRng),
             spend_hook: darkfi_sdk::crypto::FuncId::none(),
             user_data: pallas::Base::ZERO,
             memo: Vec::new(),
         };
+        let coin = darkfi_money_contract::model::CoinAttributes {
+            public_key: kp.public,
+            value: 42,
+            token_id: *DARK_TOKEN_ID,
+            spend_hook: darkfi_sdk::crypto::FuncId::none(),
+            user_data: pallas::Base::ZERO,
+            blind: coin_blind,
+        }
+        .to_coin();
         let enc_note =
             AeadEncryptedNote::encrypt(&note, &kp.public, &mut rand_core::OsRng).unwrap();
-        let params = MoneyTokenMintParamsV1 {
-            coin: Coin::from(pallas::Base::from(7u64)),
-            enc_note,
-        };
+        let params = MoneyTokenMintParamsV1 { coin, enc_note };
         let mut data = vec![MoneyFunction::TokenMintV1 as u8];
         params.encode_async(&mut data).await.unwrap();
         let call = darkfi_sdk::tx::ContractCall {
@@ -1547,7 +1501,10 @@ mod tests {
         let visible = visible_money_output_notes(&tx).await.unwrap();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].0, 0);
-        let decrypted = visible[0].1.decrypt::<MoneyNote>(&kp.secret).unwrap();
+        let decrypted =
+            decrypt_verified_money_note(&visible[0].1, &visible[0].2, &kp.secret).unwrap();
         assert_eq!(decrypted.value, 42);
+        let wrong_coin = Coin::from(pallas::Base::from(7u64));
+        assert!(decrypt_verified_money_note(&wrong_coin, &visible[0].2, &kp.secret).is_none());
     }
 }
