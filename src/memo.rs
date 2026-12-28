@@ -82,37 +82,6 @@ pub fn build_omr_memo(
     Ok(buf)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_encrypt_omr_metadata_roundtrip() {
-        use darkfi_sdk::crypto::{PublicKey, SecretKey};
-
-        let sk = SecretKey::random(&mut rand_core::OsRng);
-        let pk = PublicKey::from_secret(sk);
-
-        let metadata = build_omr_memo(&[0x42; 32], &[0xAB; 32], Some("hello"), None).unwrap();
-        let encrypted = encrypt_omr_metadata(&metadata, &pk).unwrap();
-        let decrypted = decrypt_omr_metadata(&encrypted, &sk).unwrap();
-        assert_eq!(decrypted, metadata);
-    }
-
-    #[test]
-    fn test_decrypt_wrong_key_fails() {
-        use darkfi_sdk::crypto::{PublicKey, SecretKey};
-
-        let sk1 = SecretKey::random(&mut rand_core::OsRng);
-        let pk1 = PublicKey::from_secret(sk1);
-        let sk2 = SecretKey::random(&mut rand_core::OsRng);
-
-        let metadata = build_omr_memo(&[0x01; 32], &[0x02; 32], None, None).unwrap();
-        let encrypted = encrypt_omr_metadata(&metadata, &pk1).unwrap();
-        assert!(decrypt_omr_metadata(&encrypted, &sk2).is_none());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Encrypted OMR metadata — off-chain channel via LWD
 // ---------------------------------------------------------------------------
@@ -163,4 +132,35 @@ pub fn decrypt_omr_metadata(encrypted_bytes: &[u8], secret_key: &SecretKey) -> O
     let enc_note = AeadEncryptedNote::decode(&mut cursor).ok()?;
     let blob: OmrMetadataBlob = enc_note.decrypt(secret_key).ok()?;
     Some(blob.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_encrypt_omr_metadata_roundtrip() {
+        use darkfi_sdk::crypto::{PublicKey, SecretKey};
+
+        let sk = SecretKey::random(&mut rand_core::OsRng);
+        let pk = PublicKey::from_secret(sk);
+
+        let metadata = build_omr_memo(&[0x42; 32], &[0xAB; 32], Some("hello"), None).unwrap();
+        let encrypted = encrypt_omr_metadata(&metadata, &pk).unwrap();
+        let decrypted = decrypt_omr_metadata(&encrypted, &sk).unwrap();
+        assert_eq!(decrypted, metadata);
+    }
+
+    #[test]
+    fn test_decrypt_wrong_key_fails() {
+        use darkfi_sdk::crypto::{PublicKey, SecretKey};
+
+        let sk1 = SecretKey::random(&mut rand_core::OsRng);
+        let pk1 = PublicKey::from_secret(sk1);
+        let sk2 = SecretKey::random(&mut rand_core::OsRng);
+
+        let metadata = build_omr_memo(&[0x01; 32], &[0x02; 32], None, None).unwrap();
+        let encrypted = encrypt_omr_metadata(&metadata, &pk1).unwrap();
+        assert!(decrypt_omr_metadata(&encrypted, &sk2).is_none());
+    }
 }
