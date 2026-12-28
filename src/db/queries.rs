@@ -629,7 +629,11 @@ impl WalletDb {
 
     /// Restore a note's hold state after a definitive pre-broadcast rejection.
     /// Confirmed spends (`spent_height IS NOT NULL`) are left untouched.
-    pub fn restore_note_hold(&self, nullifier: &[u8], prev_height: Option<u32>) -> SqlResult<usize> {
+    pub fn restore_note_hold(
+        &self,
+        nullifier: &[u8],
+        prev_height: Option<u32>,
+    ) -> SqlResult<usize> {
         match prev_height {
             Some(h) => self.conn.execute(
                 "UPDATE notes SET spent = 1, reserved_height = ?2 \

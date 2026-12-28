@@ -76,8 +76,8 @@ impl SyncEngine {
 
         let tip = client.get_chain_tip().await?;
         let tip_height = tip.height;
-        // Before the regression check: a lower tip moves the holds down to it,
-        // and the rewind below then leaves them alone.
+        // Holds keep their height when the tip drops: one answer from a lagging
+        // server must not free the coins of a transaction on its way.
         self.db.note_seen_tip(tip_height)?;
 
         let (last_synced, birthday) = self.db.get_sync_state()?;

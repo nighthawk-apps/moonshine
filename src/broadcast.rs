@@ -184,10 +184,11 @@ impl PreBroadcastSnapshot {
     }
 }
 
-/// [`remember_broadcast`] before calling `send_transaction`, using the last
-/// seen tip (without an extra RPC). Returns a snapshot to undo on a definitive
-/// pre-broadcast rejection.
+/// [`remember_broadcast`] before calling `send_transaction`. Reads the chain tip
+/// first: a hold stamped with the tip of an old sync lapses on the next one.
+/// Returns a snapshot to undo on a definitive pre-broadcast rejection.
 async fn remember_before_broadcast(
+    client: &mut client::LightwalletClient,
     wallet: Option<&wallet::Wallet>,
     tx: Option<&Transaction>,
 ) -> Option<PreBroadcastSnapshot> {
@@ -195,7 +196,8 @@ async fn remember_before_broadcast(
         return None;
     };
     let snapshot = PreBroadcastSnapshot::capture(w, tx);
-    match remember_broadcast(w, tx, None).await {
+    let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
+    match remember_broadcast(w, tx, chain_tip).await {
         Ok(0) => {}
         Ok(held) => println!("Reserved {held} coin(s) of this wallet that the transaction spends."),
         Err(e) => eprintln!("Warning: failed to record the transaction locally: {e}"),
@@ -219,7 +221,7 @@ pub(crate) async fn broadcast_raw_tx(
         .map_or_else(|| "-".to_string(), |tx| tx.hash().to_string());
     // Reserve inputs and record the pending outgoing row *before* sending so
     // a crash, clue warning, or lost response cannot double-spend.
-    let pending = remember_before_broadcast(wallet, tx.as_ref()).await;
+    let pending = remember_before_broadcast(client, wallet, tx.as_ref()).await;
     match client
         .send_transaction(
             raw_tx,
@@ -274,7 +276,10 @@ pub(crate) async fn broadcast_raw_tx(
                         );
                     }
                     Err(e) => {
-                        let reason = format!("not confirmed in lightwalletd mempool: {e}");
+                        let reason = format!(
+                            "not confirmed in lightwalletd mempool: {}",
+                            sync::redact_sync_error(&e.to_string())
+                        );
                         tx_status::emit_failure("broadcast", "broadcast", &tx_hash, &reason);
                         return Err(format!("Broadcast error: {reason}").into());
                     }
@@ -427,7 +432,6 @@ pub(crate) mod tests {
             .unwrap();
         }
         db.reserve_note(&nullifier(1).to_bytes(), 100).unwrap();
-        db.note_seen_tip(TIP).unwrap();
         wallet::Wallet {
             name: "test".into(),
             db,

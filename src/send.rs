@@ -584,7 +584,18 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         // Auto-broadcast via lightwalletd.
         // Reserve input notes and record the pending outgoing row *before*
         // sending so a crash, clue warning, or lost response cannot double-spend.
-        let reserved_at = w.db.reservation_height(None);
+        // Stamp at the live tip: a hold from an old sync lapses on the next one.
+        let mut broadcast_client = crate::client::LightwalletClient::new(
+            &config.server_url,
+            config.tls_pin_sha256.clone(),
+        )
+        .with_tor(config.use_tor);
+        let chain_tip = broadcast_client
+            .get_chain_tip()
+            .await
+            .ok()
+            .map(|t| t.height);
+        let reserved_at = w.db.reservation_height(chain_tip);
         let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
         let (marked, prior_nf_holds, new_commitments) = inputs.reserve_pending(&w.db, reserved_at);
         if marked == 0 {
@@ -622,11 +633,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
 
         tx_status::phase("broadcast");
         println!("\nBroadcasting transaction...");
-        let mut broadcast_client = crate::client::LightwalletClient::new(
-            &config.server_url,
-            config.tls_pin_sha256.clone(),
-        )
-        .with_tor(config.use_tor);
         match broadcast_client
             .send_transaction(
                 tx_data.clone(),
@@ -671,7 +677,8 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
                 {
                     eprintln!("TX hex written to {}", last_tx_path.display());
                     return Err(format!(
-                        "Transaction not confirmed in lightwalletd mempool ({e}). Refusing to mark as Broadcasted."
+                        "Transaction not confirmed in lightwalletd mempool ({}). Refusing to mark as Broadcasted.",
+                        sync::redact_sync_error(&e.to_string())
                     )
                     .into());
                 }
@@ -731,6 +738,9 @@ struct SpentInputs<'a> {
     commitments: &'a [Vec<u8>],
 }
 
+/// Nullifiers of reserved coins, with the hold each had before.
+type PriorHolds = Vec<(Vec<u8>, Option<u32>)>;
+
 impl SpentInputs<'_> {
     /// Keep the coins out of the next send. Returns how many rows changed.
     fn reserve(&self, db: &crate::db::WalletDb, height: u32) -> usize {
@@ -751,7 +761,7 @@ impl SpentInputs<'_> {
         &self,
         db: &crate::db::WalletDb,
         height: u32,
-    ) -> (usize, Vec<(Vec<u8>, Option<u32>)>, Vec<Vec<u8>>) {
+    ) -> (usize, PriorHolds, Vec<Vec<u8>>) {
         let mut prior_nf_holds = Vec::new();
         let mut marked = 0usize;
         for nf in self.nullifiers {

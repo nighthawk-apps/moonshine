@@ -1192,6 +1192,8 @@ async fn broadcast_builder(
 
     // Reserve inputs and record the pending outgoing row *before* calling
     // send_transaction so a crash or lost answer cannot double-spend.
+    // Stamp at the live tip: a hold from an old sync lapses on the next one.
+    let chain_tip = client.get_chain_tip().await.ok().map(|t| t.height);
     let mut spent: Vec<&[u8]> = vec![nf.as_slice()];
     spent.extend(extra_spent_nullifiers.iter().map(Vec::as_slice));
     let had_tx = w.db.get_transaction(&tx_hash).ok().flatten().is_some();
@@ -1199,7 +1201,12 @@ async fn broadcast_builder(
         .iter()
         .copied()
         .filter(|nf| !nf.is_empty())
-        .filter_map(|nf| w.db.note_hold_state(nf).ok().flatten().map(|prev| (nf, prev)))
+        .filter_map(|nf| {
+            w.db.note_hold_state(nf)
+                .ok()
+                .flatten()
+                .map(|prev| (nf, prev))
+        })
         .collect();
     let _ = record_accepted(
         &w.db,
@@ -1210,7 +1217,7 @@ async fn broadcast_builder(
             amount,
         },
         &spent,
-        w.db.reservation_height(None),
+        w.db.reservation_height(chain_tip),
         Ok(()),
     );
     let undo_pending = |db: &crate::db::WalletDb| {
@@ -1270,7 +1277,8 @@ async fn broadcast_builder(
         .map_err(|e| {
             eprintln!("TX hex written to {}", last_tx_path.display());
             format!(
-                "Transaction not confirmed in lightwalletd mempool ({e}). Refusing to mark as Broadcasted."
+                "Transaction not confirmed in lightwalletd mempool ({}). Refusing to mark as Broadcasted.",
+                crate::sync::redact_sync_error(&e.to_string())
             )
         })?;
     println!("Broadcasted (confirmed in lightwalletd mempool; awaiting block confirmation).");

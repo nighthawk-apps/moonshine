@@ -1686,9 +1686,13 @@ fn insert_note_removes_restored_nullifier_from_carried_holds() {
     insert_simple_note(&db, 1, 10);
     assert!(db.get_meta("carried_holds").unwrap().is_none());
     assert_eq!(db.confirmed_balance("DRK").unwrap(), 0);
-    assert_eq!(db.release_stale_reservations(500 + GRACE, GRACE).unwrap(), 0);
     assert_eq!(
-        db.release_stale_reservations(500 + GRACE + 1, GRACE).unwrap(),
+        db.release_stale_reservations(500 + GRACE, GRACE).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.release_stale_reservations(500 + GRACE + 1, GRACE)
+            .unwrap(),
         1
     );
 }
