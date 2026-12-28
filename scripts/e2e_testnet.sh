@@ -154,7 +154,7 @@ echo "  Running moonshine unit tests..."
 cd "$MOONSHINE_DIR"
 MOONSHINE_TEST_OUTPUT=$(cargo test 2>&1) || true
 MOONSHINE_RESULT=$(echo "$MOONSHINE_TEST_OUTPUT" | grep "test result:" | head -1)
-if echo "$MOONSHINE_RESULT" | grep -q "ok"; then
+if grep -q "ok" <<< "$MOONSHINE_RESULT"; then
     MOONSHINE_COUNT=$(echo "$MOONSHINE_RESULT" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+')
     report PASS "moonshine: $MOONSHINE_COUNT tests passed"
 else
@@ -170,7 +170,7 @@ while IFS= read -r line; do
     COUNT=$(echo "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || echo "0")
     LWD_TOTAL=$((LWD_TOTAL + COUNT))
 done <<< "$LWD_RESULTS"
-if echo "$LWD_RESULTS" | grep -q "FAILED"; then
+if grep -q "FAILED" <<< "$LWD_RESULTS"; then
     report FAIL "lightwalletd: tests failed"
 else
     report PASS "lightwalletd: $LWD_TOTAL tests passed"
@@ -186,7 +186,7 @@ if [ "$SKIP_MOBILE_TESTS" = false ]; then
         COUNT=$(echo "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || echo "0")
         FFI_TOTAL=$((FFI_TOTAL + COUNT))
     done <<< "$FFI_RESULTS"
-    if echo "$FFI_RESULTS" | grep -q "FAILED"; then
+    if grep -q "FAILED" <<< "$FFI_RESULTS"; then
         report FAIL "blackhawk mobile-ffi: tests failed"
     else
         report PASS "blackhawk mobile-ffi: $FFI_TOTAL tests passed"
@@ -196,7 +196,7 @@ if [ "$SKIP_MOBILE_TESTS" = false ]; then
         echo "  Verifying unified iOS mobile FFI build script..."
         if bash -n "$IOS_BUILD_SCRIPT" && \
            grep -qE "BLACKHAWK_ROOT|crates/blackhawk" "$IOS_BUILD_SCRIPT" && \
-           ! echo "$FFI_RESULTS" | grep -q "FAILED"; then
+           ! grep -q "FAILED" <<< "$FFI_RESULTS"; then
             report PASS "ios mobile-ffi: unified via shared crate ($FFI_TOTAL tests passed)"
         else
             report FAIL "ios mobile-ffi: unified shared crate or build script check failed"
@@ -340,7 +340,7 @@ if [ -f "$MOONSHINE_BIN" ]; then
     # Create test wallet
     echo "  Creating test wallet..."
     CREATE_OUTPUT=$($MOONSHINE_BIN wallet create e2e_test 2>&1) || true
-    if echo "$CREATE_OUTPUT" | grep -q "created successfully"; then
+    if grep -q "created successfully" <<< "$CREATE_OUTPUT"; then
         report PASS "moonshine wallet create"
     else
         report FAIL "moonshine wallet create: $CREATE_OUTPUT"
@@ -348,7 +348,7 @@ if [ -f "$MOONSHINE_BIN" ]; then
 
     # Show version
     VERSION_OUTPUT=$($MOONSHINE_BIN version 2>&1) || true
-    if echo "$VERSION_OUTPUT" | grep -qE "Moonshine CLI Wallet|DarkFi Light Client"; then
+    if grep -qE "Moonshine CLI Wallet|DarkFi Light Client" <<< "$VERSION_OUTPUT"; then
         report PASS "moonshine version check"
     else
         report SKIP "moonshine version"
@@ -356,7 +356,7 @@ if [ -f "$MOONSHINE_BIN" ]; then
 
     # List wallets
     LIST_OUTPUT=$($MOONSHINE_BIN wallet list 2>&1) || true
-    if echo "$LIST_OUTPUT" | grep -q "e2e_test"; then
+    if grep -q "e2e_test" <<< "$LIST_OUTPUT"; then
         report PASS "moonshine wallet list"
     else
         report FAIL "moonshine wallet list"
@@ -364,14 +364,14 @@ if [ -f "$MOONSHINE_BIN" ]; then
 
     # Address operations
     ADDR_OUTPUT=$($MOONSHINE_BIN -w e2e_test address list 2>&1) || true
-    if echo "$ADDR_OUTPUT" | grep -qi "address\|default"; then
+    if grep -qi "address\|default" <<< "$ADDR_OUTPUT"; then
         report PASS "moonshine address list"
     else
         report FAIL "moonshine address list: $ADDR_OUTPUT"
     fi
 
     NEW_ADDR_OUTPUT=$($MOONSHINE_BIN -w e2e_test address new 2>&1) || true
-    if echo "$NEW_ADDR_OUTPUT" | grep -qi "new address\|generated"; then
+    if grep -qi "new address\|generated" <<< "$NEW_ADDR_OUTPUT"; then
         report PASS "moonshine address new"
     else
         report FAIL "moonshine address new: $NEW_ADDR_OUTPUT"
@@ -383,14 +383,14 @@ if [ -f "$MOONSHINE_BIN" ]; then
 
     # Money token mint authority
     TOKEN_MINT_OUTPUT=$($MOONSHINE_BIN -w e2e_test token generate-mint --alias E2ETOK 2>&1) || true
-    if echo "$TOKEN_MINT_OUTPUT" | grep -qi "Mint authority stored"; then
+    if grep -qi "Mint authority stored" <<< "$TOKEN_MINT_OUTPUT"; then
         report PASS "moonshine token generate-mint"
     else
         report FAIL "moonshine token generate-mint: $TOKEN_MINT_OUTPUT"
     fi
 
     TOKEN_LIST_OUTPUT=$($MOONSHINE_BIN -w e2e_test token list 2>&1) || true
-    if echo "$TOKEN_LIST_OUTPUT" | grep -qi "E2ETOK"; then
+    if grep -qi "E2ETOK" <<< "$TOKEN_LIST_OUTPUT"; then
         report PASS "moonshine token list"
     else
         report FAIL "moonshine token list: $TOKEN_LIST_OUTPUT"
@@ -398,28 +398,28 @@ if [ -f "$MOONSHINE_BIN" ]; then
 
     # DAO operations
     DAO_HOOK_OUTPUT=$($MOONSHINE_BIN -w e2e_test dao spend-hook 2>&1) || true
-    if echo "$DAO_HOOK_OUTPUT" | grep -qi "DAO Exec Spend Hook"; then
+    if grep -qi "DAO Exec Spend Hook" <<< "$DAO_HOOK_OUTPUT"; then
         report PASS "moonshine dao spend-hook"
     else
         report FAIL "moonshine dao spend-hook: $DAO_HOOK_OUTPUT"
     fi
 
     DAO_CREATE_OUTPUT=$($MOONSHINE_BIN -w e2e_test dao create E2EDAO 20 10 10 0.67 E2ETOK 2>&1) || true
-    if echo "$DAO_CREATE_OUTPUT" | grep -qi "Stored DAO 'E2EDAO' in wallet"; then
+    if grep -qi "Stored DAO 'E2EDAO' in wallet" <<< "$DAO_CREATE_OUTPUT"; then
         report PASS "moonshine dao create"
     else
         report FAIL "moonshine dao create: $DAO_CREATE_OUTPUT"
     fi
 
     DAO_VIEW_OUTPUT=$($MOONSHINE_BIN -w e2e_test dao view E2EDAO 2>&1) || true
-    if echo "$DAO_VIEW_OUTPUT" | grep -qi "Treasury Address"; then
+    if grep -qi "Treasury Address" <<< "$DAO_VIEW_OUTPUT"; then
         report PASS "moonshine dao view"
     else
         report FAIL "moonshine dao view: $DAO_VIEW_OUTPUT"
     fi
 
     DAO_BAL_OUTPUT=$($MOONSHINE_BIN -w e2e_test dao balance E2EDAO 2>&1) || true
-    if echo "$DAO_BAL_OUTPUT" | grep -qi "Bulla:"; then
+    if grep -qi "Bulla:" <<< "$DAO_BAL_OUTPUT"; then
         report PASS "moonshine dao balance"
     else
         report FAIL "moonshine dao balance: $DAO_BAL_OUTPUT"
@@ -432,9 +432,9 @@ if [ -f "$MOONSHINE_BIN" ]; then
         $MOONSHINE_BIN -w e2e_test address new >/dev/null 2>&1 || true
         SYNC_OUTPUT=$($MOONSHINE_BIN -w e2e_test -s "$LIGHTWALLETD_HTTP" sync 2>&1) || true
         echo "$SYNC_OUTPUT" | tail -20
-        if echo "$SYNC_OUTPUT" | grep -qiE "Sync complete|Blocks scanned|notes found|Chain tip"; then
+        if grep -qiE "Sync complete|Blocks scanned|notes found|Chain tip" <<< "$SYNC_OUTPUT"; then
             report PASS "moonshine sync (live lightwalletd / trial decrypt)"
-        elif echo "$SYNC_OUTPUT" | grep -qi "error\|failed\|panic"; then
+        elif grep -qi "error\|failed\|panic" <<< "$SYNC_OUTPUT"; then
             report FAIL "moonshine sync: $SYNC_OUTPUT"
         else
             report PASS "moonshine sync (live lightwalletd)"
@@ -473,7 +473,7 @@ COMPAT_PASS=0
 
 cd "$MOONSHINE_DIR"
 MNEM_OUT=$(cargo test mnemonic 2>&1 || true)
-if echo "$MNEM_OUT" | grep -qE 'test result: ok\.'; then
+if grep -qE 'test result: ok\.' <<< "$MNEM_OUT"; then
     COMPAT_PASS=$((COMPAT_PASS + 1))
     report PASS "moonshine mnemonic tests"
 else
@@ -483,7 +483,7 @@ fi
 if [ "$SKIP_MOBILE_TESTS" = false ]; then
     cd "$MOONSHINE_DIR/../blackhawk/crates/blackhawk"
     FFI_MNEM_OUT=$(cargo test mnemonic 2>&1 || true)
-    if echo "$FFI_MNEM_OUT" | grep -qE 'test result: ok\.'; then
+    if grep -qE 'test result: ok\.' <<< "$FFI_MNEM_OUT"; then
         COMPAT_PASS=$((COMPAT_PASS + 1))
         report PASS "mobile-ffi mnemonic tests"
     else
@@ -501,7 +501,7 @@ echo -e "\n${CYAN}▶ Phase 6: OMR Scheme Dispatch Tests${NC}"
 cd "$LIGHTWALLETD_DIR"
 OMR_OUTPUT=$(cargo test --features unifomr unifomr -- --skip measure_hosting_timings 2>&1) || true
 OMR_COUNT=$(echo "$OMR_OUTPUT" | grep "test result:" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' | head -1 || echo "0")
-if echo "$OMR_OUTPUT" | grep -q "test result: ok" && [ "${OMR_COUNT:-0}" -gt 0 ]; then
+if grep -q "test result: ok" <<< "$OMR_OUTPUT" && [ "${OMR_COUNT:-0}" -gt 0 ]; then
     report PASS "UnifOMR tests: $OMR_COUNT tests passed"
 else
     report FAIL "UnifOMR tests failed (passed=${OMR_COUNT:-0})"
@@ -517,7 +517,7 @@ if [ -n "$LIGHTWALLETD_PID" ] && command -v grpcurl >/dev/null 2>&1; then
     INFO_OUT=$(grpcurl -plaintext -import-path "$PROTO_DIR" -proto lightwallet.proto \
         "$LWD_TARGET" darkfi.lightwallet.DarkFiLightWallet/GetLightInfo 2>&1) || true
     echo "$INFO_OUT" | head -30
-    if echo "$INFO_OUT" | grep -qiE '"blockHeight"|block_height|"protoVersion"|proto_version|"chainName"|chain_name'; then
+    if grep -qiE '"blockHeight"|block_height|"protoVersion"|proto_version|"chainName"|chain_name' <<< "$INFO_OUT"; then
         report PASS "GetLightInfo against live lightwalletd"
     else
         report FAIL "GetLightInfo: $INFO_OUT"
