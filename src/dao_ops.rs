@@ -1000,6 +1000,24 @@ fn decode_votes_for_proposal(
     Ok(out)
 }
 
+/// The note of a proposal is not covered by its proof. Its author can put other
+/// terms in it than the ones the members vote on, so compare it with the bulla.
+fn check_proposal(
+    proposal: &DaoProposal,
+    dao_bulla: &DaoBulla,
+    proposal_bulla: &DaoProposalBulla,
+) -> Result<(), Box<dyn Error>> {
+    if proposal.dao_bulla != *dao_bulla {
+        return Err(format!("proposal '{proposal_bulla}' is for another DAO").into());
+    }
+    if proposal.to_bulla() != *proposal_bulla {
+        return Err(
+            format!("the terms of proposal '{proposal_bulla}' do not match its bulla").into(),
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::type_complexity)]
 fn resolve_proposal(
     db: &WalletDb,
@@ -1020,6 +1038,7 @@ fn resolve_proposal(
         db.get_dao_proposal(&b58)?
     {
         let proposal: DaoProposal = deserialize(&prop_bytes)?;
+        check_proposal(&proposal, dao_bulla, proposal_bulla)?;
         let attrs = attrs_bytes
             .as_deref()
             .map(deserialize::<CoinAttributes>)
@@ -1051,6 +1070,7 @@ fn resolve_proposal(
         let proposal = note
             .decrypt::<DaoProposal>(&proposals_sk)
             .map_err(|_| "failed to decrypt proposal with proposals_secret_key")?;
+        check_proposal(&proposal, dao_bulla, proposal_bulla)?;
         let prop_bytes = darkfi_serial::serialize(&proposal);
         let tx_hex = hex::encode(&tx);
         db.upsert_dao_proposal(
@@ -1353,6 +1373,52 @@ mod tests {
 
         let bad_ratio = public_only.replace("approval_ratio = 0.5", "approval_ratio = 2.0");
         assert!(parse_dao_params(&bad_ratio, &db).is_err());
+    }
+
+    /// The author of a proposal can seal other terms for the members than the
+    /// ones in the bulla they vote on.
+    #[test]
+    fn a_proposal_whose_note_does_not_match_its_bulla_is_refused() {
+        let db = WalletDb::in_memory().unwrap();
+        let toml = create_dao(&db, "NoteDAO", 10, 20, 30, 0.5, "DRK").unwrap();
+        let parsed = parse_dao_with_roles(&toml, &db).unwrap();
+        let dao_bulla = parsed.dao.to_bulla();
+        let proposal = |duration_blockwindows, dao_bulla| DaoProposal {
+            auth_calls: vec![],
+            creation_blockwindow: 1,
+            duration_blockwindows,
+            user_data: pallas::Base::ZERO,
+            dao_bulla,
+            blind: Blind::random(&mut OsRng),
+        };
+        let mut tx = 0u8;
+        let mut resolve = |voted: &DaoProposal, sealed: &DaoProposal| {
+            let bulla = voted.to_bulla();
+            let note =
+                AeadEncryptedNote::encrypt(sealed, &parsed.dao.proposals_public_key, &mut OsRng)
+                    .unwrap();
+            let payload = darkfi_serial::serialize(&(pallas::Base::ZERO, note));
+            tx += 1;
+            db.insert_dao_call(
+                10,
+                &[tx; 32],
+                DAO_KIND_PROPOSE,
+                &bulla.inner().to_repr(),
+                &payload,
+            )
+            .unwrap();
+            resolve_proposal(&db, &parsed, &dao_bulla, &bulla).map_err(|e| e.to_string())
+        };
+
+        let honest = proposal(5, dao_bulla);
+        assert!(resolve(&honest, &honest).is_ok());
+
+        let err = resolve(&proposal(5, dao_bulla), &proposal(6, dao_bulla)).unwrap_err();
+        assert!(err.contains("do not match"), "{err}");
+
+        let other = proposal(5, DaoBulla::from_bytes([1u8; 32]).unwrap());
+        let err = resolve(&other, &other).unwrap_err();
+        assert!(err.contains("another DAO"), "{err}");
     }
 
     #[test]
