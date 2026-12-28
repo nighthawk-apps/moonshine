@@ -84,44 +84,35 @@ impl Config {
     }
 
     /// Load the configuration file, creating a default one if it doesn't exist.
-    /// An unreadable or unparsable file falls back to defaults for this run
-    /// only; [`Self::load_for_update`] refuses it so the file is not overwritten.
-    pub fn load() -> Self {
-        let path = Self::config_path();
-        if !path.exists() {
+    ///
+    /// Fails when the file exists but cannot be read or parsed. The defaults would
+    /// send the wallet's requests to another server than the one the user chose.
+    pub fn load() -> Result<Self, Box<dyn Error>> {
+        if !Self::config_path().exists() {
             let default_config = Self::default();
             if let Err(e) = default_config.save() {
                 eprintln!("Warning: Failed to save default config: {}", e);
             }
-            return default_config;
+            return Ok(default_config);
         }
-        match Self::read_existing(&path) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("Warning: {e}. Using defaults.");
-                Self::default()
-            }
-        }
+        Self::load_for_update()
     }
 
     /// The saved configuration, for a command that changes and saves it.
     ///
     /// Reads the file itself rather than taking the run's merged settings, so a
     /// one-off `--server` override is not written back. Fails when the file
-    /// exists but cannot be read or parsed: saving defaults over it would
-    /// silently replace the user's server and TLS pin.
+    /// exists but cannot be read or parsed.
     pub fn load_for_update() -> Result<Self, Box<dyn Error>> {
-        let path = Self::config_path();
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self, Box<dyn Error>> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        Self::read_existing(&path).map_err(|e| {
-            format!(
-                "{e}. Fix or remove {} before changing settings.",
-                path.display()
-            )
-            .into()
-        })
+        Self::read_existing(path)
+            .map_err(|e| format!("{e}. Fix or remove {}.", path.display()).into())
     }
 
     /// Parse an existing config file.
@@ -162,6 +153,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The defaults name the public server, which a user of another one must not reach.
+    #[test]
+    fn a_damaged_config_is_an_error_and_not_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("moonshine-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(
+            Config::load_from(&path).unwrap().server_url,
+            DEFAULT_TESTNET_LWD
+        );
+        fs::write(&path, "server_url = \"https://own.example").unwrap();
+        let error = Config::load_from(&path).unwrap_err().to_string();
+        assert!(error.contains("config.toml"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn default_config_routes_remote_traffic_through_tor() {

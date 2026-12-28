@@ -175,10 +175,6 @@ enum WalletSubcommand {
     },
     Import {
         name: String,
-        /// Optional 21-22 mnemonic words on the CLI.
-        /// Prefer `--stdin` or interactive TTY paste to avoid shell history / `ps`.
-        #[arg(num_args = 0..=22, value_name = "WORD")]
-        words: Vec<String>,
         /// Read mnemonic words from stdin (safe for scripts without exposing words in argv).
         #[arg(long)]
         stdin: bool,
@@ -283,7 +279,7 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = Cli::parse();
     wallet::Wallet::validate_wallet_name(&args.wallet_name)?;
-    let mut config = config::Config::load();
+    let mut config = config::Config::load()?;
     if let Some(ref s) = args.server {
         config.server_url = s.clone();
     }
@@ -330,7 +326,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
             WalletSubcommand::Import {
                 name,
-                words: arg_words,
                 stdin,
                 birthday,
             } => {
@@ -344,13 +339,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             .split_whitespace()
                             .map(|s| s.to_string())
                             .collect::<Vec<_>>()
-                    } else if !arg_words.is_empty() {
-                        arg_words
                     } else {
                         // Interactive paste: require a TTY unless `--stdin` is explicitly passed.
                         if !std::io::stdin().is_terminal() {
                             return Err("Refusing non-interactive mnemonic import from stdin without `--stdin`. \
-                             Pass `--stdin`, pass words as arguments, or run in a TTY."
+                             Pass `--stdin` or run in a TTY."
                                 .into());
                         }
                         println!(
@@ -562,7 +555,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     );
                     println!("{}", "-".repeat(90));
                     for tx in &txs {
-                        let drk_amount = crate::amount::format_drk_atomic(tx.value_raw as u64);
+                        let amount = display_amount(tx.value_raw, &tx.token_id);
                         let hash_short = if tx.hash.len() > 12 {
                             &tx.hash[..12]
                         } else {
@@ -574,7 +567,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             tx.block_height,
                             tx_status::stored_state(tx.block_height),
                             kind,
-                            drk_amount,
+                            amount,
                             tx.token_id,
                             tx.timestamp,
                             hash_short
@@ -1419,6 +1412,15 @@ fn confirm_wallet_delete(name: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// DRK as a decimal. Other tokens in atomic units, like `moonshine balance`.
+fn display_amount(value_raw: i64, token_id: &str) -> String {
+    if crate::db::WalletDb::is_drk_token(token_id) {
+        crate::amount::format_drk_atomic(value_raw as u64)
+    } else {
+        format!("{value_raw} atomic")
+    }
+}
+
 fn display_kind<'a>(kind: &'a str, direction: &'a str) -> &'a str {
     match kind {
         "" | "transfer" => {
@@ -1850,6 +1852,19 @@ mod broadcast_clue_plan_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_amount_in_the_history_is_not_shown_as_drk() {
+        let drk = crate::db::WalletDb::dark_token_id_hex();
+        assert_eq!(display_amount(150_000_000, &drk), "1.5");
+        assert_eq!(display_amount(150_000_000, "another"), "150000000 atomic");
+    }
+
+    #[test]
+    fn a_mnemonic_is_not_taken_from_the_command_line() {
+        assert!(Cli::try_parse_from(["moonshine", "wallet", "import", "w", "--stdin"]).is_ok());
+        assert!(Cli::try_parse_from(["moonshine", "wallet", "import", "w", "word"]).is_err());
+    }
 
     /// Splits a documented shell line into arguments. Handles quotes, comments
     /// and `$( … )`, which is all the docs use.

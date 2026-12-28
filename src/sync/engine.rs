@@ -302,6 +302,7 @@ impl SyncEngine {
             );
         }
 
+        let mut scanned = None;
         if use_full_window_trial {
             tracing::info!(
                 "Trial-decrypting compact blocks [{scan_start}, {scan_end}] \
@@ -317,6 +318,7 @@ impl SyncEngine {
                 .collect();
             collect_anchors(&in_window, &mut window_anchors);
             notes_found += self.trial_decrypt_blocks(&in_window)?;
+            scanned = Some(ScannedOutputs::new(scan_start..=scan_end, &in_window));
             self.store_contract_records(&mut client, padded_start, padded_end)
                 .await?;
         } else {
@@ -388,6 +390,7 @@ impl SyncEngine {
         }
         let mut probe = ClientRebuildProbe {
             client: &mut client,
+            scanned,
         };
         self.ensure_genesis_merkle(&mut probe, scan_start, tip_height)
             .await?;
@@ -1822,6 +1825,7 @@ impl SyncEngine {
         };
         let mut probe = ClientRebuildProbe {
             client: &mut client,
+            scanned: None,
         };
         while start <= tip {
             let end = start.saturating_add(MAX_BLOCKS_PER_REQUEST - 1).min(tip);
@@ -1858,6 +1862,7 @@ impl SyncEngine {
         let (extra_appended, verified_tip) = {
             let mut probe = ClientRebuildProbe {
                 client: &mut client,
+                scanned: None,
             };
             let mut state = CommitmentApplyState {
                 tree: &mut tree,
@@ -1881,6 +1886,7 @@ impl SyncEngine {
             );
             let mut probe = ClientRebuildProbe {
                 client: &mut client,
+                scanned: None,
             };
             self.apply_note_commitments(&mut probe, verified_tip + 1, now, &now_tip)
                 .await?;
@@ -1952,13 +1958,8 @@ impl SyncEngine {
         window_start: u32,
         window_end: u32,
     ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        use futures::StreamExt;
-        let mut stream = client.get_block_range(window_start, window_end).await?;
-        let mut blocks = Vec::new();
-        while let Some(block) = stream.next().await {
-            blocks.push(block?);
-        }
-        Ok(blocks)
+        let stream = client.get_block_range(window_start, window_end).await?;
+        collect_bounded(stream, "GetBlockRange").await
     }
 
     /// UnifOMR Round 2: fetch the matched messages with fixed-shape PIR.
@@ -2011,14 +2012,10 @@ impl SyncEngine {
         end: u32,
         func_code: u32,
     ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        use futures::StreamExt;
-        let mut stream = client
+        let stream = client
             .get_compact_outputs_by_func(start, end, func_code)
             .await?;
-        let mut bodies = Vec::new();
-        while let Some(body) = stream.next().await {
-            bodies.push(body?);
-        }
+        let bodies = collect_bounded(stream, "GetCompactOutputsByFunc").await?;
         Ok(compact_blocks_from_output_bodies(bodies)?
             .into_iter()
             .filter(|block| {
@@ -2414,11 +2411,8 @@ impl SyncEngine {
         tip: u32,
     ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
         let (pad_start, pad_end) = require_padded_range(window_start, window_end, tip)?;
-        let mut stream = client.get_compact_output_bodies(pad_start, pad_end).await?;
-        let mut bodies = Vec::new();
-        while let Some(body) = stream.next().await {
-            bodies.push(body?);
-        }
+        let stream = client.get_compact_output_bodies(pad_start, pad_end).await?;
+        let bodies = collect_bounded(stream, "GetCompactOutputBodies").await?;
         compact_blocks_from_output_bodies(bodies).map_err(Into::into)
     }
 
@@ -2686,6 +2680,8 @@ pub(super) trait RebuildProbe {
 
 struct ClientRebuildProbe<'a> {
     client: &'a mut LightwalletClient,
+    /// The outputs this sync tried to decrypt, when it downloaded all of them.
+    scanned: Option<ScannedOutputs>,
 }
 
 impl RebuildProbe for ClientRebuildProbe<'_> {
@@ -2705,12 +2701,12 @@ impl RebuildProbe for ClientRebuildProbe<'_> {
         pad_start: u32,
         pad_end: u32,
     ) -> Result<Vec<crate::client::proto::NoteCommitmentUpdate>, Box<dyn std::error::Error>> {
-        let mut stream = self.client.get_note_commitments(pad_start, pad_end).await?;
-        let mut out = Vec::new();
-        while let Some(nc) = stream.next().await {
-            out.push(nc?);
+        let stream = self.client.get_note_commitments(pad_start, pad_end).await?;
+        let updates = collect_bounded(stream, "GetNoteCommitments").await?;
+        if let Some(scanned) = &self.scanned {
+            scanned.require_all(&updates)?;
         }
-        Ok(out)
+        Ok(updates)
     }
 }
 

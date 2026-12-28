@@ -1727,6 +1727,42 @@ async fn note_commitments_are_checked_at_the_tip() {
     assert_eq!(engine.db.leaf_position_for_test("tx2060"), Some(6));
 }
 
+/// The server answers the outputs and the commitments separately.
+#[test]
+fn an_output_the_server_left_out_stops_the_sync() {
+    use crate::client::proto::{CompactOutputBody, NoteCommitmentUpdate};
+
+    let body = |height: u32, coin: u8| CompactOutputBody {
+        height,
+        hash: vec![height as u8; 32],
+        tx_hash: vec![0xA1; 32],
+        coin: vec![coin; 32],
+        ..Default::default()
+    };
+    let update = |height: u32, coins: &[u8]| NoteCommitmentUpdate {
+        height,
+        coins: coins.iter().map(|c| vec![*c; 32]).collect(),
+    };
+    let blocks = compact_blocks_from_output_bodies(vec![body(10, 1), body(10, 2)]).unwrap();
+    let scanned = ScannedOutputs::new(10..=12, &blocks);
+    // Height 9 is padding and 11 has no output.
+    let complete = [update(9, &[7]), update(10, &[1, 2]), update(11, &[])];
+    scanned.require_all(&complete).unwrap();
+    let error = scanned.require_all(&[update(12, &[3])]).unwrap_err();
+    assert!(error.contains("height 12"), "{error}");
+}
+
+#[tokio::test]
+async fn an_endless_stream_is_cut_off() {
+    use crate::client::proto::NoteCommitmentUpdate;
+
+    let empty = || Ok(NoteCommitmentUpdate::default());
+    let three = futures::stream::iter([empty(), empty(), empty()]);
+    assert_eq!(collect_up_to(three, "Test", 1000).await.unwrap().len(), 3);
+    let endless = futures::stream::repeat_with(empty);
+    assert!(collect_up_to(endless, "Test", 1000).await.is_err());
+}
+
 #[test]
 fn compact_blocks_from_output_bodies_validates_hashes_conflicts_and_duplicates() {
     use crate::client::proto::CompactOutputBody;

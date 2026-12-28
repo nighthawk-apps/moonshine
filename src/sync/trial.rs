@@ -1,5 +1,76 @@
 use super::*;
 
+/// The coins of every output that was tried in a window.
+pub(super) struct ScannedOutputs {
+    heights: std::ops::RangeInclusive<u32>,
+    coins: std::collections::HashSet<Vec<u8>>,
+}
+
+impl ScannedOutputs {
+    pub(super) fn new(
+        heights: std::ops::RangeInclusive<u32>,
+        blocks: &[crate::client::proto::CompactBlock],
+    ) -> Self {
+        let coins = blocks
+            .iter()
+            .flat_map(|block| &block.txs)
+            .flat_map(|tx| tx.outputs.iter().map(|output| output.coin.clone()))
+            .collect();
+        Self { heights, coins }
+    }
+
+    /// The outputs and the commitments come in two answers, and only the commitments
+    /// are checked against the chain's root. An output missing from the first could be
+    /// a payment that the wallet would never look for again.
+    pub(super) fn require_all(
+        &self,
+        updates: &[crate::client::proto::NoteCommitmentUpdate],
+    ) -> Result<(), String> {
+        for update in updates.iter().filter(|u| self.heights.contains(&u.height)) {
+            if let Some(coin) = update.coins.iter().find(|c| !self.coins.contains(*c)) {
+                return Err(format!(
+                    "GetCompactOutputBodies left out output {} at height {}; sync height not moved",
+                    hex::encode(coin),
+                    update.height
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Most memory for the messages of one stream.
+const MAX_STREAM_BYTES: usize = 256 * 1024 * 1024;
+/// Counted for each message on top of its fields, so that empty ones cannot go on forever.
+const STREAM_MESSAGE_OVERHEAD: usize = 64;
+
+/// Collect a server stream, or fail when it is larger than a window can be.
+pub(super) async fn collect_bounded<T: prost::Message>(
+    stream: impl futures::Stream<Item = Result<T, tonic::Status>> + Unpin,
+    rpc: &str,
+) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+    collect_up_to(stream, rpc, MAX_STREAM_BYTES).await
+}
+
+pub(super) async fn collect_up_to<T: prost::Message>(
+    mut stream: impl futures::Stream<Item = Result<T, tonic::Status>> + Unpin,
+    rpc: &str,
+    max_bytes: usize,
+) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+    use futures::StreamExt;
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(message) = stream.next().await {
+        let message = message?;
+        bytes += message.encoded_len() + STREAM_MESSAGE_OVERHEAD;
+        if bytes > max_bytes {
+            return Err(format!("{rpc} sent more than {max_bytes} bytes").into());
+        }
+        out.push(message);
+    }
+    Ok(out)
+}
+
 pub(super) fn compact_blocks_from_output_bodies(
     bodies: Vec<crate::client::proto::CompactOutputBody>,
 ) -> Result<Vec<crate::client::proto::CompactBlock>, String> {
