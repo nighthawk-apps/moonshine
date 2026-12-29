@@ -592,9 +592,10 @@ fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
     assert_eq!(found.unwrap(), None);
     assert_eq!(requested, vec![floor]);
 
-    // H4: No stored snapshot anchor <= cursor: never trust/persist an unanchored floor.
+    // H4: No stored snapshot anchor <= cursor: fail closed rather than skipping reorg detection.
     let (found, requested) = drive(cursor, stored, &[(cursor, stored)], &[]);
-    assert_eq!(found.unwrap(), None);
+    let err = found.unwrap_err();
+    assert!(err.contains("no stored snapshot anchor"), "{err}");
     assert!(requested.is_empty());
 
     // Non-snapshot cursor whose only snapshot anchor moved: rewind to 0.
@@ -741,6 +742,235 @@ fn strict_reorg_step_fails_closed_when_all_anchors_not_served() {
     )
     .unwrap();
     assert_eq!(res, Some(0));
+}
+
+#[tokio::test]
+async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without_snapshot() {
+    use super::engine::{ReorgProbe, ServedBlockHash, WindowEndAnchorParams, strict_reorg_step};
+    use crate::client::proto::{ChainTip, CompactBlock};
+
+    struct MockProbe {
+        tree_states: std::collections::HashMap<u32, ServedBlockHash>,
+        tree_state_calls: Vec<u32>,
+    }
+
+    impl ReorgProbe for MockProbe {
+        async fn output_bodies_window(
+            &mut self,
+            _start: u32,
+            _end: u32,
+            _tip: u32,
+        ) -> Result<Vec<CompactBlock>, Box<dyn std::error::Error>> {
+            panic!("strict_omr must never call GetCompactOutputBodies");
+        }
+        async fn tree_state_hash(
+            &mut self,
+            height: u32,
+        ) -> Result<ServedBlockHash, Box<dyn std::error::Error>> {
+            self.tree_state_calls.push(height);
+            Ok(*self
+                .tree_states
+                .get(&height)
+                .unwrap_or(&ServedBlockHash::NotServed))
+        }
+        async fn block_range_window(
+            &mut self,
+            _start: u32,
+            _end: u32,
+        ) -> Result<Vec<CompactBlock>, Box<dyn std::error::Error>> {
+            panic!("strict_omr must never call GetBlockRange");
+        }
+    }
+
+    let stored = [0x11u8; 32];
+    let h4096 = [0x33u8; 32];
+    let fork = [0x22u8; 32];
+    let tip = ChainTip {
+        height: 5050,
+        hash: vec![0x55; 32],
+        prev_hash: vec![0x54; 32],
+        ..Default::default()
+    };
+
+    // Subcase 1: strict_reorg_step with no stored snapshot anchor <= cursor must fail closed.
+    let err = strict_reorg_step(5000, stored, &[(5000, stored)], &[]).unwrap_err();
+    assert!(
+        err.contains("no stored snapshot anchor"),
+        "expected fail-closed error, got: {err}"
+    );
+
+    // Subcase 2: detect_hash_reorg_ancestor_with falls back to highest stored anchor <= cursor.
+    let db = WalletDb::in_memory().unwrap();
+    db.record_synced_block_hash(4096, &h4096).unwrap();
+    let engine = SyncEngine::new(
+        db,
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+
+    let mut fork_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(4096, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let res = engine
+        .detect_hash_reorg_ancestor_with(&mut fork_probe, 5000, &tip)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork_probe.tree_state_calls, vec![4096]);
+
+    let mut match_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(4096, ServedBlockHash::Hash(h4096))]),
+        tree_state_calls: vec![],
+    };
+    let res = engine
+        .detect_hash_reorg_ancestor_with(&mut match_probe, 5000, &tip)
+        .await
+        .unwrap();
+    assert_eq!(res, None);
+    assert_eq!(match_probe.tree_state_calls, vec![4096]);
+
+    // Subcase 3: zero stored anchors <= cursor in strict mode must fail closed.
+    let empty_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let mut empty_probe = MockProbe {
+        tree_states: std::collections::HashMap::new(),
+        tree_state_calls: vec![],
+    };
+    let err = empty_engine
+        .detect_hash_reorg_ancestor_with(&mut empty_probe, 5000, &tip)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no stored block anchor"),
+        "expected fail-closed error, got: {err}"
+    );
+
+    // Subcase 4a: Sub-interval strict window records genesis snapshot 0 and window end.
+    let sub_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let h0 = [0x01u8; 32];
+    let h500 = [0x05u8; 32];
+    let tip500 = ChainTip {
+        height: 500,
+        hash: h500.to_vec(),
+        prev_hash: [0x04u8; 32].to_vec(),
+        ..Default::default()
+    };
+    let mut snap0_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(0, ServedBlockHash::Hash(h0))]),
+        tree_state_calls: vec![],
+    };
+    sub_engine
+        .record_window_end_anchors_with(
+            &mut snap0_probe,
+            WindowEndAnchorParams {
+                last_synced: 0,
+                scan_end: 500,
+                padded_end: 500,
+                tip: &tip500,
+                window_anchors: &[],
+                detection: None,
+            },
+        )
+        .await;
+    assert_eq!(snap0_probe.tree_state_calls, vec![0]);
+    let mut fork0_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(0, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let tip505 = ChainTip {
+        height: 505,
+        hash: vec![0x55; 32],
+        prev_hash: vec![0x54; 32],
+        ..Default::default()
+    };
+    let res = sub_engine
+        .detect_hash_reorg_ancestor_with(&mut fork0_probe, 500, &tip505)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork0_probe.tree_state_calls, vec![0]);
+
+    // Subcase 4b: Non-tip strict window with 0 matches records detection.window_end_hash
+    // and the window's snapshot boundary so the next cycle checks that snapshot.
+    let nontip_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let h3072 = [0x37u8; 32];
+    let h4095 = [0x45u8; 32];
+    let tip8000 = ChainTip {
+        height: 8000,
+        hash: vec![0x88; 32],
+        prev_hash: vec![0x87; 32],
+        ..Default::default()
+    };
+    let det = OmrDetection {
+        heights: vec![],
+        slots: vec![],
+        message_count: 0,
+        covered_end: None,
+        slot_heights: vec![],
+        window_end_hash: Some(h4095),
+    };
+    let mut snap3072_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(3072, ServedBlockHash::Hash(h3072))]),
+        tree_state_calls: vec![],
+    };
+    nontip_engine
+        .record_window_end_anchors_with(
+            &mut snap3072_probe,
+            WindowEndAnchorParams {
+                last_synced: 0,
+                scan_end: 4095,
+                padded_end: 4095,
+                tip: &tip8000,
+                window_anchors: &[],
+                detection: Some(&det),
+            },
+        )
+        .await;
+    let saved_anchors = nontip_engine.db.get_synced_block_anchors().unwrap();
+    assert!(saved_anchors.contains(&(3072, h3072)), "{saved_anchors:?}");
+    assert!(saved_anchors.contains(&(4095, h4095)), "{saved_anchors:?}");
+    let mut fork3072_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(3072, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let res = nontip_engine
+        .detect_hash_reorg_ancestor_with(&mut fork3072_probe, 4095, &tip8000)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork3072_probe.tree_state_calls, vec![3072]);
 }
 
 #[test]
