@@ -395,11 +395,10 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
              rebuilding from genesis so the spend root is on-chain..."
         );
         let w_rebuild = wallet::Wallet::open(wallet_name)?;
-        let secret_keys = w_rebuild.db.get_all_trial_decrypt_secrets()?;
         let engine = sync::SyncEngine::new(
             w_rebuild.db,
             &config.server_url,
-            secret_keys,
+            Vec::new(),
             config.tls_pin_sha256.clone(),
             network_byte,
             false,

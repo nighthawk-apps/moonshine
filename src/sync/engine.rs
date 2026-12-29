@@ -1577,6 +1577,12 @@ impl SyncEngine {
         &self,
         client: &mut LightwalletClient,
     ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+        if self.strict_omr {
+            return Err(
+                "strict UnifOMR refuses GetBlockRange commitment restore around unspent notes"
+                    .into(),
+            );
+        }
         let locs = self.db.list_unspent_note_locs()?;
         let n = locs.len() as u32;
         if locs.is_empty() {
@@ -1752,8 +1758,28 @@ impl SyncEngine {
     /// proofs use a root that does not match the chain (`-32110` simulate fail).
     /// This walks `GetNoteCommitments` in height order, matching LWD's tip tree
     /// (dummy ZERO leaf, then every coin).
+    ///
+    /// Automatic rebuilds skip `restore_commitments_from_compact` so they never
+    /// issue `GetBlockRange` around unspent notes.
     pub async fn rebuild_money_tree_from_genesis(
         &self,
+    ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
+        self.rebuild_money_tree_from_genesis_inner(false).await
+    }
+
+    /// Explicit user-requested rebuild (`--rebuild-merkle`). In non-strict mode
+    /// it also refreshes legacy unspent note commitments from compact blocks; in
+    /// `strict_omr` mode it skips `GetBlockRange` just like automatic rebuilds.
+    pub async fn rebuild_money_tree_from_genesis_and_restore(
+        &self,
+    ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
+        self.rebuild_money_tree_from_genesis_inner(!self.strict_omr)
+            .await
+    }
+
+    async fn rebuild_money_tree_from_genesis_inner(
+        &self,
+        restore_from_compact: bool,
     ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
         let mut client = LightwalletClient::new(&self.server_url, self.tls_pin_sha256.clone())
             .with_tor(self.use_tor);
@@ -1766,15 +1792,17 @@ impl SyncEngine {
         }
 
         let tip = client.get_chain_tip().await?.height;
-        match self.restore_commitments_from_compact(&mut client).await {
-            Ok((n, u)) => {
-                eprintln!("  restored on-chain coin commitments: {u}/{n} unspent notes");
-            }
-            Err(e) => {
-                eprintln!(
-                    "  warning: could not restore commitments from compact blocks: {}",
-                    redact_sync_error(&e.to_string())
-                );
+        if restore_from_compact && !self.strict_omr {
+            match self.restore_commitments_from_compact(&mut client).await {
+                Ok((n, u)) => {
+                    eprintln!("  restored on-chain coin commitments: {u}/{n} unspent notes");
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  warning: could not restore commitments from compact blocks: {}",
+                        redact_sync_error(&e.to_string())
+                    );
+                }
             }
         }
         let owned_list = self
