@@ -179,7 +179,7 @@ pub(super) fn compact_blocks_from_output_bodies(
 ///
 /// Sleeps for a base duration ± small jitter using thread_rng.
 pub async fn jittered_sleep(base_secs: u64) {
-    use rand::Rng;
+    use rand::RngExt;
     let jitter = rand::rng().random_range(0..=(base_secs / 4).max(1));
     let total = base_secs + jitter;
     tokio::time::sleep(Duration::from_secs(total)).await;

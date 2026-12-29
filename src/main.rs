@@ -1598,6 +1598,7 @@ fn plan_broadcast_omr_clues(
 /// 150–600 ms, so lightwalletd cannot group sub-addresses by a fixed gap
 /// or by back-to-back bursts. The address list is shuffled separately.
 fn clue_registration_gap_ms(rng: &mut impl rand::Rng) -> u64 {
+    use rand::RngExt;
     rng.random_range(150..=600)
 }
 

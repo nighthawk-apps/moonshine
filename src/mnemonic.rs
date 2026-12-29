@@ -291,7 +291,7 @@ impl DarkfiMnemonic {
             // Generate random bytes and convert to BigUint
             let adj_bytes = (adj_num_bits as usize).div_ceil(8);
             let mut buf = vec![0u8; adj_bytes];
-            use rand::RngCore;
+            use rand::Rng;
             rng_instance.fill_bytes(&mut buf);
             entropy = BigUint::from_bytes_be(&buf) % &max_entropy;
         }
@@ -305,7 +305,7 @@ impl DarkfiMnemonic {
                 // Re-sample if nonce addition wrapped past 22 words.
                 let adj_bytes = (adj_num_bits as usize).div_ceil(8);
                 let mut buf = vec![0u8; adj_bytes];
-                use rand::RngCore;
+                use rand::Rng;
                 loop {
                     rng_instance.fill_bytes(&mut buf);
                     entropy = BigUint::from_bytes_be(&buf) % &max_entropy;
@@ -337,7 +337,7 @@ impl DarkfiMnemonic {
 }
 
 fn hmac_oneshot(key: &[u8], msg: &[u8]) -> Vec<u8> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC can take key of any size");
     mac.update(msg);
     mac.finalize().into_bytes().to_vec()

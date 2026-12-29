@@ -352,6 +352,17 @@ pub fn test_passphrase() -> &'static str {
 mod tests {
     use super::*;
 
+    /// The passphrase key of existing wallets. Expected value from `openssl kdf`
+    /// (ARGON2ID, 64 MiB, 3 passes, 1 lane).
+    #[test]
+    fn passphrase_key_matches_another_implementation() {
+        let salt: [u8; PASS_SALT_LEN] = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            hex::encode(*meta_key_from_passphrase("correct horse", &salt)),
+            "e3c889ca40ed01e6b6771fc8a5bf16e35ad60b41c9bd5d7e6d63adf51e50b0fd"
+        );
+    }
+
     #[test]
     fn wrap_v2_roundtrip() {
         let key = test_wrap_key();
