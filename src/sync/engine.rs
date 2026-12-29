@@ -2728,7 +2728,7 @@ fn tree_state_root(
 }
 
 /// Verify a locally rebuilt Merkle tree against `GetTreeState(expected_height)`.
-fn verify_rebuilt_tree_state(
+pub(super) fn verify_rebuilt_tree_state(
     tree: &MerkleTree,
     expected_height: u32,
     st: &crate::client::proto::TreeState,
