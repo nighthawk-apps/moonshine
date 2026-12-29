@@ -2119,3 +2119,229 @@ fn batch_open_blocks_rejects_non_32_byte_coin() {
     let hits = trial::batch_open_blocks(&[sk.into()], &[block]);
     assert!(hits.is_empty(), "non-32-byte coin must never be accepted");
 }
+
+#[tokio::test]
+async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes() {
+    use darkfi_lightwalletd::cache::Cache;
+    use darkfi_lightwalletd::compact_block::{CompactBlock, CompactOutput, CompactTx};
+    use darkfi_lightwalletd::proto::dark_fi_light_wallet_server::DarkFiLightWalletServer;
+    use darkfi_lightwalletd::rpc_client::DarkfidRpcClient;
+    use darkfi_lightwalletd::server::LightWalletService;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct RecordPathLayer {
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
+    struct RecordPathService<S> {
+        inner: S,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S> tower::Layer<S> for RecordPathLayer {
+        type Service = RecordPathService<S>;
+        fn layer(&self, inner: S) -> Self::Service {
+            RecordPathService {
+                inner,
+                paths: Arc::clone(&self.paths),
+            }
+        }
+    }
+
+    impl<S, B> tower::Service<tonic::codegen::http::Request<B>> for RecordPathService<S>
+    where
+        S: tower::Service<tonic::codegen::http::Request<B>>,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = S::Future;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
+            self.paths.lock().unwrap().push(req.uri().path().to_string());
+            self.inner.call(req)
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let note_coin = MerkleNode::from(pallas::Base::from(777u64)).to_bytes();
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "moonshine-n2-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )));
+    let cache = Cache::new(dir.0.to_str().unwrap()).unwrap();
+    for h in 0u32..=20 {
+        let txs = if h == 10 {
+            vec![CompactTx {
+                tx_hash: [0x11; 32],
+                outputs: vec![CompactOutput {
+                    coin: note_coin,
+                    encrypted_note: vec![],
+                    value_commit: vec![],
+                    token_commit: [0u8; 32],
+                    omr_clue: vec![],
+                    omr_metadata_enc: vec![],
+                    func_code: 3,
+                }],
+                nullifiers: vec![],
+                fee: 0,
+            }]
+        } else {
+            vec![]
+        };
+        let hash = *blake3::hash(&h.to_le_bytes()).as_bytes();
+        let prev_hash = if h == 0 {
+            [0u8; 32]
+        } else {
+            *blake3::hash(&(h - 1).to_le_bytes()).as_bytes()
+        };
+        cache
+            .insert_compact_block(&CompactBlock {
+                height: h,
+                hash,
+                prev_hash,
+                timestamp: 1_000 + u64::from(h),
+                txs,
+                dao_calls: vec![],
+                func_events: vec![],
+            })
+            .unwrap();
+    }
+    let (_tip_tx, tip_rx) = tokio::sync::watch::channel(20u32);
+    let service = LightWalletService::new(
+        Arc::new(cache),
+        Arc::new(DarkfidRpcClient::new_simple(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )),
+        "testnet".into(),
+        0x01,
+        tip_rx,
+    );
+    let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let layer = RecordPathLayer {
+        paths: Arc::clone(&paths),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(s, _)| s), listener))
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .layer(layer)
+            .add_service(DarkFiLightWalletServer::new(service))
+            .serve_with_incoming(incoming)
+            .await;
+        drop(dir);
+    });
+    let url = format!("http://{addr}");
+
+    let make_engine = |strict_omr: bool| {
+        let db = WalletDb::in_memory().unwrap();
+        db.insert_note(
+            &hex::encode([0x11; 32]),
+            0,
+            100,
+            "DRK",
+            &[1u8; 32],
+            10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&note_coin),
+            None,
+            None,
+        )
+        .unwrap();
+        db.set_sync_height(20).unwrap();
+        SyncEngine::new(db, &url, vec![], None, 0x01, false, strict_omr, false)
+    };
+
+    // Subcase 1: sync_once automatic rebuild (both strict_omr=true and strict_omr=false)
+    for strict in [true, false] {
+        paths.lock().unwrap().clear();
+        let engine = make_engine(strict);
+        engine.sync_once().await.unwrap();
+        assert!(engine.db.merkle_from_genesis(), "strict={strict}");
+        let recorded = paths.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+            "sync_once (strict={strict}) leaked unspent note range via GetBlockRange: {recorded:?}"
+        );
+    }
+
+    // Subcase 2: send-style automatic rebuild_money_tree_from_genesis with strict_omr=true
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    engine.rebuild_money_tree_from_genesis().await.unwrap();
+    assert!(engine.db.merkle_from_genesis());
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "rebuild_money_tree_from_genesis leaked unspent note range via GetBlockRange: {recorded:?}"
+    );
+
+    // Subcase 3: direct restore_commitments_from_compact refuses when strict_omr=true
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    let mut client = LightwalletClient::new(&url, None).with_tor(false);
+    let err = engine
+        .restore_commitments_from_compact(&mut client)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("strict UnifOMR"),
+        "expected strict UnifOMR refusal, got: {err}"
+    );
+    assert!(
+        paths.lock().unwrap().is_empty(),
+        "refused restore_commitments_from_compact must issue zero RPCs"
+    );
+
+    // Subcase 4: explicit rebuild_money_tree_from_genesis_and_restore skips GetBlockRange
+    // in strict_omr=true mode and calls it only in strict_omr=false mode.
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    engine
+        .rebuild_money_tree_from_genesis_and_restore()
+        .await
+        .unwrap();
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "explicit rebuild (strict=true) must not call GetBlockRange: {recorded:?}"
+    );
+
+    paths.lock().unwrap().clear();
+    let engine = make_engine(false);
+    engine
+        .rebuild_money_tree_from_genesis_and_restore()
+        .await
+        .unwrap();
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "explicit rebuild (strict=false) should restore via GetBlockRange: {recorded:?}"
+    );
+}
