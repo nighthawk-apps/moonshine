@@ -4,6 +4,8 @@ Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — 
 
 **3.4.1** · `darkfi-lightwalletd` `0.3.27` (proto `3.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · `blackhawk-scan` `0.4.13` · `blackhawk-pq` `0.1.1` · DarkFi pin `5d4ee050f` (Arti 0.49) · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, and Desktop `3.4.1`. Default server: `https://testnet.lightwalletd.com`.
 
+**Current status (2026-12-29):** GitHub release [`v3.4.1`](https://github.com/nighthawk-apps/moonshine/releases/tag/v3.4.1) is the current CLI. Use it with lightwalletd `0.3.27`. DarkFi is still testnet.
+
 ## Highlights
 
 - **Shielded-only DarkFi transactions:** Transfers, custom token mint/freeze/send, DAOs from creation to proposal, vote and execution, and WASM contract deploys, all inside Halo2 ZK proofs.
