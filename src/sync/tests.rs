@@ -2575,3 +2575,64 @@ async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes(
         "explicit rebuild (strict=false) should restore via GetBlockRange: {recorded:?}"
     );
 }
+
+#[test]
+fn verify_rebuilt_tree_state_rejects_root_mismatch_and_empty_tree() {
+    use super::engine::verify_rebuilt_tree_state;
+    use crate::client::proto::TreeState;
+
+    fn encode_tree(t: &MerkleTree) -> Vec<u8> {
+        let mut out = Vec::new();
+        darkfi_serial::Encodable::encode(t, &mut out).unwrap();
+        out
+    }
+
+    let mut local = genesis_money_tree();
+    local.append(MerkleNode::from(pallas::Base::from(111u64)));
+    let mut server_diff = genesis_money_tree();
+    server_diff.append(MerkleNode::from(pallas::Base::from(222u64)));
+
+    // Matching non-empty roots succeed.
+    let matching = TreeState {
+        height: 42,
+        tree_data: encode_tree(&local),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    verify_rebuilt_tree_state(&local, 42, &matching).unwrap();
+
+    // Mismatched non-empty roots must fail even with matching height and valid tree_data.
+    let mismatched = TreeState {
+        height: 42,
+        tree_data: encode_tree(&server_diff),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &mismatched).unwrap_err();
+    assert!(err.contains("does not match LWD GetTreeState at tip 42"), "{err}");
+
+    // Empty tree (no dummy/coin leaves) must fail against a non-empty server tree.
+    let empty_tree = MerkleTree::new(u32::MAX as usize);
+    let err = verify_rebuilt_tree_state(&empty_tree, 42, &matching).unwrap_err();
+    assert!(err.contains("does not match LWD GetTreeState at tip 42"), "{err}");
+
+    // Height mismatch must fail.
+    let wrong_height = TreeState {
+        height: 41,
+        tree_data: encode_tree(&local),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &wrong_height).unwrap_err();
+    assert!(err.contains("returned height 41"), "{err}");
+
+    // Undecodable tree_data must fail.
+    let bad_data = TreeState {
+        height: 42,
+        tree_data: vec![0xFF],
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &bad_data).unwrap_err();
+    assert!(err.contains("Failed to decode LWD GetTreeState"), "{err}");
+}
