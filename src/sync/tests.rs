@@ -1727,6 +1727,91 @@ async fn note_commitments_are_checked_at_the_tip() {
     assert_eq!(engine.db.leaf_position_for_test("tx2060"), Some(6));
 }
 
+#[tokio::test]
+async fn unverified_merkle_tail_downgrades_confirmed_tree_to_replayed() {
+    let heights = [0, 5, 1024, 2047, 2048, 2060, 2100, 2101];
+
+    // Subcase A: Previously Confirmed tree appends an unverified tip tail when
+    // GetTreeState(tip) returns NotServed/FailedPrecondition. Must downgrade to Replayed.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    assert!(!engine.db.merkle_from_genesis());
+
+    // Subcase B: Previously Confirmed tree appends a window reaching the tip, an
+    // earlier snapshot (2048) matches, and GetTreeState(2100) has a mismatched
+    // block_hash. Must still downgrade to Replayed rather than trusting the tail.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2100]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2040, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    let mut stale_tip = ScriptedChain::tip(2100);
+    stale_tip.hash = vec![0xEE; 32];
+    engine
+        .apply_note_commitments(&mut chain, 2040, 2100, &stale_tip)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    assert!(!engine.db.merkle_from_genesis());
+
+    // Subcase C: Recovery restores Confirmed once the tip is served and matches;
+    // a withheld coin in the unverified tail triggers a reset to Unknown.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2101]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    engine
+        .apply_note_commitments(&mut chain, 2101, 2101, &ScriptedChain::tip(2101))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2101]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    chain.withheld = Some(2060);
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    let err = engine
+        .apply_note_commitments(&mut chain, 2101, 2101, &ScriptedChain::tip(2101))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match"), "{err}");
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Unknown);
+    assert!(!engine.db.merkle_from_genesis());
+}
+
 /// The server answers the outputs and the commitments separately.
 #[test]
 fn an_output_the_server_left_out_stops_the_sync() {

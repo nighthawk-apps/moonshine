@@ -1071,8 +1071,8 @@ impl SyncEngine {
     ///
     /// The tree is saved only after its root was compared with `GetTreeState` at
     /// the tip or at a snapshot in the window. A match sets `merkle_from_genesis`,
-    /// a mismatch resets the tree, and a server that serves neither height leaves
-    /// the flag as it was.
+    /// a mismatch resets the tree, and if neither root check confirms an appended
+    /// tail a previously `Confirmed` tree is downgraded to `TreeOrigin::Replayed`.
     pub(super) async fn apply_note_commitments(
         &self,
         probe: &mut impl RebuildProbe,
@@ -1126,7 +1126,12 @@ impl SyncEngine {
             && self
                 .confirm_root(probe, scan_end, tree.root(0), Some(&tip.hash))
                 .await?;
-        let verified = at_tip || self.confirm_snapshot(probe, boundary).await?;
+        let snapshot_verified = if at_tip {
+            false
+        } else {
+            self.confirm_snapshot(probe, boundary).await?
+        };
+        let verified = at_tip || (scan_end < tip.height && snapshot_verified);
         if !positions.is_empty() {
             eprintln!(
                 "[DEBUG] Marked {} owned positions in Merkle tree",
@@ -1135,7 +1140,7 @@ impl SyncEngine {
         }
         let origin = if verified {
             TreeOrigin::Confirmed
-        } else if replayed_all {
+        } else if replayed_all || self.db.tree_origin() == TreeOrigin::Confirmed {
             TreeOrigin::Replayed
         } else {
             self.db.tree_origin()
@@ -1389,8 +1394,7 @@ impl SyncEngine {
                 positions.len()
             );
         }
-        let confirmed =
-            self.confirm_snapshot(probe, snapshot).await? || origin == TreeOrigin::Confirmed;
+        let confirmed = self.confirm_snapshot(probe, snapshot).await?;
         let origin = if confirmed {
             TreeOrigin::Confirmed
         } else {
