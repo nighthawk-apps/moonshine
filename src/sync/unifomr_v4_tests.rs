@@ -319,6 +319,7 @@ struct MockCounters {
     dir_rpcs: Arc<Mutex<Vec<&'static str>>>,
     range_counts_calls: Arc<Mutex<Vec<u32>>>,
     digest_calls: Arc<AtomicUsize>,
+    tree_state_heights: Arc<Mutex<Vec<u32>>>,
 }
 
 type MockOutput = (Vec<u8>, Vec<u8>, Vec<u8>);
@@ -338,6 +339,7 @@ struct MockBehavior {
     dir_entries: Vec<DirectoryEntry>,
     corrupt_dir_epoch: bool,
     blocks: HashMap<u32, Vec<MockOutput>>,
+    dao_vote_commitments: bool,
 }
 
 impl Default for MockBehavior {
@@ -356,6 +358,7 @@ impl Default for MockBehavior {
             dir_entries: Vec::new(),
             corrupt_dir_epoch: false,
             blocks: HashMap::new(),
+            dao_vote_commitments: true,
         }
     }
 }
@@ -390,6 +393,7 @@ impl DarkFiLightWallet for MockLwd {
             best_block_hash: block_hash(self.behavior.tip_height, 0).to_vec(),
             proto_version: crate::client::CLIENT_PROTO_VERSION.into(),
             omr_supported: self.behavior.caps_enabled,
+            dao_vote_commitments: self.behavior.dao_vote_commitments,
             ..Default::default()
         }))
     }
@@ -529,6 +533,7 @@ impl DarkFiLightWallet for MockLwd {
         req: Request<BlockHeight>,
     ) -> Result<Response<proto::TreeState>, Status> {
         let h = req.into_inner().height;
+        self.counters.tree_state_heights.lock().await.push(h);
         if h > self.behavior.tip_height {
             return Err(Status::failed_precondition("future height"));
         }
@@ -2101,4 +2106,188 @@ async fn real_lwd_v4_two_round_sync_session_reuse_and_overflow() {
         assert_eq!(engine.db.get_sync_state().unwrap().0, 1023);
         assert!(engine.db.list_v4_overflows().unwrap().is_empty());
     }
+}
+
+/// Quiet UnifOMR v4 `sync_once` on a chain shorter than one snapshot interval
+/// stores genesis and window-end anchors, then a later tip advance still
+/// passes the strict reorg check.
+#[tokio::test]
+async fn v4_quiet_sync_records_genesis_anchor_and_survives_strict_reorg_check() {
+    let kp = Keypair::random(&mut rand_core::OsRng);
+    let (url, counters) = spawn_mock_lwd(MockBehavior {
+        tip_height: 10,
+        range_counts_total: 0,
+        ..Default::default()
+    })
+    .await;
+    let wallet = wallet_with_keypair(&kp);
+    let mut engine = engine_for(wallet.db, &url, &kp, false, true);
+
+    let first = engine.sync_once().await.unwrap();
+    assert!(!first.rewound);
+    assert_eq!(engine.db.get_sync_state().unwrap().0, 10);
+    assert_eq!(
+        counters.digest_calls.load(Ordering::SeqCst),
+        0,
+        "quiet tip < 1024 must use Retrieval::Full, not a UnifOMR digest"
+    );
+    let anchors = engine.db.get_synced_block_anchors().unwrap();
+    assert!(
+        anchors
+            .iter()
+            .any(|(height, hash)| *height == 0 && *hash == block_hash(0, 0)),
+        "expected genesis snapshot 0 after quiet v4 sync, got {anchors:?}"
+    );
+    assert!(
+        anchors.iter().any(|(height, _)| *height == 10),
+        "expected window-end/tip anchor after quiet v4 sync, got {anchors:?}"
+    );
+
+    // Tip advances by more than one block, so the next cycle cannot compare
+    // the cursor against tip.hash / prev_hash and must use snapshot 0.
+    let (url2, _) = spawn_mock_lwd(MockBehavior {
+        tip_height: 12,
+        range_counts_total: 0,
+        ..Default::default()
+    })
+    .await;
+    engine.server_url = url2;
+    let second = engine.sync_once().await.unwrap();
+    assert!(!second.rewound);
+    assert_eq!(engine.db.get_sync_state().unwrap().0, 12);
+    let anchors = engine.db.get_synced_block_anchors().unwrap();
+    assert!(
+        anchors
+            .iter()
+            .any(|(height, hash)| *height == 0 && *hash == block_hash(0, 0)),
+        "genesis snapshot 0 must survive the later strict reorg check, got {anchors:?}"
+    );
+}
+
+/// An upgraded UnifOMR v4 wallet with `last_synced >= 1024` that stores only
+/// genesis snapshot 0, and is missing snapshot 1024, fails closed instead of
+/// trusting the live server's `GetTreeState` at 1024. A normal v4 sync from
+/// genesis records snapshot 0 and survives a later strict reorg check.
+#[tokio::test]
+async fn v4_upgrade_without_snapshot_anchor_fails_closed_instead_of_trusting_live_server() {
+    let interval = crate::db::MERKLE_SNAPSHOT_INTERVAL;
+    assert_eq!(interval, 1024);
+
+    // Normal v4 sync from genesis records snapshot 0, then a tip advance of
+    // more than one block still passes the strict reorg check.
+    let kp = Keypair::random(&mut rand_core::OsRng);
+    let (genesis_url, _) = spawn_mock_lwd(MockBehavior {
+        tip_height: 10,
+        range_counts_total: 0,
+        ..Default::default()
+    })
+    .await;
+    let genesis_wallet = wallet_with_keypair(&kp);
+    let mut genesis_engine = engine_for(genesis_wallet.db, &genesis_url, &kp, false, true);
+    let first = genesis_engine.sync_once().await.unwrap();
+    assert!(!first.rewound);
+    assert_eq!(genesis_engine.db.get_sync_state().unwrap().0, 10);
+    let genesis_anchors = genesis_engine.db.get_synced_block_anchors().unwrap();
+    assert!(
+        genesis_anchors
+            .iter()
+            .any(|(height, hash)| *height == 0 && *hash == block_hash(0, 0)),
+        "normal v4 sync from genesis must record snapshot 0, got {genesis_anchors:?}"
+    );
+    let (genesis_url2, _) = spawn_mock_lwd(MockBehavior {
+        tip_height: 12,
+        range_counts_total: 0,
+        ..Default::default()
+    })
+    .await;
+    genesis_engine.server_url = genesis_url2;
+    let second = genesis_engine.sync_once().await.unwrap();
+    assert!(!second.rewound);
+    assert_eq!(genesis_engine.db.get_sync_state().unwrap().0, 12);
+    let genesis_anchors = genesis_engine.db.get_synced_block_anchors().unwrap();
+    assert!(
+        genesis_anchors
+            .iter()
+            .any(|(height, hash)| *height == 0 && *hash == block_hash(0, 0)),
+        "genesis snapshot 0 must survive the later strict reorg check, got {genesis_anchors:?}"
+    );
+
+    // Upgraded wallet: last_synced past the first snapshot, cursor hash and
+    // genesis snapshot 0 stored, but snapshot 1024 missing. The mock will
+    // answer GetTreeState(1024); the wallet must refuse that live-server hash
+    // and fail closed rather than treating genesis 0 as sufficient.
+    let last_synced = interval + 476;
+    let snap_h = interval;
+    let kp = Keypair::random(&mut rand_core::OsRng);
+    let (url, counters) = spawn_mock_lwd(MockBehavior {
+        tip_height: last_synced + 100,
+        range_counts_total: 0,
+        ..Default::default()
+    })
+    .await;
+    let wallet = wallet_with_keypair(&kp);
+    wallet.db.set_sync_height(last_synced).unwrap();
+    wallet
+        .db
+        .record_synced_block_hash(0, &block_hash(0, 0))
+        .unwrap();
+    wallet
+        .db
+        .record_synced_block_hash(last_synced, &block_hash(last_synced, 0))
+        .unwrap();
+    let start_anchors = wallet.db.get_synced_block_anchors().unwrap();
+    assert!(
+        start_anchors
+            .iter()
+            .any(|(height, hash)| *height == 0 && *hash == block_hash(0, 0)),
+        "upgrade fixture must store genesis snapshot 0, got {start_anchors:?}"
+    );
+    assert!(
+        start_anchors.iter().all(|(height, _)| *height != snap_h),
+        "upgrade fixture must start without snapshot {snap_h}, got {start_anchors:?}"
+    );
+
+    let engine = engine_for(wallet.db, &url, &kp, false, true);
+    let err = engine.sync_once().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no stored snapshot anchor"),
+        "expected fail-closed missing-snapshot error, got: {msg}"
+    );
+    assert!(
+        msg.contains("rescan"),
+        "fail-closed error must tell the user to rescan, got: {msg}"
+    );
+    assert_eq!(engine.db.get_sync_state().unwrap().0, last_synced);
+    let anchors = engine.db.get_synced_block_anchors().unwrap();
+    assert!(
+        anchors.iter().all(|(height, _)| *height != snap_h),
+        "must not record live-server GetTreeState({snap_h}), got {anchors:?}"
+    );
+    let tree_state_heights = counters.tree_state_heights.lock().await.clone();
+    assert!(
+        !tree_state_heights.contains(&snap_h),
+        "must not trust live-server GetTreeState({snap_h}) before continuity is verified, got {tree_state_heights:?}"
+    );
+}
+
+/// A server that omits `dao_vote_commitments` still sends 2-part vote
+/// payloads. Sync must fail closed and leave the scan cursor unchanged.
+#[tokio::test]
+async fn sync_fails_closed_when_server_omits_dao_vote_commitments() {
+    let kp = Keypair::random(&mut rand_core::OsRng);
+    let (url, _) = spawn_mock_lwd(MockBehavior {
+        dao_vote_commitments: false,
+        ..Default::default()
+    })
+    .await;
+    let wallet = wallet_with_keypair(&kp);
+    let engine = engine_for(wallet.db, &url, &kp, false, true);
+    let err = engine.sync_once().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("DAO vote commitment"),
+        "expected fail-closed missing-capability error, got: {msg}"
+    );
+    assert_eq!(engine.db.get_sync_state().unwrap().0, 0);
 }

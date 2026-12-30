@@ -97,6 +97,15 @@ impl SyncEngine {
 
         let (last_synced, birthday) = self.db.get_sync_state()?;
 
+        // Never seed a snapshot hash from the live server before reorg
+        // verification. A forked server could otherwise record its own
+        // replacement snapshot and then authenticate that chain. An upgraded
+        // UnifOMR v4 wallet that already passed a snapshot boundary with no
+        // stored snapshot anchor must rescan instead.
+        if self.unifomr_v4 && last_synced >= snapshot_interval() {
+            self.refuse_unifomr_v4_without_snapshot_anchor(last_synced)?;
+        }
+
         // Reorg / tip regression: invalidate notes + txs above fork point, then rewind.
         // Never clamp above `tip_height` (avoids an infinite loop when `tip_height < birthday`).
         if tip_height < last_synced {
@@ -220,9 +229,15 @@ impl SyncEngine {
             );
             if scan_start > tip_height {
                 self.db.set_sync_height(tip_height)?;
-                if tip.hash.len() == 32 {
-                    let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
-                }
+                self.record_window_end_anchors(
+                    &mut client,
+                    WindowEndAnchorParams {
+                        scan_end: tip_height,
+                        tip: &tip,
+                        window_anchors: &[],
+                    },
+                )
+                .await;
                 return Ok(SyncResult {
                     blocks_scanned: 0,
                     notes_found: 0,
@@ -274,9 +289,19 @@ impl SyncEngine {
         );
         if scan_start > tip_height {
             self.db.set_sync_height(tip_height)?;
-            if tip.hash.len() == 32 {
-                let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
-            }
+            let mut probe = ClientReorgProbe {
+                engine: self,
+                client: &mut client,
+            };
+            self.record_window_end_anchors_with(
+                &mut probe,
+                WindowEndAnchorParams {
+                    scan_end: tip_height,
+                    tip: &tip,
+                    window_anchors: &[],
+                },
+            )
+            .await;
             return Ok(SyncResult {
                 blocks_scanned: 0,
                 notes_found: 0,
@@ -399,21 +424,19 @@ impl SyncEngine {
         // A force-trial backfill must not rewind a cursor that is already at the tip.
         if scan_end > last_synced {
             self.db.set_sync_height(scan_end)?;
-            // Record hashes solely from the tip RPC or the already-fetched padded window
-            // so we never leak the exact sync cursor via unpadded GetBlock(height).
-            for (h, bh) in window_anchors.iter().rev().take(16).rev() {
-                let _ = self.db.record_synced_block_hash(*h, bh);
-            }
-            if scan_end == tip_height {
-                if tip_height > 0 && tip.prev_hash.len() == 32 {
-                    let _ = self
-                        .db
-                        .record_synced_block_hash(tip_height - 1, &tip.prev_hash);
-                }
-                if tip.hash.len() == 32 {
-                    let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
-                }
-            }
+            let mut probe = ClientReorgProbe {
+                engine: self,
+                client: &mut client,
+            };
+            self.record_window_end_anchors_with(
+                &mut probe,
+                WindowEndAnchorParams {
+                    scan_end,
+                    tip: &tip,
+                    window_anchors: &window_anchors,
+                },
+            )
+            .await;
         }
         // Trial decryption covered scan_start..=scan_end, so advance the trial
         // cursor and clear any UnifOMR v4 overflow halt at or below scan_end.
@@ -508,6 +531,7 @@ impl SyncEngine {
             .await
     }
 
+    /// Probe-backed hash-continuity check used by tests and [`Self::detect_hash_reorg_ancestor`].
     pub(super) async fn detect_hash_reorg_ancestor_with(
         &self,
         probe: &mut impl ReorgProbe,
@@ -515,20 +539,29 @@ impl SyncEngine {
         tip: &crate::client::proto::ChainTip,
     ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
         let anchors = self.db.get_synced_block_anchors()?;
-        let stored_at_last = anchors
+        let last_hash = self.db.get_last_synced_hash().ok().flatten();
+        let stored = anchors
             .iter()
             .rev()
             .find(|(h, _)| *h == last_synced)
-            .map(|(_, bh)| *bh)
+            .copied()
+            .or_else(|| last_hash.filter(|(h, _)| *h == last_synced))
             .or_else(|| {
-                self.db
-                    .get_last_synced_hash()
-                    .ok()
-                    .flatten()
-                    .filter(|(h, _)| *h == last_synced)
-                    .map(|(_, bh)| bh)
-            });
-        let Some(expected_hash) = stored_at_last else {
+                anchors
+                    .iter()
+                    .rev()
+                    .find(|(h, _)| *h <= last_synced)
+                    .copied()
+            })
+            .or_else(|| last_hash.filter(|(h, _)| *h <= last_synced));
+        let Some((check_height, expected_hash)) = stored else {
+            if self.unifomr_v4 {
+                return Err(format!(
+                    "strict UnifOMR: no stored block anchor <= {last_synced}; \
+                     refusing to skip reorg detection"
+                )
+                .into());
+            }
             return Ok(None);
         };
 
@@ -537,41 +570,41 @@ impl SyncEngine {
             Vec<crate::client::proto::CompactBlock>,
         > = std::collections::HashMap::new();
 
-        let chain_matches = if tip.height == last_synced && tip.hash.len() == 32 {
+        let chain_matches = if tip.height == check_height && tip.hash.len() == 32 {
             tip.hash.as_slice() == expected_hash.as_slice()
-        } else if tip.height == last_synced.saturating_add(1) && tip.prev_hash.len() == 32 {
+        } else if tip.height == check_height.saturating_add(1) && tip.prev_hash.len() == 32 {
             tip.prev_hash.as_slice() == expected_hash.as_slice()
         } else if self.unifomr_v4 {
             // `window_end_hash` only binds Round 1 to Round 2 inside the new
-            // window. It says nothing about the hash stored at `last_synced`.
+            // window. It says nothing about the hash stored at `check_height`.
             // GetCompactOutputBodies and GetBlock would reveal outputs or the
             // exact cursor. GetTreeState carries the public tree and block hash.
             return self
-                .strict_tree_state_reorg_with(probe, last_synced, expected_hash, &anchors)
+                .strict_tree_state_reorg_with(probe, check_height, expected_hash, &anchors)
                 .await;
         } else {
             // Check continuity using a padded window fetch rather than an unpadded
-            // GetBlock(last_synced), which would reveal the wallet's exact cursor.
-            // If `last_synced` had no Money outputs (missing from GetCompactOutputBodies)
+            // GetBlock(check_height), which would reveal the wallet's exact cursor.
+            // If `check_height` had no Money outputs (missing from GetCompactOutputBodies)
             // or carried no 32-byte hash, never silently return true — verify via
-            // padded GetBlockRange. GetTreeState(last_synced) would name the cursor too.
+            // padded GetBlockRange. GetTreeState(check_height) would name the cursor too.
             match probe
-                .output_bodies_window(last_synced, last_synced, tip.height)
+                .output_bodies_window(check_height, check_height, tip.height)
                 .await
             {
-                Ok(blocks) => match blocks.into_iter().find(|b| b.height == last_synced) {
+                Ok(blocks) => match blocks.into_iter().find(|b| b.height == check_height) {
                     Some(blk) if blk.hash.len() == 32 => {
                         blk.hash.as_slice() == expected_hash.as_slice()
                     }
                     _ => {
                         let got =
-                            padded_block_hash(probe, &mut padded_cache, last_synced, tip.height)
+                            padded_block_hash(probe, &mut padded_cache, check_height, tip.height)
                                 .await?;
                         got == expected_hash
                     }
                 },
                 Err(e) if grpc_code_is(e.as_ref(), tonic::Code::Unimplemented) => {
-                    let got = padded_block_hash(probe, &mut padded_cache, last_synced, tip.height)
+                    let got = padded_block_hash(probe, &mut padded_cache, check_height, tip.height)
                         .await?;
                     got == expected_hash
                 }
@@ -587,8 +620,8 @@ impl SyncEngine {
         // names its parent, so check that against the stored anchor before asking
         // for anything else. In strict mode the next choice is a snapshot anchor,
         // up to 1024 blocks back, or genesis.
-        if tip.height == last_synced
-            && let Some(parent) = last_synced.checked_sub(1)
+        if tip.height == check_height
+            && let Some(parent) = check_height.checked_sub(1)
             && anchors
                 .iter()
                 .any(|(h, bh)| *h == parent && bh.as_slice() == tip.prev_hash.as_slice())
@@ -605,7 +638,7 @@ impl SyncEngine {
                 if known.len() > cap {
                     return Err("UnifOMR v4 anchor walk exceeded stored snapshot count".into());
                 }
-                match walk_snapshot_anchors(last_synced, &anchors, &known, true)? {
+                match walk_snapshot_anchors(check_height, &anchors, &known, true)? {
                     StrictReorgStep::Done(found) => return Ok(found),
                     StrictReorgStep::Need(height) => {
                         if known.iter().any(|(h, _)| *h == height) {
@@ -623,7 +656,7 @@ impl SyncEngine {
         // Walk stored anchors descending using GetTreeState (for snapshot anchors)
         // or cached padded GetBlockRange — never an unpadded GetBlock(anchor_h).
         for &(anchor_h, anchor_hash) in anchors.iter().rev() {
-            if anchor_h >= last_synced {
+            if anchor_h >= check_height {
                 continue;
             }
             let got = anchor_block_hash(probe, &mut padded_cache, anchor_h, tip.height).await?;
@@ -690,6 +723,99 @@ impl SyncEngine {
         );
         Ok(Some(rewind_to))
     }
+
+    /// Fail closed when a UnifOMR v4 wallet has synced to or past the first
+    /// snapshot boundary and has not stored the latest snapshot-aligned hash
+    /// at or below `last_synced`.
+    ///
+    /// An earlier snapshot such as genesis `0` is not enough once `last_synced`
+    /// has reached the next interval. `GetTreeState(snap_h)` from the live
+    /// server is not a substitute: that hash was never checked against a chain
+    /// this wallet scanned. The user must rescan so later windows can record
+    /// snapshot anchors after continuity is verified.
+    fn refuse_unifomr_v4_without_snapshot_anchor(
+        &self,
+        last_synced: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let required = snapshot_at_or_below(last_synced);
+        let anchors = self.db.get_synced_block_anchors()?;
+        if anchors.iter().any(|(h, _)| *h == required) {
+            return Ok(());
+        }
+        Err(format!(
+            "strict UnifOMR: no stored snapshot anchor <= {last_synced}; \
+             refusing to skip reorg detection; rescan the wallet"
+        )
+        .into())
+    }
+
+    /// Record window-end and snapshot anchors using the live lightwalletd client.
+    pub(super) async fn record_window_end_anchors(
+        &self,
+        client: &mut LightwalletClient,
+        params: WindowEndAnchorParams<'_>,
+    ) {
+        let mut probe = ClientReorgProbe {
+            engine: self,
+            client,
+        };
+        self.record_window_end_anchors_with(&mut probe, params)
+            .await;
+    }
+
+    /// Record block-hash anchors at the end of a scanned window without issuing
+    /// unpadded `GetBlock(height)` queries.
+    ///
+    /// In UnifOMR v4 mode, also anchors the snapshot boundary covered by
+    /// `scan_end` (including snapshot `0` for sub-interval chains) so future
+    /// strict reorg checks always have a checkable snapshot anchor.
+    ///
+    /// Callers run this only after reorg verification. A snapshot hash that
+    /// is missing from the DB is recorded then, including when that boundary
+    /// is at or below `last_synced`.
+    pub(super) async fn record_window_end_anchors_with(
+        &self,
+        probe: &mut impl ReorgProbe,
+        params: WindowEndAnchorParams<'_>,
+    ) {
+        let WindowEndAnchorParams {
+            scan_end,
+            tip,
+            window_anchors,
+        } = params;
+        let tip_height = tip.height;
+        for (h, bh) in window_anchors.iter().rev().take(16).rev() {
+            let _ = self.db.record_synced_block_hash(*h, bh);
+        }
+        if scan_end == tip_height {
+            if tip_height > 0 && tip.prev_hash.len() == 32 {
+                let _ = self
+                    .db
+                    .record_synced_block_hash(tip_height - 1, &tip.prev_hash);
+            }
+            if tip.hash.len() == 32 {
+                let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
+            }
+        }
+        // Strict UnifOMR can only check a hash at a snapshot boundary later
+        // (GetTreeState serves no other height below the tip). After reorg
+        // verification, record the snapshot at or below `scan_end` when the
+        // DB does not already hold it — including genesis snapshot 0 and a
+        // boundary at or below `last_synced`.
+        if self.unifomr_v4 && snapshot_interval() > 0 {
+            let snap_h = snapshot_at_or_below(scan_end);
+            let already_anchored = self
+                .db
+                .get_synced_block_anchors()
+                .ok()
+                .is_some_and(|a| a.iter().any(|(h, _)| *h == snap_h));
+            if !already_anchored
+                && let Ok(ServedBlockHash::Hash(bh)) = probe.tree_state_hash(snap_h).await
+            {
+                let _ = self.db.record_synced_block_hash(snap_h, &bh);
+            }
+        }
+    }
 }
 
 /// What a tip below the wallet's cursor means. See [`SyncEngine::ancestor_below`].
@@ -698,6 +824,13 @@ enum TipBelow {
     Replaced(u32),
     /// No hash is stored for that height or any before it.
     Unknown,
+}
+
+/// Window-bound inputs for [`SyncEngine::record_window_end_anchors_with`].
+pub(super) struct WindowEndAnchorParams<'a> {
+    pub(super) scan_end: u32,
+    pub(super) tip: &'a crate::client::proto::ChainTip,
+    pub(super) window_anchors: &'a [(u32, [u8; 32])],
 }
 
 /// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
@@ -910,6 +1043,15 @@ fn snapshot_interval() -> u32 {
     crate::db::MERKLE_SNAPSHOT_INTERVAL
 }
 
+/// Highest snapshot boundary at or below `height`, including genesis `0`.
+fn snapshot_at_or_below(height: u32) -> u32 {
+    let interval = snapshot_interval();
+    if interval == 0 {
+        return 0;
+    }
+    height - height % interval
+}
+
 /// True when lightwalletd will answer `GetTreeState` for `height` without
 /// it being the chain tip. Anchors below a cursor that is already behind
 /// the tip are not the tip, so only snapshot boundaries can confirm them.
@@ -988,8 +1130,12 @@ pub(super) fn strict_reorg_step(
              refusing to rewind to genesis or skip reorg detection"
         ))
     } else {
-        // No stored snapshot anchor <= cursor exists yet.
-        Ok(StrictReorgStep::Done(None))
+        // No stored snapshot anchor <= cursor exists yet — zero hashes were
+        // compared. Fail closed rather than silently skipping reorg detection.
+        Err(format!(
+            "strict UnifOMR: no stored snapshot anchor <= {last_synced}; \
+             refusing to skip reorg detection; rescan the wallet"
+        ))
     }
 }
 
@@ -1036,6 +1182,11 @@ impl SyncEngine {
     /// Append `[scan_start, scan_end]` to the stored Money tree, also
     /// checking incoming `NHPAY1:` payment notices against the normal padded
     /// `GetNoteCommitments` stream (zero targeted RPCs).
+    ///
+    /// The tree is saved only after its root was compared with `GetTreeState` at
+    /// the tip or at a snapshot in the window. A match sets `merkle_from_genesis`,
+    /// a mismatch resets the tree, and if neither root check confirms an appended
+    /// tail a previously `Confirmed` tree is downgraded to `TreeOrigin::Replayed`.
     pub(super) async fn apply_note_commitments(
         &self,
         probe: &mut impl RebuildProbe,
@@ -1173,7 +1324,12 @@ impl SyncEngine {
             && self
                 .confirm_root(probe, scan_end, tree.root(0), Some(&tip.hash))
                 .await?;
-        let verified = at_tip || self.confirm_snapshot(probe, boundary).await?;
+        let snapshot_verified = if at_tip {
+            false
+        } else {
+            self.confirm_snapshot(probe, boundary).await?
+        };
+        let verified = at_tip || (scan_end < tip.height && snapshot_verified);
         if !positions.is_empty() {
             eprintln!(
                 "[DEBUG] Marked {} owned positions in Merkle tree",
@@ -1182,7 +1338,7 @@ impl SyncEngine {
         }
         let origin = if verified {
             TreeOrigin::Confirmed
-        } else if replayed_all {
+        } else if replayed_all || self.db.tree_origin() == TreeOrigin::Confirmed {
             TreeOrigin::Replayed
         } else {
             self.db.tree_origin()
@@ -1494,8 +1650,7 @@ impl SyncEngine {
                 positions.len()
             );
         }
-        let confirmed =
-            self.confirm_snapshot(probe, snapshot).await? || origin == TreeOrigin::Confirmed;
+        let confirmed = self.confirm_snapshot(probe, snapshot).await?;
         let origin = if confirmed {
             TreeOrigin::Confirmed
         } else {
@@ -1682,6 +1837,12 @@ impl SyncEngine {
         &self,
         client: &mut LightwalletClient,
     ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+        if self.unifomr_v4 {
+            return Err(
+                "strict UnifOMR refuses GetBlockRange commitment restore around unspent notes"
+                    .into(),
+            );
+        }
         let locs = self.db.list_unspent_note_locs()?;
         let n = locs.len() as u32;
         if locs.is_empty() {
@@ -1857,8 +2018,30 @@ impl SyncEngine {
     /// proofs use a root that does not match the chain (`-32110` simulate fail).
     /// This walks `GetNoteCommitments` in height order, matching LWD's tip tree
     /// (dummy ZERO leaf, then every coin).
+    ///
+    /// Automatic rebuilds skip `restore_commitments_from_compact` so they never
+    /// issue `GetBlockRange` around unspent notes.
     pub async fn rebuild_money_tree_from_genesis(
         &self,
+    ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
+        self.rebuild_money_tree_from_genesis_inner(false).await
+    }
+
+    /// Explicit user-requested rebuild (`--rebuild-merkle`). In non-strict mode
+    /// it also refreshes legacy unspent note commitments from compact blocks; in
+    /// UnifOMR v4 mode it skips `GetBlockRange` just like automatic rebuilds.
+    pub async fn rebuild_money_tree_from_genesis_and_restore(
+        &self,
+    ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
+        self.rebuild_money_tree_from_genesis_inner(!self.unifomr_v4)
+            .await
+    }
+
+    /// Rebuild the Money tree from genesis, optionally restoring compact
+    /// commitments for unspent notes when `restore_from_compact` is set.
+    async fn rebuild_money_tree_from_genesis_inner(
+        &self,
+        restore_from_compact: bool,
     ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
         let mut client = LightwalletClient::new(&self.server_url, self.tls_pin_sha256.clone())
             .with_tor(self.use_tor);
@@ -1871,15 +2054,17 @@ impl SyncEngine {
         }
 
         let tip = client.get_chain_tip().await?.height;
-        match self.restore_commitments_from_compact(&mut client).await {
-            Ok((n, u)) => {
-                eprintln!("  restored on-chain coin commitments: {u}/{n} unspent notes");
-            }
-            Err(e) => {
-                eprintln!(
-                    "  warning: could not restore commitments from compact blocks: {}",
-                    redact_sync_error(&e.to_string())
-                );
+        if restore_from_compact && !self.unifomr_v4 {
+            match self.restore_commitments_from_compact(&mut client).await {
+                Ok((n, u)) => {
+                    eprintln!("  restored on-chain coin commitments: {u}/{n} unspent notes");
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  warning: could not restore commitments from compact blocks: {}",
+                        redact_sync_error(&e.to_string())
+                    );
+                }
             }
         }
         let owned_list = self
@@ -2596,7 +2781,7 @@ fn tree_state_root(
 }
 
 /// Verify a locally rebuilt Merkle tree against `GetTreeState(expected_height)`.
-fn verify_rebuilt_tree_state(
+pub(super) fn verify_rebuilt_tree_state(
     tree: &MerkleTree,
     expected_height: u32,
     st: &crate::client::proto::TreeState,

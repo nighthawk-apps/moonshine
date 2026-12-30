@@ -40,7 +40,7 @@ use blackhawk_unifomr::{
 };
 use rand_core::RngCore;
 
-use super::engine::ClientRebuildProbe;
+use super::engine::{ClientRebuildProbe, WindowEndAnchorParams};
 use super::*;
 use crate::client::{
     LightwalletClient, OmrErrorKind, OmrRpcError, OmrServerCapabilities, OmrSessionHandle, proto,
@@ -438,6 +438,8 @@ struct WindowMessages {
 }
 
 impl SyncEngine {
+    /// Scan `[scan_start, tip]` with the UnifOMR v4 planner and record
+    /// window-end plus snapshot anchors for later strict reorg checks.
     pub(super) async fn sync_unifomr_v4(
         &self,
         client: &mut LightwalletClient,
@@ -632,18 +634,16 @@ impl SyncEngine {
 
                 if scan_end > current_last_synced {
                     self.db.set_sync_height(scan_end)?;
+                    let mut window_anchors: Vec<(u32, [u8; 32])> = Vec::new();
                     match segment.retrieval {
                         Retrieval::Full => {
-                            let mut block_anchors: Vec<(u32, [u8; 32])> = in_window
+                            window_anchors = in_window
                                 .iter()
                                 .filter_map(|b| {
                                     Some((b.height, <[u8; 32]>::try_from(b.hash.as_slice()).ok()?))
                                 })
                                 .collect();
-                            block_anchors.sort_unstable();
-                            for (h, bh) in block_anchors.iter().rev().take(16).rev() {
-                                let _ = self.db.record_synced_block_hash(*h, bh);
-                            }
+                            window_anchors.sort_unstable();
                             let tried = self
                                 .trial_cursor()
                                 .unwrap_or(0)
@@ -657,31 +657,23 @@ impl SyncEngine {
                             if scan_end == end
                                 && let Some(end_hash) = window_end_hash
                             {
-                                let _ = self.db.record_synced_block_hash(end, &end_hash);
-                            }
-                            let interval = crate::db::MERKLE_SNAPSHOT_INTERVAL;
-                            if interval > 0 && scan_end >= interval {
-                                let snap_h = scan_end - scan_end % interval;
-                                if snap_h >= from
-                                    && snap_h > current_last_synced
-                                    && let Ok(super::engine::ServedBlockHash::Hash(bh)) =
-                                        super::engine::tree_state_block_hash(client, snap_h).await
-                                {
-                                    let _ = self.db.record_synced_block_hash(snap_h, &bh);
-                                }
+                                window_anchors.push((end, end_hash));
                             }
                         }
                     }
-                    if scan_end == tip.height {
-                        if tip.height > 0 && tip.prev_hash.len() == 32 {
-                            let _ = self
-                                .db
-                                .record_synced_block_hash(tip.height - 1, &tip.prev_hash);
-                        }
-                        if tip.hash.len() == 32 {
-                            let _ = self.db.record_synced_block_hash(tip.height, &tip.hash);
-                        }
-                    }
+                    // Quiet `Retrieval::Full` windows and chains shorter than
+                    // one snapshot interval still need genesis snapshot 0 and
+                    // the window-end / snapshot boundary so the next strict
+                    // reorg check has a hash it can compare.
+                    self.record_window_end_anchors(
+                        client,
+                        WindowEndAnchorParams {
+                            scan_end,
+                            tip,
+                            window_anchors: &window_anchors,
+                        },
+                    )
+                    .await;
                     current_last_synced = scan_end;
                 }
                 total_blocks = total_blocks.saturating_add(scan_end - from + 1);

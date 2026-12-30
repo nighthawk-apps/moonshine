@@ -635,6 +635,10 @@ impl LightwalletClient {
     }
 
     /// Fetch `GetLightInfo` (chain_name used for network guard).
+    ///
+    /// Fails closed when the server does not advertise 4-part DAO vote
+    /// payloads (`dao_vote_commitments`). A missing flag means an older
+    /// lightwalletd that still sends 2-part votes without commitments.
     pub async fn get_light_info(&mut self) -> Result<proto::LightInfo, Box<dyn Error>> {
         let mut client = self.rpc().await?;
         let response = client.get_light_info(proto::Empty {}).await?;
@@ -645,6 +649,13 @@ impl LightwalletClient {
                 info.proto_version, CLIENT_PROTO_VERSION
             )
             .into());
+        }
+        if !info.dao_vote_commitments {
+            return Err(
+                "lightwalletd does not advertise DAO vote commitment support \
+                 (requires darkfi-lightwalletd >= 0.3.28); update the server before syncing"
+                    .into(),
+            );
         }
         Ok(info)
     }

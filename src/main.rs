@@ -884,7 +884,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
             if rebuild_merkle {
                 println!("Rebuilding Money Merkle tree from LWD GetNoteCommitments (0..=tip)...");
-                match engine.rebuild_money_tree_from_genesis().await {
+                match engine.rebuild_money_tree_from_genesis_and_restore().await {
                     Ok((appended, marked, tip)) => {
                         println!(
                             "  Merkle rebuild complete: appended={appended} marked={marked} tip={tip}"

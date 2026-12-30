@@ -592,9 +592,10 @@ fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
     assert_eq!(found.unwrap(), None);
     assert_eq!(requested, vec![floor]);
 
-    // H4: No stored snapshot anchor <= cursor: never trust/persist an unanchored floor.
+    // H4: No stored snapshot anchor <= cursor: fail closed rather than skipping reorg detection.
     let (found, requested) = drive(cursor, stored, &[(cursor, stored)], &[]);
-    assert_eq!(found.unwrap(), None);
+    let err = found.unwrap_err();
+    assert!(err.contains("no stored snapshot anchor"), "{err}");
     assert!(requested.is_empty());
 
     // Non-snapshot cursor whose only snapshot anchor moved: rewind to 0.
@@ -741,6 +742,222 @@ fn strict_reorg_step_fails_closed_when_all_anchors_not_served() {
     )
     .unwrap();
     assert_eq!(res, Some(0));
+}
+
+#[tokio::test]
+async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without_snapshot() {
+    use super::engine::{ReorgProbe, ServedBlockHash, WindowEndAnchorParams, strict_reorg_step};
+    use crate::client::proto::{ChainTip, CompactBlock};
+
+    struct MockProbe {
+        tree_states: std::collections::HashMap<u32, ServedBlockHash>,
+        tree_state_calls: Vec<u32>,
+    }
+
+    impl ReorgProbe for MockProbe {
+        async fn output_bodies_window(
+            &mut self,
+            _start: u32,
+            _end: u32,
+            _tip: u32,
+        ) -> Result<Vec<CompactBlock>, Box<dyn std::error::Error>> {
+            panic!("strict_omr must never call GetCompactOutputBodies");
+        }
+        async fn tree_state_hash(
+            &mut self,
+            height: u32,
+        ) -> Result<ServedBlockHash, Box<dyn std::error::Error>> {
+            self.tree_state_calls.push(height);
+            Ok(*self
+                .tree_states
+                .get(&height)
+                .unwrap_or(&ServedBlockHash::NotServed))
+        }
+        async fn block_range_window(
+            &mut self,
+            _start: u32,
+            _end: u32,
+        ) -> Result<Vec<CompactBlock>, Box<dyn std::error::Error>> {
+            panic!("strict_omr must never call GetBlockRange");
+        }
+    }
+
+    let stored = [0x11u8; 32];
+    let h4096 = [0x33u8; 32];
+    let fork = [0x22u8; 32];
+    let tip = ChainTip {
+        height: 5050,
+        hash: vec![0x55; 32],
+        prev_hash: vec![0x54; 32],
+        ..Default::default()
+    };
+
+    // Subcase 1: strict_reorg_step with no stored snapshot anchor <= cursor must fail closed.
+    let err = strict_reorg_step(5000, stored, &[(5000, stored)], &[]).unwrap_err();
+    assert!(
+        err.contains("no stored snapshot anchor"),
+        "expected fail-closed error, got: {err}"
+    );
+
+    // Subcase 2: detect_hash_reorg_ancestor_with falls back to highest stored anchor <= cursor.
+    let db = WalletDb::in_memory().unwrap();
+    db.record_synced_block_hash(4096, &h4096).unwrap();
+    let engine = SyncEngine::new(
+        db,
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+
+    let mut fork_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(4096, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let res = engine
+        .detect_hash_reorg_ancestor_with(&mut fork_probe, 5000, &tip)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork_probe.tree_state_calls, vec![4096]);
+
+    let mut match_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(4096, ServedBlockHash::Hash(h4096))]),
+        tree_state_calls: vec![],
+    };
+    let res = engine
+        .detect_hash_reorg_ancestor_with(&mut match_probe, 5000, &tip)
+        .await
+        .unwrap();
+    assert_eq!(res, None);
+    assert_eq!(match_probe.tree_state_calls, vec![4096]);
+
+    // Subcase 3: zero stored anchors <= cursor in strict mode must fail closed.
+    let empty_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let mut empty_probe = MockProbe {
+        tree_states: std::collections::HashMap::new(),
+        tree_state_calls: vec![],
+    };
+    let err = empty_engine
+        .detect_hash_reorg_ancestor_with(&mut empty_probe, 5000, &tip)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no stored block anchor"),
+        "expected fail-closed error, got: {err}"
+    );
+
+    // Subcase 4a: Sub-interval strict window records genesis snapshot 0 and window end.
+    let sub_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let h0 = [0x01u8; 32];
+    let h500 = [0x05u8; 32];
+    let tip500 = ChainTip {
+        height: 500,
+        hash: h500.to_vec(),
+        prev_hash: [0x04u8; 32].to_vec(),
+        ..Default::default()
+    };
+    let mut snap0_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(0, ServedBlockHash::Hash(h0))]),
+        tree_state_calls: vec![],
+    };
+    sub_engine
+        .record_window_end_anchors_with(
+            &mut snap0_probe,
+            WindowEndAnchorParams {
+                scan_end: 500,
+                tip: &tip500,
+                window_anchors: &[],
+            },
+        )
+        .await;
+    assert_eq!(snap0_probe.tree_state_calls, vec![0]);
+    let mut fork0_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(0, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let tip505 = ChainTip {
+        height: 505,
+        hash: vec![0x55; 32],
+        prev_hash: vec![0x54; 32],
+        ..Default::default()
+    };
+    let res = sub_engine
+        .detect_hash_reorg_ancestor_with(&mut fork0_probe, 500, &tip505)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork0_probe.tree_state_calls, vec![0]);
+
+    // Subcase 4b: Non-tip strict window records the window-end hash
+    // and the window's snapshot boundary so the next cycle checks that snapshot.
+    let nontip_engine = SyncEngine::new(
+        WalletDb::in_memory().unwrap(),
+        "http://127.0.0.1:9067",
+        vec![],
+        None,
+        0x01,
+        false,
+        true,
+        false,
+    );
+    let h3072 = [0x37u8; 32];
+    let h4095 = [0x45u8; 32];
+    let tip8000 = ChainTip {
+        height: 8000,
+        hash: vec![0x88; 32],
+        prev_hash: vec![0x87; 32],
+        ..Default::default()
+    };
+    let window_end = [(4095, h4095)];
+    let mut snap3072_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(3072, ServedBlockHash::Hash(h3072))]),
+        tree_state_calls: vec![],
+    };
+    nontip_engine
+        .record_window_end_anchors_with(
+            &mut snap3072_probe,
+            WindowEndAnchorParams {
+                scan_end: 4095,
+                tip: &tip8000,
+                window_anchors: &window_end,
+            },
+        )
+        .await;
+    let saved_anchors = nontip_engine.db.get_synced_block_anchors().unwrap();
+    assert!(saved_anchors.contains(&(3072, h3072)), "{saved_anchors:?}");
+    assert!(saved_anchors.contains(&(4095, h4095)), "{saved_anchors:?}");
+    let mut fork3072_probe = MockProbe {
+        tree_states: std::collections::HashMap::from([(3072, ServedBlockHash::Hash(fork))]),
+        tree_state_calls: vec![],
+    };
+    let res = nontip_engine
+        .detect_hash_reorg_ancestor_with(&mut fork3072_probe, 4095, &tip8000)
+        .await
+        .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(fork3072_probe.tree_state_calls, vec![3072]);
 }
 
 #[test]
@@ -1583,6 +1800,91 @@ async fn note_commitments_are_checked_at_the_tip() {
     assert_eq!(engine.db.leaf_position_for_test("tx2060"), Some(6));
 }
 
+#[tokio::test]
+async fn unverified_merkle_tail_downgrades_confirmed_tree_to_replayed() {
+    let heights = [0, 5, 1024, 2047, 2048, 2060, 2100, 2101];
+
+    // Subcase A: Previously Confirmed tree appends an unverified tip tail when
+    // GetTreeState(tip) returns NotServed/FailedPrecondition. Must downgrade to Replayed.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    assert!(!engine.db.merkle_from_genesis());
+
+    // Subcase B: Previously Confirmed tree appends a window reaching the tip, an
+    // earlier snapshot (2048) matches, and GetTreeState(2100) has a mismatched
+    // block_hash. Must still downgrade to Replayed rather than trusting the tail.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2100]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2040, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    let mut stale_tip = ScriptedChain::tip(2100);
+    stale_tip.hash = vec![0xEE; 32];
+    engine
+        .apply_note_commitments(&mut chain, 2040, 2100, &stale_tip)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    assert!(!engine.db.merkle_from_genesis());
+
+    // Subcase C: Recovery restores Confirmed once the tip is served and matches;
+    // a withheld coin in the unverified tail triggers a reset to Unknown.
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2101]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    engine
+        .apply_note_commitments(&mut chain, 2101, 2101, &ScriptedChain::tip(2101))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Confirmed);
+    assert!(engine.db.merkle_from_genesis());
+
+    let mut chain = ScriptedChain::new(&heights, &[0, 1024, 2048, 2101]);
+    let engine = engine_owning(&chain, &[2060]);
+    engine
+        .ensure_genesis_merkle(&mut chain, 2050, 2100)
+        .await
+        .unwrap();
+    chain.withheld = Some(2060);
+    engine
+        .apply_note_commitments(&mut chain, 2050, 2100, &ScriptedChain::tip(2100))
+        .await
+        .unwrap();
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Replayed);
+    let err = engine
+        .apply_note_commitments(&mut chain, 2101, 2101, &ScriptedChain::tip(2101))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match"), "{err}");
+    assert_eq!(engine.db.tree_origin(), TreeOrigin::Unknown);
+    assert!(!engine.db.merkle_from_genesis());
+}
+
 /// The server answers the outputs and the commitments separately.
 #[test]
 fn an_output_the_server_left_out_stops_the_sync() {
@@ -2033,4 +2335,312 @@ fn batch_open_blocks_rejects_non_32_byte_coin() {
     let sk = kp.secret.inner().to_repr().to_vec();
     let hits = trial::batch_open_blocks(&[sk.into()], &[block]);
     assert!(hits.is_empty(), "non-32-byte coin must never be accepted");
+}
+
+#[tokio::test]
+async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes() {
+    use darkfi_lightwalletd::cache::Cache;
+    use darkfi_lightwalletd::compact_block::{CompactBlock, CompactOutput, CompactTx};
+    use darkfi_lightwalletd::proto::dark_fi_light_wallet_server::DarkFiLightWalletServer;
+    use darkfi_lightwalletd::rpc_client::DarkfidRpcClient;
+    use darkfi_lightwalletd::server::LightWalletService;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct RecordPathLayer {
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
+    struct RecordPathService<S> {
+        inner: S,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S> tower::Layer<S> for RecordPathLayer {
+        type Service = RecordPathService<S>;
+        fn layer(&self, inner: S) -> Self::Service {
+            RecordPathService {
+                inner,
+                paths: Arc::clone(&self.paths),
+            }
+        }
+    }
+
+    impl<S, B> tower::Service<tonic::codegen::http::Request<B>> for RecordPathService<S>
+    where
+        S: tower::Service<tonic::codegen::http::Request<B>>,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = S::Future;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
+            self.paths
+                .lock()
+                .unwrap()
+                .push(req.uri().path().to_string());
+            self.inner.call(req)
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let note_coin = MerkleNode::from(pallas::Base::from(777u64)).to_bytes();
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "moonshine-n2-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )));
+    let cache = Cache::new(dir.0.to_str().unwrap()).unwrap();
+    for h in 0u32..=20 {
+        let txs = if h == 10 {
+            vec![CompactTx {
+                tx_hash: [0x11; 32],
+                outputs: vec![CompactOutput {
+                    coin: note_coin,
+                    encrypted_note: vec![],
+                    value_commit: vec![],
+                    token_commit: [0u8; 32],
+                    omr_clue: vec![],
+                    omr_metadata_enc: vec![],
+                    func_code: 3,
+                }],
+                nullifiers: vec![],
+                fee: 0,
+            }]
+        } else {
+            vec![]
+        };
+        let hash = *blake3::hash(&h.to_le_bytes()).as_bytes();
+        let prev_hash = if h == 0 {
+            [0u8; 32]
+        } else {
+            *blake3::hash(&(h - 1).to_le_bytes()).as_bytes()
+        };
+        cache
+            .insert_compact_block(&CompactBlock {
+                height: h,
+                hash,
+                prev_hash,
+                timestamp: 1_000 + u64::from(h),
+                txs,
+                dao_calls: vec![],
+                func_events: vec![],
+            })
+            .unwrap();
+    }
+    let genesis_hash = *blake3::hash(&0u32.to_le_bytes()).as_bytes();
+    let (_tip_tx, tip_rx) = tokio::sync::watch::channel(20u32);
+    let service = LightWalletService::new(
+        Arc::new(cache),
+        Arc::new(DarkfidRpcClient::new_simple(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )),
+        "testnet".into(),
+        0x01,
+        tip_rx,
+    );
+    let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let layer = RecordPathLayer {
+        paths: Arc::clone(&paths),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(s, _)| s), listener))
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .layer(layer)
+            .add_service(DarkFiLightWalletServer::new(service))
+            .serve_with_incoming(incoming)
+            .await;
+        drop(dir);
+    });
+    let url = format!("http://{addr}");
+
+    let make_engine = |strict_omr: bool| {
+        let db = WalletDb::in_memory().unwrap();
+        db.insert_note(
+            &hex::encode([0x11; 32]),
+            0,
+            100,
+            "DRK",
+            &[1u8; 32],
+            10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&note_coin),
+            None,
+            None,
+        )
+        .unwrap();
+        db.set_sync_height(20).unwrap();
+        // last_synced=20 is below the first snapshot interval, so the strict
+        // UnifOMR reorg check uses genesis snapshot 0. Seed the mock chain's
+        // block-0 hash so automatic Merkle rebuild runs under that invariant.
+        db.record_synced_block_hash(0, &genesis_hash).unwrap();
+        // Non-strict continuity at height 0 would fall back to GetBlockRange
+        // because genesis has no Money outputs. Keep the cursor hash so that
+        // subcase still asserts rebuilds never fetch unspent-note ranges.
+        if !strict_omr {
+            db.record_synced_block_hash(20, blake3::hash(&20u32.to_le_bytes()).as_bytes())
+                .unwrap();
+        }
+        SyncEngine::new(db, &url, vec![], None, 0x01, false, strict_omr, false)
+    };
+
+    // Subcase 1: sync_once automatic rebuild (both strict_omr=true and strict_omr=false)
+    for strict in [true, false] {
+        paths.lock().unwrap().clear();
+        let engine = make_engine(strict);
+        engine.sync_once().await.unwrap();
+        assert!(engine.db.merkle_from_genesis(), "strict={strict}");
+        let recorded = paths.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+            "sync_once (strict={strict}) leaked unspent note range via GetBlockRange: {recorded:?}"
+        );
+    }
+
+    // Subcase 2: send-style automatic rebuild_money_tree_from_genesis with strict_omr=true
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    engine.rebuild_money_tree_from_genesis().await.unwrap();
+    assert!(engine.db.merkle_from_genesis());
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "rebuild_money_tree_from_genesis leaked unspent note range via GetBlockRange: {recorded:?}"
+    );
+
+    // Subcase 3: direct restore_commitments_from_compact refuses when strict_omr=true
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    let mut client = LightwalletClient::new(&url, None).with_tor(false);
+    let err = engine
+        .restore_commitments_from_compact(&mut client)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("strict UnifOMR"),
+        "expected strict UnifOMR refusal, got: {err}"
+    );
+    assert!(
+        paths.lock().unwrap().is_empty(),
+        "refused restore_commitments_from_compact must issue zero RPCs"
+    );
+
+    // Subcase 4: explicit rebuild_money_tree_from_genesis_and_restore skips GetBlockRange
+    // in strict_omr=true mode and calls it only in strict_omr=false mode.
+    paths.lock().unwrap().clear();
+    let engine = make_engine(true);
+    engine
+        .rebuild_money_tree_from_genesis_and_restore()
+        .await
+        .unwrap();
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "explicit rebuild (strict=true) must not call GetBlockRange: {recorded:?}"
+    );
+
+    paths.lock().unwrap().clear();
+    let engine = make_engine(false);
+    engine
+        .rebuild_money_tree_from_genesis_and_restore()
+        .await
+        .unwrap();
+    let recorded = paths.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|p| p.ends_with("/GetBlockRange")),
+        "explicit rebuild (strict=false) should restore via GetBlockRange: {recorded:?}"
+    );
+}
+
+#[test]
+fn verify_rebuilt_tree_state_rejects_root_mismatch_and_empty_tree() {
+    use super::engine::verify_rebuilt_tree_state;
+    use crate::client::proto::TreeState;
+
+    fn encode_tree(t: &MerkleTree) -> Vec<u8> {
+        let mut out = Vec::new();
+        darkfi_serial::Encodable::encode(t, &mut out).unwrap();
+        out
+    }
+
+    let mut local = genesis_money_tree();
+    local.append(MerkleNode::from(pallas::Base::from(111u64)));
+    let mut server_diff = genesis_money_tree();
+    server_diff.append(MerkleNode::from(pallas::Base::from(222u64)));
+
+    // Matching non-empty roots succeed.
+    let matching = TreeState {
+        height: 42,
+        tree_data: encode_tree(&local),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    verify_rebuilt_tree_state(&local, 42, &matching).unwrap();
+
+    // Mismatched non-empty roots must fail even with matching height and valid tree_data.
+    let mismatched = TreeState {
+        height: 42,
+        tree_data: encode_tree(&server_diff),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &mismatched).unwrap_err();
+    assert!(
+        err.contains("does not match LWD GetTreeState at tip 42"),
+        "{err}"
+    );
+
+    // Empty tree (no dummy/coin leaves) must fail against a non-empty server tree.
+    let empty_tree = MerkleTree::new(u32::MAX as usize);
+    let err = verify_rebuilt_tree_state(&empty_tree, 42, &matching).unwrap_err();
+    assert!(
+        err.contains("does not match LWD GetTreeState at tip 42"),
+        "{err}"
+    );
+
+    // Height mismatch must fail.
+    let wrong_height = TreeState {
+        height: 41,
+        tree_data: encode_tree(&local),
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &wrong_height).unwrap_err();
+    assert!(err.contains("returned height 41"), "{err}");
+
+    // Undecodable tree_data must fail.
+    let bad_data = TreeState {
+        height: 42,
+        tree_data: vec![0xFF],
+        block_hash: vec![0xAA; 32],
+        ..Default::default()
+    };
+    let err = verify_rebuilt_tree_state(&local, 42, &bad_data).unwrap_err();
+    assert!(err.contains("Failed to decode LWD GetTreeState"), "{err}");
 }
