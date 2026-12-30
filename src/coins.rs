@@ -247,7 +247,7 @@ mod tests {
         let enc = AeadEncryptedNote::encrypt(&note, &kp.public, &mut rand_core::OsRng).unwrap();
         let note_len = darkfi_serial::serialize(&enc).len();
         assert!(
-            note_len <= darkfi_lightwalletd::unifomr::MAX_PIR_NOTE_BYTES,
+            note_len <= blackhawk_unifomr::MAX_PIR_NOTE_BYTES,
             "note {note_len} B"
         );
         let metadata = crate::memo::build_omr_memo(
@@ -261,7 +261,7 @@ mod tests {
             .unwrap()
             .len();
         assert!(
-            meta_len <= darkfi_lightwalletd::unifomr::MAX_PIR_METADATA_BYTES,
+            meta_len <= blackhawk_unifomr::MAX_PIR_METADATA_BYTES,
             "metadata {meta_len} B"
         );
     }

@@ -32,7 +32,7 @@ In scope:
 
 - Moonshine CLI wallet binary and local storage (`SQLCipher`, `MSK2` secret wrapping, `user_version` fail-closed guards)
 - Transport security (embedded Arti Tor routing, isolated circuits, leaf SHA-256 TLS pinning, `X25519MLKEM768` handshake, clearnet refusal)
-- Sync integrity and privacy (padded range enforcement, reorg detection, checkpoint authentication, Merkle rebuild verification, UnifOMR v3 strict mode and fixed-shape Batch PIR)
+- Sync integrity and privacy (padded range enforcement, reorg detection, checkpoint authentication, Merkle rebuild verification, UnifOMR v4 and fixed-shape compact PIR)
 - Transaction building, clue attachment, and broadcast verification
 
 For architecture details, trust boundaries, and explicit non-goals, see [`docs/security-threat-model.md`](docs/security-threat-model.md).

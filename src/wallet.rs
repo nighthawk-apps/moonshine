@@ -32,13 +32,9 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Domain separation for `RegisterCluePublicKey` ownership proofs.
-/// The signed message binds the network byte and `key_version`.
-const CLUE_PK_OWNERSHIP_DOMAIN: &[u8] = b"DarkFi-UnifOMR-CluePK";
-
-/// Sign `RegisterCluePublicKey` with the payment [`SecretKey`] (Schnorr + darkfi-serial).
+/// Sign a UnifOMR v4 clue-key ownership proof with the payment [`SecretKey`].
 ///
-/// Message: `domain || network || key_version (u64 LE) || payment_pubkey || clue_public_key`.
+/// Signed bytes are defined by [`blackhawk_unifomr::clue_pk_ownership_message`].
 pub fn sign_clue_pk_ownership(
     payment_sk: &SecretKey,
     network: u8,
@@ -47,208 +43,49 @@ pub fn sign_clue_pk_ownership(
     clue_public_key: &[u8],
 ) -> Vec<u8> {
     use darkfi_sdk::crypto::schnorr::SchnorrSecret;
-    use darkfi_serial::serialize;
-    let mut msg = Vec::with_capacity(
-        CLUE_PK_OWNERSHIP_DOMAIN.len() + 9 + payment_pubkey.len() + clue_public_key.len(),
+    let msg = blackhawk_unifomr::clue_pk_ownership_message(
+        network,
+        key_version,
+        payment_pubkey,
+        clue_public_key,
     );
-    msg.extend_from_slice(CLUE_PK_OWNERSHIP_DOMAIN);
-    msg.push(network);
-    msg.extend_from_slice(&key_version.to_le_bytes());
-    msg.extend_from_slice(payment_pubkey);
-    msg.extend_from_slice(clue_public_key);
-    let sig = payment_sk.sign(&msg);
-    serialize(&sig)
+    darkfi_serial::serialize(&payment_sk.sign(&msg))
 }
 
-/// Clue-key version on every registration.
-///
-/// The clue key is derived from the wallet secret and does not rotate, so
-/// this stays 1.
-pub const CLUE_KEY_VERSION: u64 = 1;
-
-/// Session-scoped clue-registration ids. Oldest insert is dropped at `cap`.
-/// Updating an already-present id does not refresh FIFO position.
-const MAX_CLUE_REG_CACHE: usize = 10_000;
-
-struct BoundedIdSet {
-    map: std::collections::HashMap<[u8; 32], u64>,
-    order: std::collections::VecDeque<[u8; 32]>,
-    cap: usize,
-}
-
-impl BoundedIdSet {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            map: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    fn new() -> Self {
-        Self::with_capacity(MAX_CLUE_REG_CACHE)
-    }
-
-    fn contains_fresh(&self, id: &[u8; 32], now: u64) -> bool {
-        self.map
-            .get(id)
-            .copied()
-            .is_some_and(|at| clue_timestamp_is_fresh(at, now))
-    }
-
-    fn insert_at(&mut self, id: [u8; 32], at: u64) {
-        if at == 0 {
-            return;
-        }
-        if self.map.len() >= self.cap
-            && !self.map.contains_key(&id)
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.map.remove(&oldest);
-        }
-        if self.map.insert(id, at).is_none() {
-            self.order.push_back(id);
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-}
-
-static CLUE_PK_REGISTERED: std::sync::OnceLock<std::sync::Mutex<BoundedIdSet>> =
-    std::sync::OnceLock::new();
-
-fn clue_reg_cache() -> &'static std::sync::Mutex<BoundedIdSet> {
-    CLUE_PK_REGISTERED.get_or_init(|| std::sync::Mutex::new(BoundedIdSet::new()))
-}
-
-fn normalize_server_url(server_url: &str) -> &str {
-    server_url.trim().trim_end_matches('/')
-}
-
-fn clue_registration_id(
-    server_url: &str,
+/// Verify a UnifOMR v4 clue-key ownership proof against a 32-byte payment key.
+pub fn verify_clue_pk_ownership(
     network: u8,
-    pay_pk: &[u8; 32],
-    clue_pk: &[u8],
-) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("moonshine clue-reg v2");
-    let url = normalize_server_url(server_url);
-    h.update(&(url.len() as u64).to_le_bytes());
-    h.update(url.as_bytes());
-    h.update(&[network]);
-    h.update(pay_pk);
-    h.update(clue_pk);
-    *h.finalize().as_bytes()
-}
-
-pub fn clue_already_registered(
-    server_url: &str,
-    network: u8,
-    pay_pk: &[u8; 32],
-    clue_pk: &[u8],
-) -> bool {
-    let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
-    let now = unix_now();
-    clue_reg_cache()
-        .lock()
-        .map(|s| s.contains_fresh(&id, now))
-        .unwrap_or(false)
-}
-
-pub fn mark_clue_registered(server_url: &str, network: u8, pay_pk: &[u8; 32], clue_pk: &[u8]) {
-    let now = unix_now();
-    if now == 0 {
-        return;
+    key_version: u64,
+    payment_pubkey: &[u8; 32],
+    clue_public_key: &[u8],
+    ownership_proof: &[u8],
+) -> Result<(), String> {
+    use darkfi_sdk::crypto::PublicKey;
+    use darkfi_sdk::crypto::schnorr::{SchnorrPublic, Signature};
+    if key_version == 0 {
+        return Err("clue key_version 0 is rejected".into());
     }
-    let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
-    if let Ok(mut s) = clue_reg_cache().lock() {
-        s.insert_at(id, now);
+    if ownership_proof.len() != blackhawk_unifomr::OWNERSHIP_PROOF_LEN {
+        return Err(format!(
+            "ownership proof is {} bytes (expected {})",
+            ownership_proof.len(),
+            blackhawk_unifomr::OWNERSHIP_PROOF_LEN
+        ));
     }
-}
-
-/// Age at which a durable registration mark stops counting. lightwalletd may
-/// evict an entry that was not refreshed for 7 days (`CLUE_KEY_STALE_SECS`), and
-/// a server whose directory was reset has none, so this must stay well below that.
-const CLUE_REG_REFRESH_SECS: u64 = 3 * 86_400;
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// Whether a registration timestamp still counts at `now`. `now == 0` or
-/// `registered_at == 0` (clock unavailable / unset) is never fresh.
-fn clue_timestamp_is_fresh(registered_at: u64, now: u64) -> bool {
-    now > 0
-        && registered_at > 0
-        && now
-            .checked_sub(registered_at)
-            .is_some_and(|age| age < CLUE_REG_REFRESH_SECS)
-}
-
-/// Whether a stored mark (registration time, unix seconds as 8 LE bytes) still
-/// counts at `now`. A mark in the future, zero, or without a time as 3.3.2 and
-/// older wrote it, does not.
-fn clue_mark_is_fresh(mark: &[u8], now: u64) -> bool {
-    <[u8; 8]>::try_from(mark).is_ok_and(|at| clue_timestamp_is_fresh(u64::from_le_bytes(at), now))
-}
-
-/// Wallet-DB meta key for a durable UnifOMR registration mark (survives CLI restarts).
-fn clue_reg_meta_key(server_url: &str, network: u8, pay_pk: &[u8; 32], clue_pk: &[u8]) -> String {
-    let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
-    format!("clue_reg_v3:{}", hex::encode(id))
-}
-
-/// Session cache **or** durable wallet meta — each `moonshine` CLI process is fresh,
-/// so UnifOMR stress loops must not re-hit `RegisterCluePublicKey` every invocation.
-pub fn clue_already_registered_db(
-    db: &crate::db::WalletDb,
-    server_url: &str,
-    network: u8,
-    pay_pk: &[u8; 32],
-    clue_pk: &[u8],
-) -> bool {
-    let now = unix_now();
-    if now == 0 {
-        return false;
+    let pk = PublicKey::from_bytes(*payment_pubkey)
+        .map_err(|e| format!("invalid payment pubkey: {e}"))?;
+    let sig: Signature = darkfi_serial::deserialize(ownership_proof)
+        .map_err(|e| format!("invalid ownership proof encoding: {e}"))?;
+    let msg = blackhawk_unifomr::clue_pk_ownership_message(
+        network,
+        key_version,
+        payment_pubkey,
+        clue_public_key,
+    );
+    if !pk.verify(&msg, &sig) {
+        return Err("clue public key ownership proof verification failed".into());
     }
-    if clue_already_registered(server_url, network, pay_pk, clue_pk) {
-        return true;
-    }
-    let id = clue_registration_id(server_url, network, pay_pk, clue_pk);
-    let key = clue_reg_meta_key(server_url, network, pay_pk, clue_pk);
-    match db.get_meta(&key) {
-        Ok(Some(mark)) if clue_mark_is_fresh(&mark, now) => {
-            if let Ok(bytes) = <[u8; 8]>::try_from(mark.as_slice()) {
-                let at = u64::from_le_bytes(bytes);
-                if let Ok(mut s) = clue_reg_cache().lock() {
-                    s.insert_at(id, at);
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-pub fn mark_clue_registered_db(
-    db: &crate::db::WalletDb,
-    server_url: &str,
-    network: u8,
-    pay_pk: &[u8; 32],
-    clue_pk: &[u8],
-) {
-    let now = unix_now();
-    if now == 0 {
-        return;
-    }
-    mark_clue_registered(server_url, network, pay_pk, clue_pk);
-    let key = clue_reg_meta_key(server_url, network, pay_pk, clue_pk);
-    let _ = db.set_meta(&key, &now.to_le_bytes());
+    Ok(())
 }
 
 /// Birthday for a freshly created wallet: the greatest multiple of 1000
@@ -538,6 +375,7 @@ impl Wallet {
     }
 
     /// Max wallet pubkeys registered for UnifOMR clue PK (sub-address cap).
+    #[cfg(test)]
     pub const MAX_OMR_DETECT_PUBKEYS: usize = 16;
 
     /// Map config network string to SDK `Network`.
@@ -570,50 +408,43 @@ impl Wallet {
         }
     }
 
-    /// Build paper UnifOMR detection key (BFV Enc of RLWE sk_clue coeffs).
-    pub fn derive_unifomr_detection_key(&self, network: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        let secret = self.wallet_secret_bytes()?;
-        let net = Self::network_byte(network);
-        let client = darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(&*secret, net)?;
-        Ok(client.build_detection_key(net)?)
-    }
-
-    /// UnifOMR clue public key for one payment address.
+    /// UnifOMR v4 clue public key for one payment address.
     ///
     /// Every address gets its own RLWE public key under the wallet's single
-    /// clue secret (same as the Nighthawk apps), so the clue directory cannot
-    /// link a wallet's sub-addresses, while one detection key still covers all.
+    /// clue secret, so the directory cannot link a wallet's sub-addresses while
+    /// one detection key covers all of them.
     pub fn clue_public_key_for(
         &self,
         network: &str,
         payment_pubkey: &[u8; 32],
-    ) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, Box<dyn Error>> {
+    ) -> Result<blackhawk_unifomr::RlwePublicKey, Box<dyn Error>> {
         let secret = self.wallet_secret_bytes()?;
         let net = Self::network_byte(network);
-        let (_sk, pk) =
-            darkfi_lightwalletd::unifomr::clue_keypair_for_address(&*secret, net, payment_pubkey)?;
+        let (_sk, pk) = blackhawk_unifomr::clue_keypair_for_address(&*secret, net, payment_pubkey)?;
         Ok(pk)
     }
 
     /// Serialized [`Self::clue_public_key_for`], as `RegisterCluePublicKey` sends it.
+    #[cfg(test)]
     pub fn unifomr_clue_public_key(
         &self,
         network: &str,
         payment_pubkey: &[u8; 32],
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let pk = self.clue_public_key_for(network, payment_pubkey)?;
-        Ok(darkfi_lightwalletd::unifomr::serialize_public_key(&pk))
+        Ok(blackhawk_unifomr::serialize_public_key(&pk))
     }
 
     /// Clue key for this wallet's own change and fee outputs (default address).
     pub fn own_clue_public_key(
         &self,
         network: &str,
-    ) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, Box<dyn Error>> {
+    ) -> Result<blackhawk_unifomr::RlwePublicKey, Box<dyn Error>> {
         self.clue_public_key_for(network, &self.default_pubkey_bytes()?)
     }
 
     /// Collect recipient pubkeys for OMR: default first, then others, capped at 16.
+    #[cfg(test)]
     pub fn recipient_pubkeys_for_omr(&self) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
         use darkfi_sdk::crypto::{PublicKey, SecretKey};
 
@@ -870,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unifomr_detection_key_derivation() {
+    fn test_unifomr_clue_key_derivation_and_ownership_proof() {
         let words: Vec<String> = vec![
             "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract",
             "absurd", "abuse", "access", "accident", "account", "accuse", "achieve", "acid",
@@ -894,11 +725,15 @@ mod tests {
             db,
         };
 
-        let dk = wallet.derive_unifomr_detection_key("testnet").unwrap();
-        assert!(!dk.is_empty(), "UnifOMR detection key must be non-empty");
         let pay = wallet.default_pubkey_bytes().unwrap();
         let pk = wallet.unifomr_clue_public_key("testnet", &pay).unwrap();
-        assert!(!pk.is_empty(), "UnifOMR clue public key must be non-empty");
+        assert_eq!(pk.len(), blackhawk_unifomr::CLUE_PK_WIRE_LEN);
+        let proof = sign_clue_pk_ownership(&sk, 0x01, 1, &pay, &pk);
+        assert_eq!(proof.len(), blackhawk_unifomr::OWNERSHIP_PROOF_LEN);
+        verify_clue_pk_ownership(0x01, 1, &pay, &pk, &proof).unwrap();
+        assert!(verify_clue_pk_ownership(0x00, 1, &pay, &pk, &proof).is_err());
+        assert!(verify_clue_pk_ownership(0x01, 2, &pay, &pk, &proof).is_err());
+        assert!(verify_clue_pk_ownership(0x01, 0, &pay, &pk, &proof).is_err());
         // Another address gets a different, unlinkable clue key.
         let other = wallet
             .unifomr_clue_public_key("testnet", &[7u8; 32])
@@ -969,73 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clue_registration_session_cache() {
-        let pk = [0x11u8; 32];
-        let clue = vec![0x22u8; 8];
-        let url_a = "https://lwd-a.example/";
-        let url_a_norm = "https://lwd-a.example";
-        let url_b = "https://lwd-b.example";
-        assert!(!clue_already_registered(url_a, 1, &pk, &clue));
-        mark_clue_registered(url_a, 1, &pk, &clue);
-        assert!(clue_already_registered(url_a_norm, 1, &pk, &clue));
-        assert!(
-            !clue_already_registered(url_b, 1, &pk, &clue),
-            "different server_url must not collide"
-        );
-        assert!(
-            !clue_already_registered(url_a, 0, &pk, &clue),
-            "different network must not collide"
-        );
-    }
-
-    #[test]
-    fn test_clue_registration_persists_in_wallet_meta() {
-        let db = WalletDb::in_memory().unwrap();
-        let pk = [0x33u8; 32];
-        let clue = vec![0x44u8; 8];
-        let url = "https://lwd-meta.example";
-        assert!(!clue_already_registered_db(&db, url, 1, &pk, &clue));
-        mark_clue_registered_db(&db, url, 1, &pk, &clue);
-        assert!(clue_already_registered_db(&db, url, 1, &pk, &clue));
-        assert!(!clue_already_registered_db(
-            &db,
-            "https://lwd-other.example",
-            1,
-            &pk,
-            &clue
-        ));
-        let key = clue_reg_meta_key(url, 1, &pk, &clue);
-        assert!(db.get_meta(&key).unwrap().is_some());
-    }
-
-    /// lightwalletd can drop a directory entry, so a mark must expire: otherwise
-    /// UnifOMR senders never find this wallet again.
-    #[test]
-    fn clue_registration_marks_expire() {
-        let now = 1_800_000_000u64;
-        let at = |t: u64| t.to_le_bytes();
-        assert!(clue_mark_is_fresh(&at(now), now));
-        assert!(clue_mark_is_fresh(
-            &at(now - CLUE_REG_REFRESH_SECS + 1),
-            now
-        ));
-        assert!(!clue_mark_is_fresh(&at(now - CLUE_REG_REFRESH_SECS), now));
-        assert!(!clue_mark_is_fresh(&at(now + 60), now));
-        // M13: now == 0 or registered_at == 0 is never fresh.
-        assert!(!clue_mark_is_fresh(&at(0), 0));
-        assert!(!clue_mark_is_fresh(&at(now), 0));
-        assert!(!clue_mark_is_fresh(&at(0), now));
-        const { assert!(CLUE_REG_REFRESH_SECS < 7 * 86_400) };
-
-        // The mark 3.3.2 and older wrote has no time: register again.
-        let db = WalletDb::in_memory().unwrap();
-        let (pk, clue, url) = ([0x55u8; 32], vec![0x66u8; 8], "https://lwd-old.example");
-        db.set_meta(&clue_reg_meta_key(url, 1, &pk, &clue), &[1u8])
-            .unwrap();
-        assert!(!clue_already_registered_db(&db, url, 1, &pk, &clue));
-    }
-
-    #[test]
     fn wallet_list_skips_sidecar_files() {
         let files = [
             "main.db",
@@ -1068,30 +836,6 @@ mod tests {
         assert!(Wallet::validate_wallet_name("main.db").is_ok());
         assert!(Wallet::open("../evil").is_err());
         assert!(Wallet::delete("../evil").is_err());
-    }
-
-    #[test]
-    fn bounded_id_set_fifo_evicts_oldest_insert() {
-        let mut cache = BoundedIdSet::with_capacity(2);
-        let a = [0x01u8; 32];
-        let b = [0x02u8; 32];
-        let c = [0x03u8; 32];
-        let now = 1_800_000_000u64;
-        cache.insert_at(a, now);
-        cache.insert_at(b, now);
-        cache.insert_at(a, now + 1); // update must not refresh FIFO position
-        cache.insert_at(c, now);
-        assert_eq!(cache.len(), 2);
-        assert!(
-            !cache.contains_fresh(&a, now + 1),
-            "oldest insert was a, even after update"
-        );
-        assert!(cache.contains_fresh(&b, now));
-        assert!(cache.contains_fresh(&c, now));
-        // M13: session cache entries expire after CLUE_REG_REFRESH_SECS and reject now == 0.
-        assert!(!cache.contains_fresh(&b, 0));
-        assert!(!cache.contains_fresh(&b, now + CLUE_REG_REFRESH_SECS));
-        assert!(cache.contains_fresh(&b, now + CLUE_REG_REFRESH_SECS - 1));
     }
 
     #[test]

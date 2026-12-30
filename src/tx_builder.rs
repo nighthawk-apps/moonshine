@@ -307,6 +307,8 @@ pub struct BuiltTransfer {
     pub self_output_indices: Vec<u32>,
     /// Total number of non-tx-local outputs in the transaction (transfer + optional fee).
     pub total_outputs: u32,
+    /// Outgoing recipient payment notices paired with their final compact output index.
+    pub recipient_notices: Vec<(u32, blackhawk_chat_frames::PaymentNotice)>,
 }
 
 /// Compact output indexes (skipping tx-local coins) that belong to `secret`,
@@ -514,9 +516,26 @@ pub async fn build_transaction_extended(
 
     shuffle_osrng(&mut tagged_outputs);
     let change_output_idx = tagged_outputs.iter().position(|(_, _, is_chg)| *is_chg);
+    let mut recipient_notice_by_coin: std::collections::HashMap<
+        [u8; 32],
+        blackhawk_chat_frames::PaymentNotice,
+    > = std::collections::HashMap::new();
     let mut outputs = Vec::with_capacity(tagged_outputs.len());
     let mut output_memos = Vec::with_capacity(tagged_outputs.len());
-    for (out, memo, _) in tagged_outputs {
+    for (out, memo, is_chg) in tagged_outputs {
+        if !is_chg {
+            let attrs = darkfi_money_contract::model::CoinAttributes {
+                public_key: out.public_key,
+                value: out.value,
+                token_id: out.token_id,
+                spend_hook: out.spend_hook,
+                user_data: out.user_data,
+                blind: out.blind,
+            };
+            if let Some(notice) = crate::chat_interop::describe_output(0, &attrs) {
+                recipient_notice_by_coin.insert(attrs.to_coin().to_bytes(), notice);
+            }
+        }
         outputs.push(out);
         output_memos.push(memo);
     }
@@ -743,12 +762,24 @@ pub async fn build_transaction_extended(
         let tx = tx_builder.build_signed()?;
         let (self_output_indices, total_outputs) =
             self_output_indices(&params.outputs, &keypair.secret, true);
+        let recipient_notices = params
+            .outputs
+            .iter()
+            .filter(|o| !o.tx_local)
+            .enumerate()
+            .filter_map(|(idx, o)| {
+                recipient_notice_by_coin
+                    .remove(&o.coin.to_bytes())
+                    .map(|notice| (idx as u32, notice))
+            })
+            .collect();
         Ok(BuiltTransfer {
             tx,
             spent_commitments,
             spent_nullifiers,
             self_output_indices,
             total_outputs,
+            recipient_notices,
         })
     } else {
         // No fee call — build transaction with just the transfer call.
@@ -756,12 +787,24 @@ pub async fn build_transaction_extended(
         let tx = tx_builder.build_signed()?;
         let (self_output_indices, total_outputs) =
             self_output_indices(&params.outputs, &keypair.secret, false);
+        let recipient_notices = params
+            .outputs
+            .iter()
+            .filter(|o| !o.tx_local)
+            .enumerate()
+            .filter_map(|(idx, o)| {
+                recipient_notice_by_coin
+                    .remove(&o.coin.to_bytes())
+                    .map(|notice| (idx as u32, notice))
+            })
+            .collect();
         Ok(BuiltTransfer {
             tx,
             spent_commitments,
             spent_nullifiers,
             self_output_indices,
             total_outputs,
+            recipient_notices,
         })
     }
 }

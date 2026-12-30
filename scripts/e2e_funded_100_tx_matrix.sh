@@ -3,8 +3,7 @@
 # Default `moonshine sync` is trial decryption. `--force-trial` below forces a full pass.
 #
 # Sends from moonshine e2e_alice (funded) cycling recipients across published
-# Nighthawk client addresses + e2e_bob. Odd txs omit UnifOMR (--no-omr = TD);
-# even txs include UnifOMR clues. Logs explorer URLs and verifies bob receives
+# Nighthawk client addresses + e2e_bob. Logs explorer URLs and verifies bob receives
 # after sync for bob-bound txs.
 #
 # Prerequisites: local LWD :9067 + darkfid :18345 (or override SERVER).
@@ -73,10 +72,9 @@ for ((i=0; i<COUNT; i++)); do
   memo="e2e015-$i-$name"
   send_args=(tx send --to "$to" --amount "$AMOUNT" --fee "$FEE" --memo "$memo")
   if (( i % 2 == 0 )); then
-    mode="UnifOMR"
+    mode="UnifOMR-v4"
   else
     mode="TrialDecrypt"
-    send_args+=(--no-omr)
   fi
   echo "" | tee -a "$LOG"
   echo "[$i/$COUNT] → $name ($mode) $to" | tee -a "$LOG"

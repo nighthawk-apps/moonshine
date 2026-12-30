@@ -43,9 +43,6 @@ pub struct SendArgs {
     /// Split the recipient output into two equal coins (value + fee reserve).
     #[arg(long)]
     half_split: bool,
-    /// Omit UnifOMR clue so the recipient must trial-decrypt (normal note).
-    #[arg(long)]
-    no_omr: bool,
     /// Build and reserve inputs but do not broadcast (hex for `tx broadcast`).
     #[arg(long)]
     no_broadcast: bool,
@@ -65,7 +62,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         memo,
         fee,
         half_split,
-        no_omr,
         no_broadcast,
         spend_hook,
         user_data,
@@ -271,8 +267,8 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         input_total.saturating_sub(amount_atomic)
     };
 
-    // UnifOMR clue from the recipient-signed directory entry (GetClueKeyBucket → build_omr_clue_from_pk).
-    // `--no-omr` skips the clue so the recipient discovers via trial decrypt.
+    // UnifOMR v4 clue key from local imported keys (zero RPCs) or the full
+    // directory snapshot (`GetClueDirectoryInfo`/`GetClueDirectorySnapshot`).
     let recipient_pk: [u8; 32] = to_bytes
         .as_slice()
         .try_into()
@@ -292,49 +288,29 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         })?;
 
     let network_byte = wallet::Wallet::network_byte(&config.network);
-    let recipient_clue_pk = if no_omr || !config.experimental_unifomr {
-        if config.experimental_unifomr {
-            println!("Sending without UnifOMR clue (recipient must trial-decrypt).");
-        }
+    let recipient_clue_pk = if !config.unifomr_v4 {
         None
     } else {
-        // UnifOMR: look the recipient up by directory bucket (the server
-        // learns only the bucket) and accept only a key the recipient signed
-        // with their payment key. A separate circuit from SendTransaction.
+        // Separate client so Tor isolates the lookup circuit from SendTransaction.
         let mut lookup = crate::client::LightwalletClient::new(
             &config.server_url,
             config.tls_pin_sha256.clone(),
         )
         .with_tor(config.use_tor);
-        match lookup.lookup_clue_key(&recipient_pk).await {
-            Ok(Some(entry)) => {
-                match verified_unifomr_clue_pk(network_byte, &recipient_pk, &entry) {
-                    Ok(pk) => Some(pk),
-                    Err(e) => {
-                        return Err(format!(
-                            "UnifOMR clue key rejected ({e}). \
-                             Use `tx send --no-omr`; the recipient receives \
-                             it through trial decryption."
-                        )
-                        .into());
-                    }
-                }
-            }
-            Ok(None) => {
-                println!(
-                    "Recipient has no UnifOMR clue key on this server; sending without a clue \
-                     (they receive it through trial decryption)."
-                );
-                None
-            }
-            Err(e) => {
-                return Err(format!(
-                    "UnifOMR clue PK lookup failed: {}",
-                    sync::redact_sync_error(&e.to_string())
-                )
-                .into());
-            }
+        let key = crate::clue_keys::resolve_clue_key(
+            Some(&w.db),
+            network_byte,
+            &recipient_pk,
+            &mut lookup,
+        )
+        .await?;
+        if key.is_none() {
+            println!(
+                "No UnifOMR v4 clue key known for recipient; attaching a nobody clue \
+                 (they receive it through trial decryption or an NHPAY1: notice)."
+            );
         }
+        key
     };
 
     println!("╔════════════════════════════════════════════════╗");
@@ -369,10 +345,12 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             m.chars().take(32).collect::<String>()
         );
     }
-    if recipient_clue_pk.is_none() {
+    if !config.unifomr_v4 {
         println!("║  OMR:     none (trial-decrypt receive)        ║");
+    } else if recipient_clue_pk.is_some() {
+        println!("║  OMR:     UnifOMR v4 (0x06) ✓                 ║");
     } else {
-        println!("║  OMR:     UnifOMR (0x05) ✓                    ║");
+        println!("║  OMR:     UnifOMR v4 (nobody clue)            ║");
     }
     println!("╠════════════════════════════════════════════════╣");
     println!("╚════════════════════════════════════════════════╝");
@@ -403,7 +381,7 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
             config.tls_pin_sha256.clone(),
             network_byte,
             false,
-            true,
+            config.unifomr_v4,
             config.use_tor,
         )
         .with_network(&config.network);
@@ -484,22 +462,6 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     let wallet_secret = darkfi_sdk::crypto::SecretKey::from_bytes(*wallet_secret_bytes)
         .map_err(|e| format!("Invalid wallet secret: {e:?}"))?;
 
-    // Build OMR metadata (plaintext) and encrypt for the recipient.
-    let omr_metadata_enc = if no_omr || !config.experimental_unifomr {
-        Vec::new()
-    } else {
-        use darkfi_sdk::crypto::pasta_prelude::PrimeField;
-        let secret_bytes: [u8; 32] = wallet_secret.inner().to_repr();
-        let recipient_pk_bytes = recipient_pubkey.to_bytes();
-        let metadata = crate::memo::build_omr_memo(
-            &secret_bytes,
-            &recipient_pk_bytes,
-            memo.as_deref(),
-            Some(crate::memo::SCHEME_UNIFOMR),
-        )?;
-        crate::memo::encrypt_omr_metadata(&metadata, &recipient_pubkey)?
-    };
-
     let built = crate::tx_builder::build_transaction_extended(
         amount_atomic,
         fee_atomic,
@@ -519,6 +481,22 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
     )
     .await?;
     let tx = built.tx;
+
+    // Persist outgoing NHPAY1: notice(s) before broadcast so `moonshine notice export <tx_hash>`
+    // works even when `--no-broadcast` is set or a post-broadcast check fails.
+    let (hint_height, _) = w.db.get_sync_state().unwrap_or((0, 0));
+    let now = sync::unix_now();
+    let tx_hash_str = format!("{}", tx.hash());
+    for (out_idx, mut notice) in built.recipient_notices {
+        notice.network = network_byte;
+        notice.tx_hash = tx.hash().0;
+        notice.hint_height = hint_height;
+        if let Err(e) =
+            w.db.save_sent_notice(&tx_hash_str, out_idx, &notice.to_bytes(), now)
+        {
+            eprintln!("Warning: failed to save payment notice metadata: {e}");
+        }
+    }
 
     use darkfi_serial::Encodable;
     let mut tx_data = Vec::new();
@@ -542,27 +520,62 @@ pub async fn run(wallet_name: &str, config: &Config, args: SendArgs) -> Result<(
         "",
     );
 
-    // Change, fee, and any split recipient outputs each get a fresh clue ciphertext.
-    // `--no-omr` and a wallet that is not on UnifOMR attach nothing.
-    let (payment_index, omr_clue, extra_omr_clues) = if config.experimental_unifomr && !no_omr {
+    // With UnifOMR v4 on, every visible output carries a valid v4 clue (using a
+    // random nobody-clue when a recipient key is unavailable). With v4 off,
+    // zero clues are attached.
+    let (payment_index, omr_clue, extra_omr_clues) = if config.unifomr_v4 {
         let own_pk = w.own_clue_public_key(&config.network).ok();
+        // Outputs this wallet can open with a DAO notes key, including a
+        // treasury deposit, get this wallet's clue. Other members do not
+        // detect that clue.
+        let mut self_indices = built.self_output_indices.clone();
+        let clue_secrets = crate::ops_dispatch::collect_clue_secrets(&w)?;
+        for (idx, coin, note) in crate::ops_dispatch::visible_money_output_notes(&tx).await? {
+            if !self_indices.contains(&idx)
+                && clue_secrets.iter().any(|secret| {
+                    crate::ops_dispatch::decrypt_verified_money_note(&coin, &note, secret).is_some()
+                })
+            {
+                self_indices.push(idx);
+            }
+        }
         build_omr_clues(
             recipient_clue_pk.as_ref(),
             own_pk.as_ref(),
-            &built.self_output_indices,
+            &self_indices,
             built.total_outputs,
-        )
+        )?
     } else {
         (0, Vec::new(), Vec::new())
     };
     let has_omr_clues = !omr_clue.is_empty() || !extra_omr_clues.is_empty();
 
+    // Build encrypted OMR metadata binding the primary clue hash.
+    let omr_metadata_enc = if !config.unifomr_v4 {
+        Vec::new()
+    } else {
+        use darkfi_sdk::crypto::pasta_prelude::PrimeField;
+        let secret_bytes: [u8; 32] = wallet_secret.inner().to_repr();
+        let recipient_pk_bytes = recipient_pubkey.to_bytes();
+        let mut metadata = crate::memo::build_omr_memo(
+            &secret_bytes,
+            &recipient_pk_bytes,
+            memo.as_deref(),
+            Some(crate::memo::SCHEME_UNIFOMR),
+        )?;
+        metadata.extend_from_slice(b"|CLUE|");
+        metadata.extend_from_slice(blake3::hash(&omr_clue).as_bytes());
+        crate::memo::encrypt_omr_metadata(&metadata, &recipient_pubkey)?
+    };
+
     if omr_clue.is_empty() {
         println!("(No OMR clue — recipient will trial-decrypt)");
     } else {
         println!(
-            "UnifOMR clue built from directory PK ({} bytes)",
-            omr_clue.len()
+            "UnifOMR v4 clue attached at output {} ({} bytes, {} extra clue(s))",
+            payment_index,
+            omr_clue.len(),
+            extra_omr_clues.len()
         );
     }
 
@@ -774,84 +787,44 @@ pub(crate) fn payment_indices_from_self(self_indexes: &[u32], total_outputs: u32
         .collect()
 }
 
-/// Build primary `(payment_index, omr_clue)` and `extra_omr_clues` for a send.
+/// Build primary `(payment_index, omr_clue)` and sorted `extra_omr_clues`
+/// for a UnifOMR v4 transfer.
 ///
-/// The first non-self output gets the primary recipient clue (`omr_clue`).
-/// Any additional non-self outputs (e.g. `--half-split`) each receive a fresh
-/// recipient clue ciphertext in `extra_omr_clues`. Self outputs (change / fee)
-/// other than `primary_index` each receive a fresh self clue ciphertext in
-/// `extra_omr_clues`, even when the recipient has no directory entry.
-///
-/// When every output belongs to self (a self-send), output 0 is the primary and
-/// falls back to the sender's own clue key if the recipient has no entry.
+/// Every visible output receives a valid v4 clue ciphertext so lightwalletd
+/// cannot distinguish payments from change or listed from unlisted recipients:
+/// when a recipient key is absent (`None`), a fresh nobody-clue is attached.
 pub(crate) fn build_omr_clues(
-    recipient_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
-    own_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    recipient_clue_pk: Option<&blackhawk_unifomr::RlwePublicKey>,
+    own_clue_pk: Option<&blackhawk_unifomr::RlwePublicKey>,
     self_indices: &[u32],
     total_outputs: u32,
-) -> (u32, Vec<u8>, Vec<crate::client::proto::OutputOmrClue>) {
+) -> Result<(u32, Vec<u8>, Vec<crate::client::proto::OutputOmrClue>), String> {
     let payment_indices = payment_indices_from_self(self_indices, total_outputs);
     let primary_index = payment_indices.first().copied().unwrap_or(0);
     let primary_clue_pk = if self_indices.contains(&primary_index) {
-        recipient_clue_pk.or(own_clue_pk)
+        own_clue_pk
     } else {
         recipient_clue_pk
     };
-    let primary_clue = primary_clue_pk
-        .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
-        .unwrap_or_default();
+    let primary_clue = crate::clue_keys::clue_for(primary_clue_pk)?;
 
     let mut extra = Vec::new();
-    // Fresh recipient ciphertext per extra split output.
-    if let Some(rpk) = recipient_clue_pk {
-        for &output_index in payment_indices.iter().skip(1) {
+    for &output_index in payment_indices.iter().skip(1) {
+        extra.push(crate::client::proto::OutputOmrClue {
+            output_index,
+            omr_clue: crate::clue_keys::clue_for(recipient_clue_pk)?,
+        });
+    }
+    for &output_index in self_indices {
+        if output_index != primary_index {
             extra.push(crate::client::proto::OutputOmrClue {
                 output_index,
-                omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(rpk),
+                omr_clue: crate::clue_keys::clue_for(own_clue_pk)?,
             });
         }
     }
-    // Fresh sender ciphertext per change / fee output.
-    if let Some(opk) = own_clue_pk {
-        for &output_index in self_indices {
-            if output_index != primary_index {
-                extra.push(crate::client::proto::OutputOmrClue {
-                    output_index,
-                    omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(opk),
-                });
-            }
-        }
-    }
-    (primary_index, primary_clue, extra)
-}
-
-/// Verify the recipient's own ownership proof on a directory entry (their
-/// payment key signed this clue key) and deserialize their UnifOMR clue key.
-pub(crate) fn verified_unifomr_clue_pk(
-    network_byte: u8,
-    recipient_pk: &[u8; 32],
-    entry: &client::proto::ClueKeyEntry,
-) -> Result<darkfi_lightwalletd::unifomr::RlwePublicKey, String> {
-    darkfi_lightwalletd::unifomr::verify_clue_pk_ownership(
-        network_byte,
-        entry.key_version,
-        recipient_pk,
-        &entry.clue_public_key,
-        &entry.ownership_proof,
-    )?;
-    darkfi_lightwalletd::unifomr::deserialize_public_key(&entry.clue_public_key)
-        .map_err(|e| format!("invalid UnifOMR clue public key: {e}"))
-}
-
-/// Verify the recipient's own ownership proof on a directory entry (their
-/// payment key signed this clue key), then build a UnifOMR clue to it.
-pub(crate) fn verified_unifomr_clue(
-    network_byte: u8,
-    recipient_pk: &[u8; 32],
-    entry: &client::proto::ClueKeyEntry,
-) -> Result<Vec<u8>, String> {
-    let pk = verified_unifomr_clue_pk(network_byte, recipient_pk, entry)?;
-    Ok(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(&pk))
+    extra.sort_by_key(|c| c.output_index);
+    Ok((primary_index, primary_clue, extra))
 }
 
 #[cfg(test)]
@@ -970,7 +943,7 @@ mod broadcast_helper_tests {
 
     #[test]
     fn half_split_3_outputs_attaches_fresh_clues_to_all_recipient_and_self_outputs() {
-        use darkfi_lightwalletd::unifomr::{
+        use blackhawk_unifomr::{
             CLUE_ERROR_BOUND, clue_keypair_for_address, parse_and_validate_clue,
         };
         use darkfi_sdk::crypto::{Keypair, PublicKey};
@@ -995,10 +968,14 @@ mod broadcast_helper_tests {
 
         // 3-output half-split: self change at 1, recipient outputs at 0 and 2.
         let (primary_idx, primary_clue, extra) =
-            build_omr_clues(Some(&recipient_pk), Some(&sender_pk), &[1], 3);
+            build_omr_clues(Some(&recipient_pk), Some(&sender_pk), &[1], 3).unwrap();
         assert_eq!(primary_idx, 0);
         assert!(!primary_clue.is_empty());
         assert_eq!(extra.len(), 2);
+        assert_eq!(
+            extra.iter().map(|c| c.output_index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
 
         let split_clue = extra
             .iter()
@@ -1014,7 +991,7 @@ mod broadcast_helper_tests {
         assert_ne!(primary_clue, change_clue.omr_clue);
         assert_ne!(split_clue.omr_clue, change_clue.omr_clue);
 
-        let is_pertinent = |sk: &darkfi_lightwalletd::unifomr::RlweSecretKey, bytes: &[u8]| {
+        let is_pertinent = |sk: &blackhawk_unifomr::RlweSecretKey, bytes: &[u8]| {
             let ct = parse_and_validate_clue(bytes).unwrap();
             sk.decrypt_error(&ct)
                 .into_iter()
@@ -1026,53 +1003,47 @@ mod broadcast_helper_tests {
     }
 
     #[test]
-    fn verified_unifomr_clue_rejects_forged_and_malformed() {
-        use darkfi_sdk::crypto::{Keypair, PublicKey};
-        let kp = Keypair::random(&mut rand_core::OsRng);
-        let pay = PublicKey::from_secret(kp.secret).to_bytes();
-        let network = 0x01u8;
-        let secret = kp.secret.inner().to_repr();
-        let (_sk, pk) =
-            darkfi_lightwalletd::unifomr::clue_keypair_for_address(secret.as_ref(), network, &pay)
-                .unwrap();
-        let clue_pk = darkfi_lightwalletd::unifomr::serialize_public_key(&pk);
-        let proof = crate::wallet::sign_clue_pk_ownership(&kp.secret, network, 1, &pay, &clue_pk);
-        let entry = crate::client::proto::ClueKeyEntry {
-            payment_pubkey: pay.to_vec(),
-            clue_public_key: clue_pk,
-            key_version: 1,
-            ownership_proof: proof,
-        };
+    fn treasury_deposit_with_listed_key_still_uses_own_clue() {
+        let (own_sk, own_pk) =
+            blackhawk_unifomr::clue_keypair_for_address(&[0x31; 32], 1, &[0x41; 32]).unwrap();
+        let (listed_sk, listed_pk) =
+            blackhawk_unifomr::clue_keypair_for_address(&[0x32; 32], 1, &[0x42; 32]).unwrap();
+
+        // When every output is marked self (e.g. a DAO treasury deposit this
+        // wallet can open plus change), output 0 must still get this wallet's
+        // own clue even if the destination address has a listed clue key.
+        let (idx, primary, extra) =
+            build_omr_clues(Some(&listed_pk), Some(&own_pk), &[0, 1], 2).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].output_index, 1);
+
+        let ct0 = blackhawk_unifomr::parse_and_validate_clue(&primary).unwrap();
         assert!(
-            !verified_unifomr_clue(network, &pay, &entry)
-                .unwrap()
-                .is_empty()
+            own_sk
+                .decrypt_error(&ct0)
+                .into_iter()
+                .all(|e| e.abs() <= blackhawk_unifomr::CLUE_ERROR_BOUND)
+        );
+        assert!(
+            !listed_sk
+                .decrypt_error(&ct0)
+                .into_iter()
+                .all(|e| e.abs() <= blackhawk_unifomr::CLUE_ERROR_BOUND)
         );
 
-        let mut forged = entry.clone();
-        forged.ownership_proof[8] ^= 0x5a;
-        assert!(verified_unifomr_clue(network, &pay, &forged).is_err());
-        assert!(verified_unifomr_clue(0x00, &pay, &entry).is_err());
-
-        let other = Keypair::random(&mut rand_core::OsRng);
-        let other_pay = PublicKey::from_secret(other.secret).to_bytes();
-        assert!(verified_unifomr_clue(network, &other_pay, &entry).is_err());
-
-        let garbage = vec![1u8, 2, 3, 4];
-        let garbage_proof =
-            crate::wallet::sign_clue_pk_ownership(&kp.secret, network, 1, &pay, &garbage);
-        let malformed = crate::client::proto::ClueKeyEntry {
-            payment_pubkey: pay.to_vec(),
-            clue_public_key: garbage,
-            key_version: 1,
-            ownership_proof: garbage_proof,
-        };
-        let err = verified_unifomr_clue(network, &pay, &malformed).unwrap_err();
-        assert!(err.contains("clue public key"), "{err}");
+        let ct1 = blackhawk_unifomr::parse_and_validate_clue(&extra[0].omr_clue).unwrap();
+        assert!(
+            own_sk
+                .decrypt_error(&ct1)
+                .into_iter()
+                .all(|e| e.abs() <= blackhawk_unifomr::CLUE_ERROR_BOUND)
+        );
     }
 
     #[test]
-    fn self_change_clues_attach_when_recipient_is_unregistered() {
+    fn unlisted_recipient_gets_nobody_clue_and_self_change_gets_own_clue() {
+        use blackhawk_unifomr::parse_and_validate_clue;
         use darkfi_sdk::crypto::Keypair;
         let kp = Keypair::random(&mut rand_core::OsRng);
         let secret = kp.secret.inner().to_repr();
@@ -1083,20 +1054,21 @@ mod broadcast_helper_tests {
             db,
         };
         let own_pk = w.own_clue_public_key("testnet").unwrap();
-        // Recipient has no directory entry (`None`); change sits at output 1,
-        // payment sits at output 0 (not given a self clue).
-        let (primary_idx, primary_clue, clues) = build_omr_clues(None, Some(&own_pk), &[1], 2);
+        // Recipient has no known key (`None`): output 0 gets a valid nobody-clue
+        // so the server cannot distinguish unlisted from listed recipients.
+        let (primary_idx, primary_clue, clues) =
+            build_omr_clues(None, Some(&own_pk), &[1], 2).unwrap();
         assert_eq!(primary_idx, 0);
-        assert!(primary_clue.is_empty());
+        assert!(parse_and_validate_clue(&primary_clue).is_ok());
         assert_eq!(clues.len(), 1);
         assert_eq!(clues[0].output_index, 1);
-        assert!(!clues[0].omr_clue.is_empty());
+        assert!(parse_and_validate_clue(&clues[0].omr_clue).is_ok());
 
-        // Self-send with no directory entry: both outputs are ours, so output 0
-        // needs our own clue too, or strict sync never finds it.
-        let (primary_idx, primary_clue, clues) = build_omr_clues(None, Some(&own_pk), &[0, 1], 2);
+        // Self-send with no known recipient key: output 0 uses own_pk.
+        let (primary_idx, primary_clue, clues) =
+            build_omr_clues(None, Some(&own_pk), &[0, 1], 2).unwrap();
         assert_eq!(primary_idx, 0);
-        assert!(!primary_clue.is_empty());
+        assert!(parse_and_validate_clue(&primary_clue).is_ok());
         assert_eq!(clues.len(), 1);
         assert_eq!(clues[0].output_index, 1);
     }

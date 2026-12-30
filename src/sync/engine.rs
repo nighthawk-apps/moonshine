@@ -9,10 +9,10 @@ pub struct SyncEngine {
     pub tls_pin_sha256: Option<String>,
     /// OMR network byte: mainnet=0x00, else 0x01.
     pub network_byte: u8,
-    /// S18: skip OMR and trial-decrypt the full scan window.
+    /// S18: skip UnifOMR v4 and trial-decrypt the full scan window.
     pub force_trial: bool,
-    /// When true, never supplemental-trial-decrypt empty OMR / inter-match gaps.
-    pub strict_omr: bool,
+    /// When true, sync with UnifOMR v4 (never falls back to trial decryption on errors or overflow).
+    pub unifomr_v4: bool,
     /// Local compact-block cache (beside wallet DB). Optional for tests.
     /// Route remote lightwalletd traffic through embedded Tor (config `use_tor`).
     pub use_tor: bool,
@@ -39,7 +39,7 @@ impl SyncEngine {
         tls_pin_sha256: Option<String>,
         network_byte: u8,
         force_trial: bool,
-        strict_omr: bool,
+        unifomr_v4: bool,
         use_tor: bool,
     ) -> Self {
         Self {
@@ -49,7 +49,7 @@ impl SyncEngine {
             tls_pin_sha256,
             network_byte,
             force_trial,
-            strict_omr,
+            unifomr_v4,
             use_tor,
             network_name: None,
         }
@@ -61,8 +61,23 @@ impl SyncEngine {
         self
     }
 
-    /// Run a single sparse OMR sync cycle (or force-trial full decrypt).
+    /// Run a single sync cycle (UnifOMR v4 or padded trial decryption).
     pub async fn sync_once(&self) -> Result<SyncResult, Box<dyn std::error::Error>> {
+        // An overflow halt is checked before any RPC so repeated v4 syncs stay
+        // visibly paused until the user runs `--force-trial` or switches servers.
+        if self.unifomr_v4
+            && !self.force_trial
+            && let Some(wallet_secret) = self.secret_keys.first().and_then(|s| s.get(..32))
+            && let Ok(secret32) = <[u8; 32]>::try_from(wallet_secret)
+        {
+            let owner =
+                super::unifomr_v4::state_owner(&self.server_url, self.network_byte, &secret32);
+            let (last_synced, _) = self.db.get_sync_state()?;
+            if let Some(height) = self.db.load_v4_overflow(&owner, last_synced)? {
+                return Err(Box::new(OmrOverflowError { height }));
+            }
+        }
+
         let mut client = LightwalletClient::new(&self.server_url, self.tls_pin_sha256.clone())
             .with_tor(self.use_tor);
 
@@ -169,6 +184,60 @@ impl SyncEngine {
         let force_backfill =
             self.force_trial && trial_cursor.unwrap_or(birthday.saturating_sub(1)) < tip_height;
 
+        // UnifOMR v4 dispatches to the shared `plan_sync` engine once reorg
+        // checks and optional checkpoint installation have finished.
+        if self.unifomr_v4 && !self.force_trial {
+            if last_synced >= tip_height {
+                if !self.db.merkle_from_genesis()
+                    || self.db.get_meta("tree_state")?.is_none()
+                    || self.tree_applied_height() < last_synced
+                {
+                    eprintln!(
+                        "Money Merkle tree is missing pre-birthday / height-0 leaves; \
+                         rebuilding from genesis so spend roots match the chain..."
+                    );
+                    self.rebuild_money_tree_from_genesis().await?;
+                }
+                if last_synced == tip_height && tip.hash.len() == 32 {
+                    let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
+                }
+                return Ok(SyncResult {
+                    blocks_scanned: 0,
+                    notes_found: 0,
+                    notes_spent: 0,
+                    tip_height,
+                    tip_stale,
+                    rewound: false,
+                });
+            }
+            let scan_start = note_scan_start(
+                false,
+                trial_cursor,
+                last_synced,
+                birthday,
+                self.db.merkle_from_genesis(),
+                self.tree_applied_height(),
+            );
+            if scan_start > tip_height {
+                self.db.set_sync_height(tip_height)?;
+                if tip.hash.len() == 32 {
+                    let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
+                }
+                return Ok(SyncResult {
+                    blocks_scanned: 0,
+                    notes_found: 0,
+                    notes_spent: 0,
+                    tip_height,
+                    tip_stale,
+                    rewound: false,
+                });
+            }
+            jittered_sleep(POLL_BASE_SECS).await;
+            return self
+                .sync_unifomr_v4(&mut client, &tip, scan_start, birthday, tip_stale)
+                .await;
+        }
+
         if last_synced >= tip_height && !force_backfill {
             if !self.db.merkle_from_genesis()
                 || self.db.get_meta("tree_state")?.is_none()
@@ -217,60 +286,16 @@ impl SyncEngine {
                 rewound: false,
             });
         }
-        // May be clamped down below if the server truncates the OMR digest at its
-        // DoS cap; the dropped tail is then re-scanned on the next cycle.
-        let mut scan_end = tip_height.min(scan_start + MAX_BLOCKS_PER_REQUEST - 1);
+        // May be clamped down below for chunked trial decryption.
+        let scan_end = tip_height.min(scan_start + MAX_BLOCKS_PER_REQUEST - 1);
 
         let (padded_start, padded_end) = pad_block_range(scan_start, scan_end, tip_height);
 
         jittered_sleep(POLL_BASE_SECS).await;
 
-        // Matching heights for sparse UnifOMR only. Default sync never dials
-        // UnifOMR (server builds ship without `unifomr`); go straight to
-        // padded GetCompactOutputBodies trial decrypt.
-        let mut detection: Option<OmrDetection> = None;
-        let matching_heights: Vec<u32> = if !self.strict_omr || self.force_trial {
-            if self.force_trial {
-                tracing::warn!("--force-trial: skipping OMR; full-range trial decrypt");
-            }
-            (scan_start..=scan_end).collect()
-        } else {
-            match self
-                .try_omr_detect(&mut client, padded_start, padded_end)
-                .await
-            {
-                Ok(found) => {
-                    let heights = found.heights.clone();
-                    let covered_end = found.covered_end;
-                    detection = Some(found);
-                    // Server truncated at its DoS cap: clamp the scan cursor to the
-                    // covered end so the dropped tail is re-requested next cycle.
-                    // A covered end before `scan_start` did not include the block
-                    // we would otherwise mark synced. Fail closed.
-                    scan_end = scan_end_after_digest(scan_start, scan_end, covered_end)?;
-                    let filtered: Vec<u32> = heights
-                        .into_iter()
-                        .filter(|h| *h >= scan_start && *h <= scan_end)
-                        .collect();
-                    tracing::debug!(
-                        "OMR detection returned {} matching blocks in range [{}, {}]",
-                        filtered.len(),
-                        scan_start,
-                        scan_end
-                    );
-                    filtered
-                }
-                Err(e) => {
-                    let redacted = redact_sync_error(&e.to_string());
-                    return Err(format!(
-                        "OMR detection failed ({}); strict UnifOMR refuses trial-decrypt \
-                         fallback (tip not advanced).",
-                        redacted
-                    )
-                    .into());
-                }
-            }
-        };
+        if self.force_trial {
+            tracing::warn!("--force-trial: full-range padded trial decrypt");
+        }
 
         // 1) Compact blocks for trial decrypt — run BEFORE Merkle tree construction
         //    so that discovered coins are in the DB when the tree is built (allowing
@@ -287,72 +312,26 @@ impl SyncEngine {
                 }
             }
         };
-        // Default and `--force-trial` trial-decrypt the full padded window so
-        // clue-less payments (`drk`, other lightwalletds) are received.
-        let use_full_window_trial = self.force_trial || !self.strict_omr;
-        let heights_to_fetch: Vec<u32> = if use_full_window_trial {
-            (scan_start..=scan_end).collect()
-        } else {
-            matching_heights.clone()
-        };
-        if matching_heights.is_empty() && self.strict_omr && !self.force_trial {
-            tracing::info!(
-                "OMR returned 0 matches in [{scan_start}, {scan_end}] — \
-                 skipping trial decrypt (--strict-omr)"
-            );
-        }
 
-        let mut scanned = None;
-        if use_full_window_trial {
-            tracing::info!(
-                "Trial-decrypting compact blocks [{scan_start}, {scan_end}] \
-                 via lightwalletd GetCompactOutputBodies"
-            );
-            let blocks = self
-                .fetch_padded_window_blocks(&mut client, scan_start, scan_end, tip_height)
-                .await?;
-            let in_window: Vec<_> = blocks
-                .iter()
-                .filter(|block| height_in_scan_window(block.height, scan_start, scan_end))
-                .cloned()
-                .collect();
-            collect_anchors(&in_window, &mut window_anchors);
-            notes_found += self.trial_decrypt_blocks(&in_window)?;
-            scanned = Some(ScannedOutputs::new(scan_start..=scan_end, &in_window));
-            self.store_contract_records(&mut client, padded_start, padded_end)
-                .await?;
-        } else {
-            // Strict UnifOMR: one fixed-shape PIR round per window, whether or
-            // not anything matched, so the traffic does not reveal the result.
-            let detection = detection
-                .as_ref()
-                .ok_or("strict UnifOMR sync has no detection result")?;
-            let blocks = self
-                .fetch_omr_messages(&mut client, padded_start, padded_end, detection)
-                .await?;
-            let got: std::collections::HashSet<u32> = blocks.iter().map(|b| b.height).collect();
-            if let Some(h) = heights_to_fetch.iter().find(|h| !got.contains(h)) {
-                return Err(
-                    format!("Missing PIR entry for matching height {h}; tip not advanced").into(),
-                );
-            }
-            let mut in_window: Vec<_> = blocks
-                .into_iter()
-                .filter(|block| height_in_scan_window(block.height, scan_start, scan_end))
-                .collect();
-            let extra: Vec<_> = self
-                .fetch_outputs_by_func(&mut client, padded_start, padded_end, MONEY_FUNC_TOKEN_MINT)
-                .await?
-                .into_iter()
-                .filter(|block| height_in_scan_window(block.height, scan_start, scan_end))
-                .collect();
-            let extra = dedup_extra_blocks_against_window(&in_window, extra);
-            in_window.extend(extra);
-            collect_anchors(&in_window, &mut window_anchors);
-            self.store_contract_records(&mut client, padded_start, padded_end)
-                .await?;
-            notes_found += self.trial_decrypt_blocks(&in_window)?;
-        }
+        tracing::info!(
+            "Trial-decrypting compact blocks [{scan_start}, {scan_end}] \
+             via lightwalletd GetCompactOutputBodies"
+        );
+        let blocks = self
+            .fetch_padded_window_blocks(&mut client, scan_start, scan_end, tip_height)
+            .await?;
+        let in_window: Vec<_> = blocks
+            .iter()
+            .filter(|block| height_in_scan_window(block.height, scan_start, scan_end))
+            .cloned()
+            .collect();
+        collect_anchors(&in_window, &mut window_anchors);
+        notes_found += self.trial_decrypt_blocks(&in_window)?;
+        let scanned = Some(ScannedOutputs::new(scan_start..=scan_end, &in_window));
+        let contract_records = self
+            .collect_contract_records(&mut client, padded_start, padded_end)
+            .await?;
+        self.apply_contract_records(&contract_records, scan_start, scan_end)?;
 
         // 2) Note commitments → Merkle tree.
         //    Trial decrypt has already inserted owned coins so they can be marked.
@@ -435,31 +414,18 @@ impl SyncEngine {
                     let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
                 }
             }
-            // Strict UnifOMR can only check a hash at a snapshot boundary later
-            // (GetTreeState serves no other height below the tip). Anchor the
-            // boundary this window just scanned; one scanned by an earlier
-            // window may already be on another chain, so it is not recorded now.
-            if self.strict_omr {
-                let interval = snapshot_interval();
-                if interval > 0 && scan_end >= interval {
-                    let snap_h = scan_end - scan_end % interval;
-                    let already_anchored = snap_h <= last_synced
-                        || self
-                            .db
-                            .get_synced_block_anchors()
-                            .ok()
-                            .is_some_and(|a| a.iter().any(|(h, _)| *h == snap_h));
-                    if !already_anchored
-                        && let Ok(ServedBlockHash::Hash(bh)) =
-                            tree_state_block_hash(&mut client, snap_h).await
-                    {
-                        let _ = self.db.record_synced_block_hash(snap_h, &bh);
-                    }
-                }
-            }
         }
-        if self.force_trial {
-            self.set_trial_cursor(scan_end)?;
+        // Trial decryption covered scan_start..=scan_end, so advance the trial
+        // cursor and clear any UnifOMR v4 overflow halt at or below scan_end.
+        let prior_trial = self.trial_cursor();
+        if self.force_trial || prior_trial.is_none_or(|t| t.saturating_add(1) >= scan_start) {
+            self.set_trial_cursor(scan_end.max(prior_trial.unwrap_or(0)))?;
+        }
+        if let Ok(overflows) = self.db.list_v4_overflows()
+            && !overflows.is_empty()
+            && overflows.iter().all(|&h| h <= scan_end)
+        {
+            let _ = self.db.clear_all_v4_overflows();
         }
 
         Ok(SyncResult {
@@ -575,7 +541,7 @@ impl SyncEngine {
             tip.hash.as_slice() == expected_hash.as_slice()
         } else if tip.height == last_synced.saturating_add(1) && tip.prev_hash.len() == 32 {
             tip.prev_hash.as_slice() == expected_hash.as_slice()
-        } else if self.strict_omr {
+        } else if self.unifomr_v4 {
             // `window_end_hash` only binds Round 1 to Round 2 inside the new
             // window. It says nothing about the hash stored at `last_synced`.
             // GetCompactOutputBodies and GetBlock would reveal outputs or the
@@ -630,21 +596,21 @@ impl SyncEngine {
             return Ok(Some(parent));
         }
 
-        // Strict UnifOMR detected a mismatch against `tip`: never dial GetBlock or
+        // UnifOMR v4 detected a mismatch against `tip`: never dial GetBlock or
         // GetBlockRange — walk only stored snapshot anchors via GetTreeState.
-        if self.strict_omr {
+        if self.unifomr_v4 {
             let mut known = Vec::new();
             let cap = anchors.len() + 3;
             loop {
                 if known.len() > cap {
-                    return Err("strict UnifOMR anchor walk exceeded stored snapshot count".into());
+                    return Err("UnifOMR v4 anchor walk exceeded stored snapshot count".into());
                 }
                 match walk_snapshot_anchors(last_synced, &anchors, &known, true)? {
                     StrictReorgStep::Done(found) => return Ok(found),
                     StrictReorgStep::Need(height) => {
                         if known.iter().any(|(h, _)| *h == height) {
                             return Err(format!(
-                                "strict UnifOMR anchor walk repeated GetTreeState({height})"
+                                "UnifOMR v4 anchor walk repeated GetTreeState({height})"
                             )
                             .into());
                         }
@@ -698,7 +664,7 @@ impl SyncEngine {
         let ancestor = loop {
             if known.len() > cap {
                 return Err(
-                    "strict UnifOMR reorg check requested more GetTreeState heights than it has anchors"
+                    "UnifOMR v4 reorg check requested more GetTreeState heights than it has anchors"
                         .into(),
                 );
             }
@@ -707,7 +673,7 @@ impl SyncEngine {
                 StrictReorgStep::Need(height) => {
                     if known.iter().any(|(h, _)| *h == height) {
                         return Err(format!(
-                            "strict UnifOMR reorg check repeated GetTreeState({height})"
+                            "UnifOMR v4 reorg check repeated GetTreeState({height})"
                         )
                         .into());
                     }
@@ -719,7 +685,7 @@ impl SyncEngine {
             return Ok(None);
         };
         tracing::warn!(
-            "strict UnifOMR: stored snapshot anchor mismatch detected for synced height \
+            "UnifOMR v4: stored snapshot anchor mismatch detected for synced height \
              {last_synced}; rewinding to confirmed ancestor {rewind_to}"
         );
         Ok(Some(rewind_to))
@@ -904,7 +870,7 @@ pub(super) fn classify_tree_state_hash(
 ) -> Result<ServedBlockHash, String> {
     if state_height != requested {
         return Err(format!(
-            "strict UnifOMR: GetTreeState({requested}) returned height {state_height}; refusing to skip reorg detection"
+            "UnifOMR v4: GetTreeState({requested}) returned height {state_height}; refusing to skip reorg detection"
         ));
     }
     if block_hash.len() == 32 {
@@ -915,7 +881,7 @@ pub(super) fn classify_tree_state_hash(
     Ok(ServedBlockHash::Unbound(block_hash.len()))
 }
 
-async fn tree_state_block_hash(
+pub(super) async fn tree_state_block_hash(
     client: &mut LightwalletClient,
     height: u32,
 ) -> Result<ServedBlockHash, Box<dyn std::error::Error>> {
@@ -941,7 +907,7 @@ fn served_at(known: &[(u32, ServedBlockHash)], height: u32) -> Option<ServedBloc
 }
 
 fn snapshot_interval() -> u32 {
-    darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL
+    crate::db::MERKLE_SNAPSHOT_INTERVAL
 }
 
 /// True when lightwalletd will answer `GetTreeState` for `height` without
@@ -953,7 +919,7 @@ fn anchor_tree_state_servable(height: u32) -> bool {
 
 fn unbound_tree_state(height: u32, len: usize) -> String {
     format!(
-        "strict UnifOMR: GetTreeState({height}) returned a {len}-byte block_hash; refusing to skip reorg detection"
+        "UnifOMR v4: GetTreeState({height}) returned a {len}-byte block_hash; refusing to skip reorg detection"
     )
 }
 
@@ -1018,7 +984,7 @@ pub(super) fn strict_reorg_step(
         // Stored snapshot anchors exist, but the server returned NotServed for
         // every one of them — zero hashes were actually compared. Fail closed.
         Err(format!(
-            "strict UnifOMR: GetTreeState returned NotServed for every stored snapshot anchor <= {last_synced}; \
+            "UnifOMR v4: GetTreeState returned NotServed for every stored snapshot anchor <= {last_synced}; \
              refusing to rewind to genesis or skip reorg detection"
         ))
     } else {
@@ -1060,19 +1026,16 @@ fn walk_snapshot_anchors(
         Ok(StrictReorgStep::Done(Some(0)))
     } else {
         Err(format!(
-            "strict UnifOMR: GetTreeState returned NotServed for cursor {below} and every stored snapshot anchor; \
+            "UnifOMR v4: GetTreeState returned NotServed for cursor {below} and every stored snapshot anchor; \
              refusing to rewind to genesis or skip reorg detection"
         ))
     }
 }
 
 impl SyncEngine {
-    /// Append `[scan_start, scan_end]` to the stored Money tree.
-    ///
-    /// The tree is saved only after its root was compared with `GetTreeState` at
-    /// the tip or at a snapshot in the window. A match sets `merkle_from_genesis`,
-    /// a mismatch resets the tree, and a server that serves neither height leaves
-    /// the flag as it was.
+    /// Append `[scan_start, scan_end]` to the stored Money tree, also
+    /// checking incoming `NHPAY1:` payment notices against the normal padded
+    /// `GetNoteCommitments` stream (zero targeted RPCs).
     pub(super) async fn apply_note_commitments(
         &self,
         probe: &mut impl RebuildProbe,
@@ -1080,12 +1043,27 @@ impl SyncEngine {
         scan_end: u32,
         tip: &crate::client::proto::ChainTip,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owned = self.owned_commitment_set()?;
-        let stored_tree = self.db.get_meta("tree_state")?;
+        self.apply_note_commitments_from_updates(probe, scan_start, scan_end, tip, None)
+            .await
+    }
+
+    pub(super) async fn apply_note_commitments_from_updates(
+        &self,
+        probe: &mut impl RebuildProbe,
+        scan_start: u32,
+        scan_end: u32,
+        tip: &crate::client::proto::ChainTip,
+        prefetched: Option<Vec<crate::client::proto::NoteCommitmentUpdate>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut owned = self.owned_commitment_set()?;
+        let mut expected_notices =
+            crate::chat_interop::expected_notice_coins(&self.db, &owned, unix_now())?;
+        let mut stored_tree = self.db.get_meta("tree_state")?;
+        let mut prefetched = prefetched;
         // A crash after the tree was saved but before the note cursor moved
         // leaves the tree ahead. Resume at the next unapplied height instead of
         // appending the same coins again (only when tree_state is present).
-        let start = if stored_tree.is_some() {
+        let mut start = if stored_tree.is_some() {
             match self.tree_applied_recorded() {
                 Some(applied) if applied >= scan_start => applied.saturating_add(1),
                 _ => scan_start,
@@ -1094,9 +1072,52 @@ impl SyncEngine {
             scan_start
         };
         if start > scan_end {
-            return Ok(());
+            // Even when the tree snapshot is already ahead of this scan window,
+            // still fetch padded commitments so omitted-output checks and
+            // `NHPAY1:` notice matching run against the chain stream.
+            if probe.has_scanned() || !expected_notices.is_empty() {
+                let updates = match prefetched {
+                    Some(u) => u,
+                    None => {
+                        let (pad_start, pad_end) =
+                            require_padded_range(scan_start, scan_end, tip.height)?;
+                        probe.fetch_commitments_window(pad_start, pad_end).await?
+                    }
+                };
+                let mut matched_any = false;
+                for nc in &updates {
+                    if !height_in_scan_window(nc.height, scan_start, scan_end) {
+                        continue;
+                    }
+                    for coin in &nc.coins {
+                        let Ok(arr) = <[u8; 32]>::try_from(coin.as_slice()) else {
+                            continue;
+                        };
+                        if let Some((notice, secret)) = expected_notices.remove(&arr) {
+                            self.record_verified_notice_coin(nc.height, &arr, &notice, &secret)?;
+                            matched_any = true;
+                        }
+                    }
+                }
+                if matched_any {
+                    // Rebuild from genesis and fall through to replay `scan_start..=scan_end`
+                    // so newly matched notice coins receive exact leaf positions and `confirm_root` runs.
+                    self.reset_money_tree()?;
+                    self.ensure_genesis_merkle(probe, scan_start, tip.height)
+                        .await?;
+                    owned = self.owned_commitment_set()?;
+                    stored_tree = self.db.get_meta("tree_state")?;
+                    start = scan_start;
+                    prefetched = Some(updates);
+                } else {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
         }
-        let replayed_all = stored_tree.is_none() && start == 0;
+        let replayed_all =
+            start == 0 && (stored_tree.is_none() || self.tree_applied_recorded().is_none());
         let mut tree = match stored_tree {
             Some(bytes) => darkfi_serial::Decodable::decode(&mut std::io::Cursor::new(&bytes))
                 .map_err(|e| format!("Failed to decode MerkleTree: {e}"))?,
@@ -1104,23 +1125,49 @@ impl SyncEngine {
         };
 
         let mut boundary = SnapshotRoot::within(start, scan_end);
+        let mut seen = std::collections::HashSet::new();
+        let mut prev_height = None;
         let mut positions = Vec::new();
-        let mut state = CommitmentApplyState {
-            tree: &mut tree,
-            owned_commitments: &owned,
-            seen: &mut std::collections::HashSet::new(),
-            prev_height: &mut None,
-            leaf_positions: &mut positions,
+        let updates = match prefetched {
+            Some(u) => u,
+            None => {
+                let (pad_start, pad_end) = require_padded_range(start, scan_end, tip.height)?;
+                probe.fetch_commitments_window(pad_start, pad_end).await?
+            }
         };
-        self.append_note_commitments_range(
-            probe,
-            &mut state,
-            boundary.as_mut(),
-            start,
-            scan_end,
-            tip.height,
-        )
-        .await?;
+        for nc in updates {
+            if !height_in_scan_window(nc.height, start, scan_end) {
+                continue;
+            }
+            if let Some(s) = boundary.as_mut()
+                && nc.height > s.height
+            {
+                s.record(&tree);
+            }
+            if !expected_notices.is_empty() {
+                for coin in &nc.coins {
+                    if let Ok(arr) = <[u8; 32]>::try_from(coin.as_slice())
+                        && let Some((notice, secret)) = expected_notices.remove(&arr)
+                    {
+                        self.record_verified_notice_coin(nc.height, &arr, &notice, &secret)?;
+                        owned.insert(arr);
+                    }
+                }
+            }
+            let mut state = CommitmentApplyState {
+                tree: &mut tree,
+                owned_commitments: &owned,
+                seen: &mut seen,
+                prev_height: &mut prev_height,
+                leaf_positions: &mut positions,
+            };
+            self.apply_commitment_update(nc, &mut state)?;
+        }
+        if let Some(s) = boundary.as_mut()
+            && scan_end >= s.height
+        {
+            s.record(&tree);
+        }
 
         let at_tip = scan_end == tip.height
             && self
@@ -1141,6 +1188,64 @@ impl SyncEngine {
             self.db.tree_origin()
         };
         self.save_money_tree(&tree, scan_end, origin, &positions)
+    }
+
+    fn record_verified_notice_coin(
+        &self,
+        height: u32,
+        coin_bytes: &[u8; 32],
+        notice: &blackhawk_chat_frames::PaymentNotice,
+        owner_secret: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use darkfi_money_contract::model::Coin;
+        use darkfi_sdk::crypto::pasta_prelude::PrimeField;
+        use darkfi_sdk::crypto::{SecretKey, poseidon_hash};
+
+        if self.db.note_exists_by_any_commitment(coin_bytes)? {
+            self.db.mark_payment_notice_confirmed(coin_bytes)?;
+            return Ok(());
+        }
+        let sk_arr: [u8; 32] = owner_secret
+            .get(..32)
+            .ok_or("notice owner secret too short")?
+            .try_into()?;
+        let sk = SecretKey::from_bytes(sk_arr)
+            .map_err(|e| format!("invalid notice owner secret: {e:?}"))?;
+        let coin = Coin::from_bytes(*coin_bytes)
+            .map_err(|e| format!("invalid notice coin commitment: {e:?}"))?;
+        let nf = poseidon_hash([sk.inner(), coin.inner()]).to_repr();
+        let value_i64 = i64::try_from(notice.value)
+            .map_err(|_| format!("notice value {} exceeds i64::MAX", notice.value))?;
+        let tx_hash = format!(
+            "{}{}",
+            crate::chat_interop::NOTICE_HISTORY_PREFIX,
+            hex::encode(coin_bytes)
+        );
+        let token_hex = hex::encode(notice.token_id);
+        let zeros = [0u8; 32];
+        self.db.insert_note(
+            &tx_hash,
+            0,
+            value_i64,
+            &token_hex,
+            &notice.coin_blind,
+            height,
+            None,
+            Some(&notice.coin_blind),
+            Some(&zeros),
+            Some(&zeros),
+            Some(&zeros),
+            Some(&zeros),
+            None,
+            Some(coin_bytes),
+            Some(&nf),
+            Some(owner_secret),
+        )?;
+        self.db.insert_typed(
+            &tx_hash, height, "incoming", "notice", value_i64, &token_hex, None, None,
+        )?;
+        self.db.mark_payment_notice_confirmed(coin_bytes)?;
+        Ok(())
     }
 
     /// Compare a replayed root with the chain's root at `height`.
@@ -1190,7 +1295,7 @@ impl SyncEngine {
     }
 
     /// Forget the stored Money tree. The next sync replays it from height 0.
-    fn reset_money_tree(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) fn reset_money_tree(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.save_money_tree(&genesis_money_tree(), 0, TreeOrigin::Unknown, &[])?;
         self.db.delete_meta("tree_applied_height")?;
         Ok(())
@@ -1962,82 +2067,42 @@ impl SyncEngine {
         collect_bounded(stream, "GetBlockRange").await
     }
 
-    /// UnifOMR Round 2: fetch the matched messages with fixed-shape PIR.
-    /// Always one request of `PIR_MESSAGE_LIMBS` limbs (an all-zero
-    /// selection when nothing matched), returned as partial compact blocks
-    /// holding only the selected outputs. A window with no clue-carrying
-    /// outputs (public) skips the round.
-    pub(super) async fn fetch_omr_messages(
+    /// Collect compact DAO calls and auth-token events with bounded streams.
+    pub(super) async fn collect_contract_records(
         &self,
         client: &mut LightwalletClient,
-        window_start: u32,
-        window_end: u32,
-        detection: &OmrDetection,
-    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        if detection.message_count == 0 {
-            return Ok(Vec::new());
+        start: u32,
+        end: u32,
+    ) -> Result<ContractRecords, Box<dyn std::error::Error>> {
+        let dao_stream = client.get_compact_dao_calls(start, end).await?;
+        let dao_calls = collect_bounded(dao_stream, "GetCompactDaoCalls").await?;
+        let mut func_events = Vec::new();
+        for code in [MONEY_FUNC_AUTH_TOKEN_MINT, MONEY_FUNC_AUTH_TOKEN_FREEZE] {
+            let Some(stream) = classify_optional_func_stream(
+                client.get_compact_outputs_by_func(start, end, code).await,
+            )?
+            else {
+                continue;
+            };
+            let rows = collect_bounded(stream, "GetCompactOutputsByFunc").await?;
+            func_events.extend(rows.into_iter().filter(|b| b.encrypted_note.is_empty()));
         }
-        let secret: [u8; 32] = self
-            .secret_keys
-            .first()
-            .and_then(|s| s.get(..32))
-            .and_then(|s| s.try_into().ok())
-            .ok_or("No wallet secret available for PIR")?;
-        let pir =
-            darkfi_lightwalletd::unifomr::BatchPirClient::from_wallet(&secret, self.network_byte)?;
-        let queries = pir.message_queries(&detection.slots, detection.message_count)?;
-        let responses = client
-            .fetch_pir_messages(queries, window_start, window_end, detection.window_end_hash)
-            .await?;
-        let messages = pir
-            .decode_messages(&responses, &detection.slots, detection.message_count)
-            .map_err(|e| format!("UnifOMR Round 2: {e}; run `moonshine sync --force-trial`"))?;
-        tracing::debug!(
-            "UnifOMR Round 2: {} pertinent outputs via fixed-shape PIR",
-            messages.len()
-        );
-        blocks_from_pir_messages(
-            &messages,
-            &detection.slots,
-            &detection.slot_heights,
-            detection.window_end_hash.map(|hash| (window_end, hash)),
-        )
-        .map_err(Into::into)
+        Ok(ContractRecords {
+            dao_calls,
+            func_events,
+        })
     }
 
-    pub(super) async fn fetch_outputs_by_func(
+    pub(super) fn apply_contract_records(
         &self,
-        client: &mut LightwalletClient,
-        start: u32,
-        end: u32,
-        func_code: u32,
-    ) -> Result<Vec<crate::client::proto::CompactBlock>, Box<dyn std::error::Error>> {
-        let stream = client
-            .get_compact_outputs_by_func(start, end, func_code)
-            .await?;
-        let bodies = collect_bounded(stream, "GetCompactOutputsByFunc").await?;
-        Ok(compact_blocks_from_output_bodies(bodies)?
-            .into_iter()
-            .filter(|block| {
-                block.txs.iter().any(|tx| {
-                    tx.outputs
-                        .iter()
-                        .any(|output| !output.encrypted_note.is_empty())
-                })
-            })
-            .collect())
-    }
-
-    pub(super) async fn store_contract_records(
-        &self,
-        client: &mut LightwalletClient,
-        start: u32,
-        end: u32,
+        records: &ContractRecords,
+        from: u32,
+        scan_end: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use futures::StreamExt;
-        let mut dao = client.get_compact_dao_calls(start, end).await?;
-        while let Some(call) = dao.next().await {
-            let call = call?;
+        for call in &records.dao_calls {
+            if !height_in_scan_window(call.height, from, scan_end) {
+                continue;
+            }
             self.db.insert_dao_call(
                 call.height,
                 &call.tx_hash,
@@ -2060,33 +2125,25 @@ impl SyncEngine {
                 );
             }
         }
-        for code in [MONEY_FUNC_AUTH_TOKEN_MINT, MONEY_FUNC_AUTH_TOKEN_FREEZE] {
-            let Some(mut stream) = classify_optional_func_stream(
-                client.get_compact_outputs_by_func(start, end, code).await,
-            )?
-            else {
+        for body in &records.func_events {
+            if !height_in_scan_window(body.height, from, scan_end) {
                 continue;
-            };
-            while let Some(body) = stream.next().await {
-                let body = body?;
-                if body.encrypted_note.is_empty() {
-                    self.db
-                        .insert_func_event(body.height, &body.tx_hash, body.func_code)?;
-                    if self.db.changed() {
-                        crate::tx_status::emit(
-                            crate::tx_status::money_event_kind(body.func_code),
-                            "sync",
-                            "success",
-                            "confirmed",
-                            &hex::encode(&body.tx_hash),
-                            Some(body.height),
-                            "",
-                            None,
-                            crate::tx_status::money_event_detail(body.func_code),
-                            "",
-                        );
-                    }
-                }
+            }
+            self.db
+                .insert_func_event(body.height, &body.tx_hash, body.func_code)?;
+            if self.db.changed() {
+                crate::tx_status::emit(
+                    crate::tx_status::money_event_kind(body.func_code),
+                    "sync",
+                    "success",
+                    "confirmed",
+                    &hex::encode(&body.tx_hash),
+                    Some(body.height),
+                    "",
+                    None,
+                    crate::tx_status::money_event_detail(body.func_code),
+                    "",
+                );
             }
         }
         Ok(())
@@ -2160,12 +2217,15 @@ impl SyncEngine {
                     } else {
                         None
                     };
-                    // Skip if this exact on-chain coin commitment is already recorded for this tx
-                    // (e.g. a TOKEN_MINT output appearing in both a full block and an extra block).
-                    if let Some(c) = commitment
-                        && self.db.note_exists_by_commitment(&tx_hash_hex, c)?
-                    {
-                        continue;
+                    // Skip if this exact on-chain coin commitment is already recorded
+                    // (including via an earlier `NHPAY1:` payment notice).
+                    if let Some(c) = commitment {
+                        if let Ok(arr) = <[u8; 32]>::try_from(c) {
+                            let _ = self.db.mark_payment_notice_confirmed(&arr);
+                        }
+                        if self.db.note_exists_by_any_commitment(c)? {
+                            continue;
+                        }
                     }
                     // Nullifier = poseidon(secret, coin) — must match LWD nullifier stream.
                     let nullifier_bytes = {
@@ -2268,140 +2328,6 @@ impl SyncEngine {
         Ok(notes_found)
     }
 
-    /// Attempt UnifOMR detection via the server (scheme 0x05 only).
-    ///
-    /// `covered_end` is `Some(h)` when the server truncated the digest at its
-    /// DoS cap (`complete == false`) and only covered heights up to `h`.
-    /// The caller clamps its scan window to `h`, and refuses the window when
-    /// `h` is before the block it still has to scan. `window_end_hash` is the
-    /// chain Round 2 must read.
-    pub(super) async fn try_omr_detect(
-        &self,
-        client: &mut LightwalletClient,
-        start: u32,
-        end: u32,
-    ) -> Result<OmrDetection, Box<dyn std::error::Error>> {
-        let caps = client.get_omr_capabilities().await?;
-        if !caps.enabled {
-            return Err(format!(
-                "server OMR disabled (scheme={}, fpr={})",
-                caps.scheme, caps.false_positive_rate
-            )
-            .into());
-        }
-        tracing::debug!(
-            "server OMR enabled: scheme={}, fpr={}, max_range={}",
-            caps.scheme,
-            caps.false_positive_rate,
-            caps.max_range_per_request
-        );
-
-        if caps.scheme != darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME {
-            return Err(format!(
-                "server does not advertise {} (scheme={})",
-                darkfi_lightwalletd::unifomr::UNIFOMR_SCHEME_NAME,
-                caps.scheme
-            )
-            .into());
-        }
-
-        let max_range = if caps.max_range_per_request == 0 {
-            10_000
-        } else {
-            caps.max_range_per_request
-        };
-        if end.saturating_sub(start).saturating_add(1) > max_range {
-            return Err(format!(
-                "UnifOMR window [{start}, {end}] exceeds server max_range_per_request ({max_range})"
-            )
-            .into());
-        }
-
-        // The registered clue key is derived from the first wallet secret
-        // (`Wallet::wallet_secret_bytes`); other sub-address secrets never
-        // match it, so one detection key covers the wallet.
-        let secret: [u8; 32] = self
-            .secret_keys
-            .first()
-            .and_then(|s| s.get(..32))
-            .and_then(|s| s.try_into().ok())
-            .ok_or("No wallet secret available for OMR digest decode")?;
-        let clients = vec![darkfi_lightwalletd::unifomr::UnifOmrClient::from_wallet(
-            &secret,
-            self.network_byte,
-        )?];
-
-        let digest = self
-            .pooled_unif_omr_digest(client, &clients, start, end)
-            .await?;
-        let slot_heights = darkfi_lightwalletd::unifomr::unpack_slot_heights(&digest.slot_heights)?;
-        // A window that contains messages must bind Round 2 to this hash.
-        // An empty or short field would let the server strip that check.
-        let window_end_hash = require_window_end_hash(&digest.window_end_hash, &slot_heights)?;
-        // Truncated at a whole-height boundary: the covered end is the highest
-        // mapped height.
-        let covered_end = if digest.complete {
-            None
-        } else {
-            let end_h = slot_heights.iter().max().copied().ok_or(
-                "UnifOMR digest truncated with empty slot_heights; refusing to skip the uncovered tail",
-            )?;
-            tracing::warn!(
-                "UnifOMR digest truncated at DoS cap: covered up to height {end_h} \
-                 (requested [{start}, {end}]); scan window will be clamped"
-            );
-            Some(end_h)
-        };
-        let slots = decrypt_unif_omr_slots(&clients, &digest.encrypted_digest, slot_heights.len())?;
-        let mut heights: Vec<u32> = slots.iter().map(|&i| slot_heights[i]).collect();
-        heights.sort_unstable();
-        heights.dedup();
-        tracing::debug!(
-            "UnifOMR Round 1: {} matching heights in [{start}, {end}]",
-            heights.len()
-        );
-        Ok(OmrDetection {
-            heights,
-            slots,
-            message_count: slot_heights.len(),
-            covered_end,
-            slot_heights,
-            window_end_hash,
-        })
-    }
-
-    /// Detection keys for `clients`, cached in the wallet DB: a key is ~30 MiB
-    /// and slow to build, and any previously built key stays valid (its
-    /// randomness is per build; the decryption key comes from the wallet
-    /// secret). Only needed when the server has no live handle for us.
-    fn detection_keys(
-        &self,
-        clients: &[darkfi_lightwalletd::unifomr::UnifOmrClient],
-    ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-        let net = self.network_byte;
-        let mut keys = Vec::with_capacity(clients.len());
-        for (client_crypto, secret) in clients.iter().zip(&self.secret_keys) {
-            let cache_id = {
-                let mut h = blake3::Hasher::new_derive_key("moonshine detkey-cache v2 param2");
-                h.update(secret.get(..32).ok_or("wallet secret too short")?);
-                h.update(&[net]);
-                h.finalize().as_bytes().to_vec()
-            };
-            let key = match self.db.get_detection_key(&cache_id)? {
-                Some(k) => k.as_slice().to_vec(),
-                None => {
-                    let k = client_crypto.build_detection_key(net)?;
-                    if let Err(e) = self.db.put_detection_key(&cache_id, &k) {
-                        tracing::debug!("detection key cache write failed: {e}");
-                    }
-                    k
-                }
-            };
-            keys.push(key);
-        }
-        Ok(keys)
-    }
-
     /// Trial-decrypt download for one padded window.
     pub(super) async fn fetch_padded_window_blocks(
         &self,
@@ -2414,76 +2340,6 @@ impl SyncEngine {
         let stream = client.get_compact_output_bodies(pad_start, pad_end).await?;
         let bodies = collect_bounded(stream, "GetCompactOutputBodies").await?;
         compact_blocks_from_output_bodies(bodies).map_err(Into::into)
-    }
-
-    /// Digest from the server's detection-key pool. The handle is kept in the
-    /// wallet DB, so a later `moonshine sync` reuses it instead of uploading a
-    /// ~30 MiB key again. A missing or expired handle registers the key (built
-    /// or loaded only then); `NOT_FOUND` drops the stored handle and registers
-    /// a freshly built key once. The handle is never logged.
-    pub(super) async fn pooled_unif_omr_digest(
-        &self,
-        client: &mut LightwalletClient,
-        omr_clients: &[darkfi_lightwalletd::unifomr::UnifOmrClient],
-        start: u32,
-        end: u32,
-    ) -> Result<crate::client::proto::OmrDigestResponse, Box<dyn std::error::Error>> {
-        let server = self.server_url.as_str();
-        let net = self.network_byte;
-        if let Some(handle) = detection_pool_handle(&self.db, server, net) {
-            match client
-                .get_unif_omr_digest_from_pool(&handle, start, end)
-                .await
-            {
-                Ok(digest) => return Ok(digest),
-                Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                    clear_detection_pool(&self.db, server, net);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let keys = match self
-            .register_and_digest(client, self.detection_keys(omr_clients)?, start, end)
-            .await
-        {
-            Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                rebuild_detection_keys(omr_clients, net)?
-            }
-            other => return other,
-        };
-        self.register_and_digest(client, keys, start, end).await
-    }
-
-    async fn register_and_digest(
-        &self,
-        client: &mut LightwalletClient,
-        detection_keys: Vec<Vec<u8>>,
-        start: u32,
-        end: u32,
-    ) -> Result<crate::client::proto::OmrDigestResponse, Box<dyn std::error::Error>> {
-        let server = self.server_url.as_str();
-        let net = self.network_byte;
-        let registered = client.register_detection_key(detection_keys).await?;
-        if registered.handle.is_empty() {
-            return Err("RegisterDetectionKey returned an empty handle".into());
-        }
-        store_detection_pool(
-            &self.db,
-            server,
-            net,
-            &registered.handle,
-            registered.expires_unix,
-        );
-        match client
-            .get_unif_omr_digest_from_pool(&registered.handle, start, end)
-            .await
-        {
-            Err(e) if grpc_code_is(e.as_ref(), tonic::Code::NotFound) => {
-                clear_detection_pool(&self.db, server, net);
-                Err(e)
-            }
-            other => other,
-        }
     }
 
     /// Verify a freshly rebuilt Merkle tree against `GetTreeState` before
@@ -2664,8 +2520,16 @@ pub(super) fn authenticate_checkpoint_snapshot(
     Ok(expected_hash)
 }
 
+pub(super) struct ContractRecords {
+    dao_calls: Vec<crate::client::proto::CompactDaoCall>,
+    func_events: Vec<crate::client::proto::CompactOutputBody>,
+}
+
 /// RPC abstraction for [`SyncEngine::verify_and_finalize_rebuilt_tree`].
 pub(super) trait RebuildProbe {
+    fn has_scanned(&self) -> bool {
+        false
+    }
     async fn get_tree_state(
         &mut self,
         height: u32,
@@ -2678,13 +2542,17 @@ pub(super) trait RebuildProbe {
     ) -> Result<Vec<crate::client::proto::NoteCommitmentUpdate>, Box<dyn std::error::Error>>;
 }
 
-struct ClientRebuildProbe<'a> {
-    client: &'a mut LightwalletClient,
+pub(super) struct ClientRebuildProbe<'a> {
+    pub(super) client: &'a mut LightwalletClient,
     /// The outputs this sync tried to decrypt, when it downloaded all of them.
-    scanned: Option<ScannedOutputs>,
+    pub(super) scanned: Option<ScannedOutputs>,
 }
 
 impl RebuildProbe for ClientRebuildProbe<'_> {
+    fn has_scanned(&self) -> bool {
+        self.scanned.is_some()
+    }
+
     async fn get_tree_state(
         &mut self,
         height: u32,

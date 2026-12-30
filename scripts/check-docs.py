@@ -31,22 +31,36 @@ VERSION = read("Cargo.toml", r'^version = "(.+)"')
 PROTO = read("src/client.rs", r'CLIENT_PROTO_VERSION: &str = "(.+)"')
 PIN = read(".github/workflows/ci.yml", r"DARKFI_PIN: ([0-9a-f]{40})$")
 BLACKHAWK = read("Cargo.lock", r'name = "blackhawk-scan"\nversion = "(.+)"')
+CHAT_FRAMES = read("Cargo.lock", r'name = "blackhawk-chat-frames"\nversion = "(.+)"')
 LIGHTWALLETD = read("Cargo.lock", r'name = "darkfi-lightwalletd"\nversion = "(.+)"')
 
 # (what, the value from the code, a pattern whose first group must equal it)
 FACTS = [
     ("version", VERSION, r"^\*\*(\d+\.\d+\.\d+)\*\*"),
     ("blackhawk version", BLACKHAWK, r"`blackhawk-(?:unifomr|scan)`(?:\]\([^)]*\))? `(0\.\d+\.\d+)`"),
+    ("blackhawk-chat-frames version", CHAT_FRAMES, r"`blackhawk-chat-frames`(?:\]\([^)]*\))? `(0\.\d+\.\d+)`"),
     ("lightwalletd version", LIGHTWALLETD, r"`darkfi-lightwalletd` `(\d+\.\d+\.\d+)`"),
     ("proto version", PROTO, r"[Pp]roto(?:col)?(?: major| version)?(?: is)? `(\d+\.\d+\.\d+)`"),
+    ("proto major", PROTO.split(".")[0], r"[Pp]roto(?:col)? major `?(\d+)(?:\.x)?`?"),
     ("DarkFi pin", PIN[:9], r"[Pp]in `([0-9a-f]{9})`"),
     ("DarkFi pin", PIN, r"Current pin: `([0-9a-f]{40})`"),
 ]
 STALE = [
-    (r"UnifOMR v2", "the protocol is UnifOMR v3; only the wire name `unifomr-v2` keeps the 2"),
+    (r"UnifOMR v[1-35-9]", "the protocol is UnifOMR v4"),
+    (r"unifomr-v[1-35-9]", "the wire capability is `unifomr-v4`"),
+    (r"(?i)strict[_ -](?:unif)?omr", "the mode is UnifOMR v4 (`--unifomr-v4`)"),
+    (
+        r"RegisterDetectionKey|GetUnifOmrDigestFromPool|FetchPirMessages|RegisterOmrClue|GetClueKeyBucket",
+        "removed v3 RPC name",
+    ),
+    (r"unifomr_mvp_limits", "the protocol doc is `docs/unifomr-v4.md`"),
+    (r"--experimental-unifomr", "replaced by `--unifomr-v4`"),
+    (r"experimental_unifomr", "replaced by `unifomr_v4`"),
+    (r"--unifomr(?!-v4)", "replaced by `--unifomr-v4`"),
+    (r"--no-omr", "removed; sends use uniform v4 clue placement"),
     (r"darkfi[-_]mobile[-_]ffi(?!-(?:android|ios)\.sh)", "the crate is `blackhawk`"),
     (r"src/(?:sync|unifomr)\.rs", "the sync engine is in `src/sync/`"),
-    (r"[Ss]upplemental trial", "UnifOMR never falls back to trial decryption"),
+    (r"[Ss]upplemental trial", "UnifOMR v4 never falls back to trial decryption"),
 ]
 
 

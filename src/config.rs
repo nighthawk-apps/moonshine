@@ -41,11 +41,15 @@ pub struct Config {
     /// Block explorer base URL (no trailing slash). Empty = network default.
     #[serde(default)]
     pub explorer_url: Option<String>,
-    /// Experimental UnifOMR. Off uses padded trial decryption, which finds
-    /// payments that have no clue. On requires both wallets to register on
-    /// this lightwalletd; unregistered or cross-server payments stay invisible.
+    /// UnifOMR v4 (opt-in, default false). Built for busy chains: uploads ~31.1 MiB
+    /// of session keys daily over Tor (quiet chains cost more total traffic than
+    /// normal sync), returns up to 20 matches per window and halts visibly on
+    /// overflow (recover with `moonshine sync --force-trial`), and uses a
+    /// temporary 512-entry directory limit (exchange keys offline with
+    /// `moonshine clue-key`). Default false uses padded trial decryption.
+    /// DarkFi payments are not post-quantum.
     #[serde(default)]
-    pub experimental_unifomr: bool,
+    pub unifomr_v4: bool,
 }
 
 fn default_use_tor() -> bool {
@@ -66,7 +70,7 @@ impl Default for Config {
             tls_pin_sha256: Some(DEFAULT_TESTNET_TLS_PIN.to_string()),
             use_tor: default_use_tor(),
             explorer_url: None,
-            experimental_unifomr: false,
+            unifomr_v4: false,
         }
     }
 }
@@ -189,5 +193,14 @@ mod tests {
         .unwrap();
         assert_eq!(saved.server_url, "https://lwd.example:9067");
         assert!(!saved.use_tor);
+    }
+
+    #[test]
+    fn legacy_experimental_unifomr_key_is_ignored_and_defaults_false() {
+        let cfg = Config::parse(
+            "server_url = \"https://lwd.example:9067\"\nnetwork = \"testnet\"\nexperimental_unifomr = true\n",
+        )
+        .unwrap();
+        assert!(!cfg.unifomr_v4);
     }
 }
