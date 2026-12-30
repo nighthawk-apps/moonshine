@@ -803,9 +803,9 @@ early execution while the voting window is open and normal execution after it.
 ## Receiving the payout in Moonshine
 
 Default Moonshine sync is padded trial decryption, so a `drk` or DAO payout to
-your address is found without `--unifomr`. Use `--force-trial` only when you
-need to re-scan past a stuck cursor. Experimental `--unifomr` can miss clue-less
-payments.
+your address is found without `--unifomr-v4`. Use `--force-trial` only when you
+need to re-scan past a stuck cursor or recover an overflowed UnifOMR v4 window.
+Opt-in `--unifomr-v4` can miss clue-less payments.
 
 ```bash
 moonshine sync

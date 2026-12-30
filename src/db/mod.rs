@@ -83,10 +83,16 @@ mod tests;
 pub use queries::TreeOrigin;
 
 /// SQLite `user_version` stamped on every wallet this build creates.
-/// A file at any other version is refused, so no upgrade path can mint a new
-/// `wrap_key` over existing rows. The one exception is a 3.2.10 wallet: same
-/// tables, never stamped, and opened only with its own `wrap_key`.
-pub const SCHEMA_VERSION: i32 = 1;
+///
+/// Version 2 introduces UnifOMR v4 (`clue_keys`, `payment_notices`,
+/// `sent_notices`) and drops the legacy `detection_keys` table and v3 OMR meta
+/// keys (`omr_pool_handle:*`, `clue_reg_v3:*`). Version 1 wallets upgrade
+/// atomically to version 2 only after verifying `wrap_key` opens with the
+/// passphrase. Any other version is refused.
+pub const SCHEMA_VERSION: i32 = 2;
+
+/// Height interval between retained Merkle tree snapshots (1,024 blocks).
+pub const MERKLE_SNAPSHOT_INTERVAL: u32 = blackhawk_unifomr::RANGE_BLOCKS;
 
 /// An unspent note with every field needed to spend it, from
 /// [`WalletDb::list_unspent_full`] or [`WalletDb::list_unspent_dao_full`].

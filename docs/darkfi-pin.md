@@ -25,6 +25,6 @@ Current pin: `5d4ee050f62d6f4c36c4e0c87b09f7371fe04abd` (`nighthawk-testnet`). I
 | Client | Wallet DB |
 |--------|-----------|
 | Moonshine | Own SQLCipher pruned SQLite (`rusqlite` + `PRAGMA key`) |
-| Android / iOS / desktop UniFFI | Upstream `bin/drk` turso + experimental aegis256 |
+| Android / iOS / desktop (Blackhawk) | Upstream `bin/drk` turso + experimental aegis256 |
 
 Moonshine does **not** vendor or overlay `bin/drk`.

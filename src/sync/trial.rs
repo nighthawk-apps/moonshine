@@ -430,6 +430,7 @@ pub(super) type TrialHits =
 /// Strip outputs from supplemental `TOKEN_MINT` blocks that are already present
 /// in `in_window` (matching `(height, tx_hash, coin)`), avoiding duplicate work
 /// and synthetic `idx = 0` collisions.
+#[cfg(test)]
 pub(super) fn dedup_extra_blocks_against_window(
     in_window: &[crate::client::proto::CompactBlock],
     extra: Vec<crate::client::proto::CompactBlock>,

@@ -76,11 +76,11 @@ for ((i=0; i<TX_COUNT; i++)); do
     break
   fi
   if (( i % 2 == 0 )); then
-    mode=UnifOMR
+    mode=UnifOMR-v4
     args=(tx send --to "$IOS_ADDR" --amount "$AMOUNT" --fee "$FEE" --memo "ios-e2e-u-$i")
   else
-    mode=TrialDecrypt
-    args=(tx send --to "$IOS_ADDR" --amount "$AMOUNT" --fee "$FEE" --memo "ios-e2e-t-$i" --no-omr)
+    mode=UniformClue
+    args=(tx send --to "$IOS_ADDR" --amount "$AMOUNT" --fee "$FEE" --memo "ios-e2e-t-$i")
   fi
   echo "[tx $((i+1))/$TX_COUNT] sender=$sender mode=$mode bal=$(atomic_balance "$sender")"
   # Sync with backoff when LWD rate-limits (common under parallel load).
@@ -122,7 +122,7 @@ for ((i=0; i<UNIFOMR_COUNT; i++)); do
   w="${SENDERS[$idx]}"
   out=""
   for attempt in 1 2 3 4 5; do
-    out=$("$MOON" -w "$w" --server "$SERVER" sync --unifomr 2>&1) || true
+    out=$("$MOON" -w "$w" --server "$SERVER" sync --unifomr-v4 2>&1) || true
     if echo "$out" | rg -q 'rate limit|ResourceExhausted'; then
       echo "[unifomr $((i+1))] rate-limited; sleep $((attempt*8))s"
       sleep $((attempt * 8))
@@ -133,7 +133,7 @@ for ((i=0; i<UNIFOMR_COUNT; i++)); do
   # Success: full sync OK, or RegisterCluePublicKey landed (unix key_version).
   if echo "$out" | rg -q 'Registered UnifOMR clue|Sync complete|already registered|Caught up'; then
     u_ok=$((u_ok+1))
-  elif echo "$out" | rg -q 'OMR detection failed|strict UnifOMR refuses' && echo "$out" | rg -q 'Registered UnifOMR clue'; then
+  elif echo "$out" | rg -q 'OMR detection failed|UnifOMR v4 refuses|UnifOMR v4 overflow' && echo "$out" | rg -q 'Registered UnifOMR clue'; then
     u_ok=$((u_ok+1))
   else
     u_fail=$((u_fail+1))

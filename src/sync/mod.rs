@@ -34,18 +34,20 @@
 //!    stored (Money `Custom(5)`).
 //! 4. `GetNullifiers(scan_start..scan_end)` — mark spent notes
 //!
-//! Experimental `--unifomr` / `experimental_unifomr` uses sparse UnifOMR +
-//! fixed-shape message PIR instead. Tip advances only after commitments + nullifiers for
-//! the full range succeed (and, in UnifOMR mode, after sparse fetches for
-//! every matching height succeed).
+//! Experimental `--unifomr-v4` / `unifomr_v4` uses the shared `blackhawk-unifomr`
+//! planner: closed 1,024-block ranges with at least 2,560 clue outputs use
+//! UnifOMR v4 (Round-1 digest + fixed-shape Round-2 `CompactPir`), and quiet
+//! ranges download in full for trial decryption. Errors and overflow never fall
+//! back to `GetCompactOutputBodies`. Tip advances only after commitments and
+//! nullifiers for the applied range succeed.
 //!
 //! Privacy mitigations:
 //! - Power-of-2 bucket block-range padding (parity with mobile UniFFI)
 //! - Jittered sleep between requests (anti-fingerprinting)
 //! - Error redaction (strips IPs/URLs from error messages)
 //! - TLS + cert pin required for non-localhost HTTPS
-//! - UnifOMR Round 2 is fixed-shape PIR: the same request whether or not
-//!   anything matched
+//! - UnifOMR v4 Round 2 is fixed-shape `CompactPir`: the same request whether
+//!   or not anything matched, or if more than 20 payments overflowed.
 
 use crate::client::LightwalletClient;
 use crate::db::{TreeOrigin, WalletDb};
@@ -60,10 +62,14 @@ mod omr;
 #[cfg(test)]
 mod tests;
 mod trial;
+mod unifomr_v4;
+#[cfg(test)]
+mod unifomr_v4_tests;
 
 pub use engine::SyncEngine;
 pub use omr::*;
 pub use trial::*;
+pub use unifomr_v4::OmrOverflowError;
 
 /// Maximum blocks to request in a single range RPC.
 /// Must stay ≤ lightwalletd `max_range_per_request` (10_000) **after**

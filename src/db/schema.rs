@@ -27,12 +27,16 @@ impl WalletDb {
     /// Open or create `path`, SQLCipher-encrypted under `passphrase`.
     ///
     /// A new database is stamped `SCHEMA_VERSION` and given a fresh wrap key.
-    /// An existing database must already be at that version, or be a 3.2.10
-    /// wallet, which is stamped. Rows in
-    /// `addresses`, `notes`, `token_mints`, `dao_records`, `deploy_auths`, or
-    /// wrapped `wallet_meta` (`derivation_seed`, `omr_pool_handle:*`) without a
-    /// wrap key are an error: generating one would leave those secrets
-    /// undecryptable and the wallet would show a zero balance.
+    /// Existing version 2 databases open directly; version 1 databases upgrade
+    /// atomically to version 2 (dropping `detection_keys` and purging v3 OMR
+    /// metadata without migration) only after confirming `wrap_key` unwraps.
+    /// An unstamped version 0 database is allowed only when empty or when its
+    /// tables match the current schema and its own `wrap_key` opens. Rows in
+    /// `addresses`, `notes`, `token_mints`, `dao_records`, `deploy_auths`,
+    /// `payment_notices`, `sent_notices`, or wrapped `wallet_meta`
+    /// (`derivation_seed`, `unifomr_v4_session:*`, `unifomr_v4_overflow:*`,
+    /// `omr_pool_handle:*`) without a wrap key are an error: generating one
+    /// would leave those secrets undecryptable and hide funds.
     pub(crate) fn open_with_passphrase(path: &str, passphrase: &str) -> SqlResult<Self> {
         let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
         if let Some(parent) = Path::new(path).parent()
@@ -82,8 +86,8 @@ impl WalletDb {
                 if db.sensitive_row_count()? > 0 {
                     return Err(to_sql(
                         "wallet database already has wrapped secrets (addresses, notes, token \
-                         mints, DAO records, deploy auths, derivation_seed, or an OMR pool \
-                         handle) but no wrap_key. Refusing to generate a new wrap key: existing \
+                         mints, DAO records, deploy auths, payment notices, derivation_seed, or \
+                         OMR state) but no wrap_key. Refusing to generate a new wrap key: existing \
                          secrets would not decrypt and the wallet would show a zero balance."
                             .into(),
                     ));
@@ -119,12 +123,17 @@ impl WalletDb {
         Ok(db)
     }
 
-    /// `user_version` must be [`SCHEMA_VERSION`], or 0 on a brand-new empty DB,
-    /// an empty matching-schema DB (without a broken wrap_key), or a 3.2.10
-    /// wallet whose tables match current and whose wrap_key opens.
+    /// `user_version` must be [`SCHEMA_VERSION`], `1` (upgraded atomically to
+    /// `2` only after validating `wrap_key`), or `0` on a brand-new empty DB,
+    /// an empty matching-schema DB (without a broken `wrap_key`), or an
+    /// unstamped wallet whose tables match current and whose `wrap_key` opens.
     fn refuse_incompatible_schema(&self, passphrase: &str) -> SqlResult<()> {
         let version = self.user_version()?;
         if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if version == 1 {
+            self.upgrade_v1_to_v2(passphrase)?;
             return Ok(());
         }
         if version == 0 && self.is_allowed_unstamped_db(passphrase)? {
@@ -137,6 +146,74 @@ impl WalletDb {
             )
             .into(),
         ))
+    }
+
+    /// Upgrade a schema v1 database to v2 atomically, purging legacy UnifOMR v3
+    /// state (`detection_keys`, `omr_pool_handle:*`, `clue_reg_v3:*`) without
+    /// migrating it. Fails closed before modifying anything if `wrap_key` is
+    /// missing over sensitive rows or cannot unwrap with `passphrase`.
+    fn upgrade_v1_to_v2(&self, passphrase: &str) -> SqlResult<()> {
+        let to_sql = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
+        let has_rows = self.sensitive_row_count()? > 0;
+        let stored = self.get_meta(crate::secret_wrap::META_WRAP_KEY)?;
+        let salt = self.get_meta(crate::secret_wrap::META_PASS_SALT)?;
+        match (stored, salt) {
+            (Some(stored), Some(salt)) => {
+                crate::secret_wrap::unwrap_meta_wrap_key(&stored, passphrase, &salt)
+                    .map_err(to_sql)?;
+            }
+            (Some(_), None) => {
+                return Err(to_sql(
+                    "wallet database schema version 1 has a wrap_key but no pass_salt. \
+                     Refusing to upgrade."
+                        .into(),
+                ));
+            }
+            (None, _) if has_rows => {
+                return Err(to_sql(
+                    "wallet database schema version 1 has wrapped secrets but no wrap_key. \
+                     Refusing to upgrade or generate a new wrap key."
+                        .into(),
+                ));
+            }
+            (None, _) => {}
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "
+            DROP TABLE IF EXISTS detection_keys;
+            DELETE FROM wallet_meta
+              WHERE instr(key, 'omr_pool_handle:') = 1
+                 OR instr(key, 'clue_reg_v3:') = 1;
+            CREATE TABLE IF NOT EXISTS clue_keys (
+                network INTEGER NOT NULL,
+                payment_pubkey BLOB NOT NULL,
+                key_version INTEGER NOT NULL,
+                clue_public_key BLOB NOT NULL,
+                ownership_proof BLOB NOT NULL,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (network, payment_pubkey)
+            );
+            CREATE TABLE IF NOT EXISTS payment_notices (
+                coin BLOB PRIMARY KEY,
+                notice_wrapped BLOB NOT NULL,
+                received_at INTEGER NOT NULL,
+                scanned_at_import INTEGER NOT NULL,
+                confirmed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sent_notices (
+                tx_hash TEXT NOT NULL,
+                output_index INTEGER NOT NULL,
+                notice_wrapped BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (tx_hash, output_index)
+            );
+            ",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Whether a `user_version == 0` database is safe to open and stamp:
@@ -189,6 +266,8 @@ impl WalletDb {
             "token_mints",
             "dao_records",
             "deploy_auths",
+            "payment_notices",
+            "sent_notices",
         ] {
             let present: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -211,10 +290,13 @@ impl WalletDb {
             |row| row.get(0),
         )?;
         if meta_present > 0 {
-            // `instr` so the underscore in `omr_pool_handle` is not a LIKE wildcard.
+            // `instr` so underscores in key prefixes are not LIKE wildcards.
             let wrapped_meta: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM wallet_meta \
-                 WHERE key = 'derivation_seed' OR instr(key, 'omr_pool_handle:') = 1",
+                 WHERE key = 'derivation_seed' \
+                    OR instr(key, 'unifomr_v4_session:') = 1 \
+                    OR instr(key, 'unifomr_v4_overflow:') = 1 \
+                    OR instr(key, 'omr_pool_handle:') = 1",
                 [],
                 |row| row.get(0),
             )?;
@@ -338,10 +420,31 @@ impl WalletDb {
                 lock_height INTEGER
             );
 
-            -- Built UnifOMR detection keys (~30 MiB each), reused across syncs.
-            CREATE TABLE IF NOT EXISTS detection_keys (
-                key_id BLOB PRIMARY KEY,
-                det_key BLOB NOT NULL
+            CREATE TABLE IF NOT EXISTS clue_keys (
+                network INTEGER NOT NULL,
+                payment_pubkey BLOB NOT NULL,
+                key_version INTEGER NOT NULL,
+                clue_public_key BLOB NOT NULL,
+                ownership_proof BLOB NOT NULL,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (network, payment_pubkey)
+            );
+
+            CREATE TABLE IF NOT EXISTS payment_notices (
+                coin BLOB PRIMARY KEY,
+                notice_wrapped BLOB NOT NULL,
+                received_at INTEGER NOT NULL,
+                scanned_at_import INTEGER NOT NULL,
+                confirmed INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS sent_notices (
+                tx_hash TEXT NOT NULL,
+                output_index INTEGER NOT NULL,
+                notice_wrapped BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (tx_hash, output_index)
             );
 
             CREATE TABLE IF NOT EXISTS dao_proposals (

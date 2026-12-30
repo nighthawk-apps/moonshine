@@ -128,13 +128,6 @@ fn force_trial_ignores_a_strict_cursor_already_at_the_tip() {
 }
 
 #[test]
-fn pool_handle_expiry() {
-    assert!(pool_handle_usable(0, 1_000));
-    assert!(pool_handle_usable(2_000, 1_999));
-    assert!(!pool_handle_usable(2_000, 2_000));
-}
-
-#[test]
 fn padded_commitment_window_drops_heights_outside_scan() {
     let (pad_start, pad_end) = pad_block_range(42000, 42100, 50_000);
     assert!(pad_start < 42000);
@@ -504,133 +497,6 @@ fn batch_open_blocks_enforces_trailing_byte_check_and_falls_back() {
     assert_eq!(hits.get(&(0, 0, 0)).unwrap().0.value, 123_456);
 }
 
-fn pir_entry(height: u32, tx: u8, output_index: u32) -> darkfi_lightwalletd::unifomr::PirMessage {
-    darkfi_lightwalletd::unifomr::PirMessage {
-        height,
-        block_hash: [height as u8; 32],
-        prev_hash: [height.wrapping_sub(1) as u8; 32],
-        tx_hash: [tx; 32],
-        output_index,
-        func_code: 3,
-        coin: [tx
-            .wrapping_mul(16)
-            .wrapping_add((output_index as u8).wrapping_add(1)); 32],
-        encrypted_note: vec![0xAA; 8],
-        omr_metadata_enc: Vec::new(),
-    }
-}
-
-/// Digest slots where `messages[k]` sits in slot `k`.
-fn rebuild_pir(
-    messages: &[darkfi_lightwalletd::unifomr::PirMessage],
-) -> Result<Vec<crate::client::proto::CompactBlock>, String> {
-    let slots: Vec<usize> = (0..messages.len()).collect();
-    let heights: Vec<u32> = messages.iter().map(|m| m.height).collect();
-    blocks_from_pir_messages(messages, &slots, &heights, None)
-}
-
-/// PIR entries become partial blocks: only retrieved outputs, in slot order,
-/// grouped by height and transaction. No placeholder outputs.
-#[test]
-fn pir_messages_rebuild_partial_blocks() {
-    let blocks = rebuild_pir(&[
-        pir_entry(10, 1, 2),
-        pir_entry(10, 1, 0),
-        pir_entry(12, 7, 1),
-    ])
-    .unwrap();
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0].height, 10);
-    assert_eq!(blocks[0].hash, vec![10u8; 32]);
-    assert_eq!(blocks[0].txs.len(), 1);
-    let outputs = &blocks[0].txs[0].outputs;
-    assert_eq!(outputs.len(), 2, "no placeholder for the missing output");
-    assert_eq!(outputs[0].coin, pir_entry(10, 1, 2).coin.to_vec());
-    assert_eq!(outputs[1].coin, pir_entry(10, 1, 0).coin.to_vec());
-    assert_eq!(blocks[1].txs[0].outputs.len(), 1);
-}
-
-#[test]
-fn pir_messages_reject_huge_output_index_without_allocating() {
-    use darkfi_lightwalletd::unifomr::MAX_PIR_OUTPUT_INDEX;
-    let err = rebuild_pir(&[pir_entry(10, 1, u32::MAX)]).unwrap_err();
-    assert!(err.contains("output_index"), "{err}");
-    let err = rebuild_pir(&[pir_entry(10, 1, MAX_PIR_OUTPUT_INDEX + 1)]).unwrap_err();
-    assert!(err.contains("output_index"), "{err}");
-    let blocks = rebuild_pir(&[pir_entry(10, 1, MAX_PIR_OUTPUT_INDEX)]).unwrap();
-    assert_eq!(blocks[0].txs[0].outputs.len(), 1);
-}
-
-#[test]
-fn round1_window_end_hash_rejected_when_messages_exist() {
-    assert!(require_window_end_hash(&[], &[]).unwrap().is_none());
-    let err = require_window_end_hash(&[], &[10, 11]).unwrap_err();
-    assert!(err.contains("window_end_hash"), "{err}");
-    assert!(err.contains("0 bytes"), "{err}");
-    assert!(err.contains("unbound Round 2"), "{err}");
-    let err = require_window_end_hash(&[0u8; 16], &[10]).unwrap_err();
-    assert!(err.contains("16 bytes"), "{err}");
-    let hash = [0xABu8; 32];
-    assert_eq!(require_window_end_hash(&hash, &[10]).unwrap(), Some(hash));
-    // A wrong-length hash is still an error on an empty window.
-    assert!(require_window_end_hash(&[1, 2, 3], &[]).is_err());
-}
-
-#[test]
-fn pir_messages_reject_window_end_hash_mismatch() {
-    let end = [0xEEu8; 32];
-    let on_end = pir_entry(10, 1, 0);
-    let err = blocks_from_pir_messages(&[on_end], &[0], &[10], Some((10, end))).unwrap_err();
-    assert!(err.contains("Round-1"), "{err}");
-
-    let on_end = pir_entry(10, 1, 0);
-    blocks_from_pir_messages(&[on_end], &[0], &[10], Some((10, [10u8; 32]))).unwrap();
-    // A message at another height is not the window-end block.
-    blocks_from_pir_messages(&[pir_entry(8, 1, 0)], &[0], &[8], Some((10, end))).unwrap();
-}
-
-#[test]
-fn pir_messages_reject_duplicate_coin_at_distinct_locations() {
-    let first = pir_entry(10, 1, 0);
-    let mut second = pir_entry(11, 2, 3);
-    assert_ne!(
-        (first.height, first.tx_hash, first.output_index),
-        (second.height, second.tx_hash, second.output_index)
-    );
-    second.coin = first.coin;
-    let err = rebuild_pir(&[first, second]).unwrap_err();
-    assert!(err.contains("one coin twice"), "{err}");
-}
-
-#[test]
-fn pir_messages_reject_duplicate_output_and_conflicting_hashes() {
-    let mut again = pir_entry(10, 1, 2);
-    again.coin = [0xEE; 32];
-    let err = rebuild_pir(&[pir_entry(10, 1, 2), again]).unwrap_err();
-    assert!(err.contains("twice"), "{err}");
-
-    let mut fork = pir_entry(10, 2, 0);
-    fork.block_hash = [0xF0; 32];
-    let err = rebuild_pir(&[pir_entry(10, 1, 0), fork]).unwrap_err();
-    assert!(err.contains("disagree"), "{err}");
-
-    let mut fork = pir_entry(10, 2, 0);
-    fork.prev_hash = [0xF1; 32];
-    let err = rebuild_pir(&[pir_entry(10, 1, 0), fork]).unwrap_err();
-    assert!(err.contains("disagree"), "{err}");
-}
-
-#[test]
-fn pir_messages_reject_slot_height_mismatch() {
-    let messages = [pir_entry(10, 1, 0), pir_entry(12, 2, 0)];
-    let slot_heights = [10u32, 11, 12];
-    let err = blocks_from_pir_messages(&messages, &[0, 1], &slot_heights, None).unwrap_err();
-    assert!(err.contains("digest says 11"), "{err}");
-    assert!(blocks_from_pir_messages(&messages, &[0, 2], &slot_heights, None).is_ok());
-    let err = blocks_from_pir_messages(&messages, &[0, 3], &slot_heights, None).unwrap_err();
-    assert!(err.contains("outside"), "{err}");
-}
-
 #[test]
 fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
     use super::engine::{
@@ -777,16 +643,6 @@ fn strict_tree_state_reorg_rejects_mismatch_and_unserved_cursor() {
     assert!(err.contains("0-byte"), "{err}");
     assert!(err.contains("refusing to skip"), "{err}");
     assert!(classify_tree_state_hash(cursor, floor, &[9u8; 32]).is_err());
-}
-
-#[test]
-fn truncated_digest_before_scan_start_is_an_error() {
-    let err = scan_end_after_digest(100, 200, Some(99)).unwrap_err();
-    assert!(err.contains("before scan start"), "{err}");
-    assert_eq!(scan_end_after_digest(100, 200, Some(100)).unwrap(), 100);
-    assert_eq!(scan_end_after_digest(100, 200, Some(150)).unwrap(), 150);
-    assert_eq!(scan_end_after_digest(100, 200, Some(200)).unwrap(), 200);
-    assert_eq!(scan_end_after_digest(100, 200, None).unwrap(), 200);
 }
 
 #[test]
@@ -1334,7 +1190,7 @@ async fn detect_hash_reorg_ancestor_handles_missing_body_and_avoids_unpadded_get
         assert_eq!(probe.tree_state_calls, vec![4096]);
     }
 
-    // Case 4: strict_omr same-height reorg at tip walks ONLY snapshot anchors via GetTreeState.
+    // Case 4: unifomr_v4 same-height reorg at tip walks ONLY snapshot anchors via GetTreeState.
     {
         let db = WalletDb::in_memory().unwrap();
         db.record_synced_block_hash(4096, &h4096).unwrap();

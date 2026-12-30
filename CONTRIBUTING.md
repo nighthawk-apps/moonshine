@@ -40,10 +40,10 @@ Do not weaken `[lints.rust] warnings = "deny"`, clippy limits, or `deny.toml` ig
 
 Every change must preserve Moonshine's core invariants:
 
-- **No secrets in logs or errors:** never log mnemonics, `MOONSHINE_WALLET_PASS`, spend keys, wrap keys, detection keys, or OMR pool handles. Redact URLs, `.onion` addresses, IPs, and `host:port` with `sync::redact_sync_error`.
+- **No secrets in logs or errors:** never log mnemonics, `MOONSHINE_WALLET_PASS`, spend keys, wrap keys, detection keys, or UnifOMR v4 session handles. Redact URLs, `.onion` addresses, IPs, and `host:port` with `sync::redact_sync_error`.
 - **No silent clearnet or Tor downgrade:** remote non-loopback endpoints require `https://` + a leaf SHA-256 `tls_pin_sha256`. When `use_tor = true`, Tor bootstrap or dial failures must fail closed — never fall back to direct TCP.
 - **Fail-closed storage and parsing:** never mint a fresh `wrap_key` over existing rows, never ignore `user_version` mismatches, and bound untrusted gRPC/PIR/directory sizes before allocation.
-- **Strict UnifOMR privacy:** strict UnifOMR mode must not fall back to `GetCompactOutputBodies` or unpadded `GetBlock`. Range queries on the wire must pass `require_padded_range`.
+- **UnifOMR v4 privacy:** UnifOMR v4 mode must not fall back to `GetCompactOutputBodies` or unpadded `GetBlock`. Range queries on the wire must pass `require_padded_range`.
 - **Lockstep protocol changes:** if `proto/lightwallet.proto` changes, coordinate lockstep updates across `darkfi-lightwalletd` and `blackhawk` before merging.
 
 ## Pull Request Expectations

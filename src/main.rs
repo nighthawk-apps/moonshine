@@ -23,7 +23,9 @@ use std::str::FromStr;
 
 mod amount;
 mod broadcast;
+mod chat_interop;
 mod client;
+mod clue_keys;
 mod coins;
 mod config;
 mod contract_ops;
@@ -104,11 +106,13 @@ enum Command {
         force_trial: bool,
         #[arg(
             long,
-            help = "Experimental UnifOMR. Both wallets must already be registered \
-                    on this lightwalletd. Unregistered or cross-server payments \
-                    stay invisible. Default is padded trial decryption."
+            help = "UnifOMR v4 (opt-in, built for busy chains). Uploads ~31.1 MiB/day \
+                    of session keys over Tor (quiet chains cost more total traffic \
+                    than normal sync). Returns up to 20 matches per window and halts \
+                    visibly on overflow (recover with --force-trial). Temporary \
+                    512-entry directory limit. DarkFi payments are not post-quantum."
         )]
-        unifomr: bool,
+        unifomr_v4: bool,
         /// Rebuild the Money Merkle tree from LWD `GetNoteCommitments` (height 0..=tip).
         /// Sync/spend also do this automatically when a birthday rescan skipped
         /// earlier commitments (Money Custom(5) / TransferMerkleRootNotFound).
@@ -138,8 +142,20 @@ enum Command {
         use_tor: Option<bool>,
         #[arg(long, help = "Set leaf certificate SHA-256 pin hex")]
         tls_pin: Option<String>,
-        #[arg(long, help = "Toggle experimental UnifOMR feature flag (true/false)")]
-        experimental_unifomr: Option<bool>,
+        #[arg(long, help = "Toggle UnifOMR v4 opt-in flag (true/false)")]
+        unifomr_v4: Option<bool>,
+    },
+
+    /// Offline UnifOMR v4 clue-key bundles (`NHCLUE1:`, 9 frames)
+    ClueKey {
+        #[command(subcommand)]
+        sub: ClueKeySubcommand,
+    },
+
+    /// Offline payment notices (`NHPAY1:`, verified locally on normal sync)
+    Notice {
+        #[command(subcommand)]
+        sub: NoticeSubcommand,
     },
 
     /// Show version info
@@ -183,25 +199,6 @@ enum WalletSubcommand {
         #[arg(long)]
         birthday: Option<u32>,
     },
-    /// Export the UnifOMR detection key.
-    ///
-    /// The key is not printed unless `--show-secret` is set and stdout is a TTY.
-    /// `--out` writes the hex to a new mode-0600 file and prints only that path.
-    Export {
-        /// Print the detection key to a TTY. Refused when stdout is not a terminal.
-        #[arg(
-            long,
-            help = "Print the detection key to a TTY. Refused when stdout is not a terminal."
-        )]
-        show_secret: bool,
-        /// Write the detection key hex to a new mode-0600 file and print only the path.
-        #[arg(
-            long,
-            value_name = "PATH",
-            help = "Write the detection key hex to a new mode-0600 file and print only the path."
-        )]
-        out: Option<std::path::PathBuf>,
-    },
     /// Delete the active wallet's database and sidecar files. Funds stay
     /// recoverable only from the mnemonic.
     Delete {
@@ -211,6 +208,50 @@ enum WalletSubcommand {
     },
     List,
     Info,
+}
+
+#[derive(Subcommand, Debug)]
+enum ClueKeySubcommand {
+    /// Export an address's signed UnifOMR v4 clue key as 9 NHCLUE1: frames.
+    /// Sharing links that payment address to your chat identity.
+    Export {
+        /// Wallet payment address to export (defaults to the default address).
+        #[arg(long)]
+        address: Option<String>,
+        /// Write the 9 frames to a mode-0600 file instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Import a 9-frame NHCLUE1: bundle from a file or stdin (zero RPCs).
+    Import {
+        /// File holding the 9 NHCLUE1: frames (reads stdin if omitted).
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+    },
+    /// List known recipient clue keys for the configured network.
+    List,
+}
+
+#[derive(Subcommand, Debug)]
+enum NoticeSubcommand {
+    /// Export stored NHPAY1: payment notice frame(s) for an outgoing tx hash.
+    Export {
+        /// Outgoing transaction hash (64 hex chars).
+        tx_hash: String,
+        /// Write the frame(s) to a mode-0600 file instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Import an incoming NHPAY1: payment notice offline (zero RPCs).
+    Import {
+        /// NHPAY1: frame string (or pass --file / pipe on stdin).
+        frame: Option<String>,
+        /// File holding the NHPAY1: frame.
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+    },
+    /// List stored incoming payment notices and their verification status.
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -249,10 +290,10 @@ enum TxSubcommand {
     },
     Broadcast {
         hex: String,
-        /// Recipient DarkFi address (when broadcasting under experimental UnifOMR with clue).
+        /// Recipient DarkFi address (when broadcasting under UnifOMR v4 with clues).
         #[arg(long)]
         to: Option<String>,
-        /// Compact output index for the recipient's UnifOMR clue
+        /// Compact output index for the recipient's UnifOMR v4 clue
         /// (required with --to when no local wallet is open).
         #[arg(long)]
         clue_output_index: Option<u32>,
@@ -370,23 +411,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 if let Some(height) = birthday {
                     println!("Set wallet birthday to height {}.", height);
                 }
-            }
-            WalletSubcommand::Export { show_secret, out } => {
-                let plan =
-                    plan_detection_key_export(show_secret, std::io::stdout().is_terminal(), out)?;
-                let w = wallet::Wallet::open(&args.wallet_name)?;
-                let dk = w.derive_unifomr_detection_key(&config.network)?;
-                match plan {
-                    DetectionKeyExport::PrintToTty => {
-                        println!("UnifOMR detection key (hex): {}", hex::encode(&dk));
-                    }
-                    DetectionKeyExport::WriteFile(path) => {
-                        let encoded = hex::encode(&dk);
-                        crate::secret_wrap::write_mode_0600_create_new(&path, encoded.as_bytes())?;
-                        println!("{}", path.display());
-                    }
-                }
-                println!("⚠️  Full seed export requires manual backup.");
             }
             WalletSubcommand::Delete { yes } => {
                 if !yes {
@@ -595,7 +619,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         println!("  Direction:    {}", tx.direction);
                         println!(
                             "  Amount:       {} {} ({} atomic)",
-                            crate::amount::format_drk_atomic(tx.value_raw as u64),
+                            display_amount(tx.value_raw, &tx.token_id),
                             tx.token_id,
                             tx.value_raw
                         );
@@ -608,11 +632,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         {
                             println!("  Memo:         {}", memo);
                         }
-                        println!(
-                            "  Explorer:     {}/tx/{}",
-                            config.explorer_base_url(),
-                            tx.hash
-                        );
+                        if tx.hash.starts_with(chat_interop::NOTICE_HISTORY_PREFIX) {
+                            println!(
+                                "  Source:       Verified payment notice (no proven DarkFi tx id)"
+                            );
+                        } else {
+                            println!(
+                                "  Explorer:     {}/tx/{}",
+                                config.explorer_base_url(),
+                                tx.hash
+                            );
+                        }
                     }
                     None => {
                         println!("Transaction not found: {}", hash);
@@ -651,7 +681,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         None
                     };
-                if config.experimental_unifomr
+                if config.unifomr_v4
                     && to.is_some()
                     && maybe_wallet.is_none()
                     && clue_output_index.is_none()
@@ -660,7 +690,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     tx_status::emit_failure("broadcast", "build", "", reason);
                     return Err(reason.into());
                 }
-                let decoded_outputs = if config.experimental_unifomr && to.is_some() {
+                let decoded_outputs = if config.unifomr_v4 && to.is_some() {
                     let tx = {
                         use darkfi::tx::Transaction;
                         use darkfi_serial::Decodable;
@@ -694,9 +724,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         return Err(reason.into());
                     }
                 };
-                let (omr_clue_output_index, omr_clue, extra_omr_clues) = if !config
-                    .experimental_unifomr
-                {
+                let (omr_clue_output_index, omr_clue, extra_omr_clues) = if !config.unifomr_v4 {
                     (0u32, Vec::new(), Vec::new())
                 } else if let Some(ref to_addr) = to {
                     let recipient_addr = darkfi_sdk::crypto::keypair::Address::from_str(to_addr)
@@ -717,45 +745,40 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         .as_slice()
                         .try_into()
                         .map_err(|_| "recipient public key must be 32 bytes")?;
-                    // Isolate the Tor circuit between the bucket lookup and SendTransaction.
+                    // Isolate the Tor circuit between the directory lookup and SendTransaction.
                     let mut clue_client = client::LightwalletClient::new(
                         &config.server_url,
                         config.tls_pin_sha256.clone(),
                     )
                     .with_tor(config.use_tor);
-                    let recipient_clue_pk = match clue_client.lookup_clue_key(&recipient_pk).await {
-                        Ok(None) => {
-                            println!(
-                                "Recipient has no UnifOMR clue key on this server; \
-                                     broadcasting without a recipient clue (trial decryption finds it)."
-                            );
-                            None
-                        }
-                        Ok(Some(entry)) => {
-                            let network_byte = wallet::Wallet::network_byte(&config.network);
-                            match send::verified_unifomr_clue_pk(
-                                network_byte,
-                                &recipient_pk,
-                                &entry,
-                            ) {
-                                Ok(pk) => Some(pk),
-                                Err(e) => {
-                                    tx_status::phase("broadcast");
-                                    tx_status::emit_failure("broadcast", "broadcast", "", &e);
-                                    return Err(format!("UnifOMR clue rejected ({e}).").into());
-                                }
+                    let network_byte = wallet::Wallet::network_byte(&config.network);
+                    let recipient_clue_pk = match clue_keys::resolve_clue_key(
+                        maybe_wallet.as_ref().map(|w| &w.db),
+                        network_byte,
+                        &recipient_pk,
+                        &mut clue_client,
+                    )
+                    .await
+                    {
+                        Ok(key) => {
+                            if key.is_none() {
+                                println!(
+                                    "No UnifOMR v4 clue key known for recipient; attaching a \
+                                     nobody clue (trial decryption finds it)."
+                                );
                             }
+                            key
                         }
                         Err(e) => {
-                            let reason = sync::redact_sync_error(&e.to_string());
+                            let reason = sync::redact_sync_error(&e);
                             tx_status::phase("broadcast");
                             tx_status::emit_failure("broadcast", "broadcast", "", &reason);
-                            return Err(format!("UnifOMR clue PK lookup failed: {reason}").into());
+                            return Err(format!("UnifOMR v4 clue lookup failed: {reason}").into());
                         }
                     };
                     let wallet_secrets = maybe_wallet
                         .as_ref()
-                        .map(ops_dispatch::collect_wallet_secrets)
+                        .map(ops_dispatch::collect_clue_secrets)
                         .transpose()?;
                     let own_clue_pk = maybe_wallet
                         .as_ref()
@@ -775,7 +798,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     })?;
                     if !planned.1.is_empty() {
                         println!(
-                            "UnifOMR clue to the recipient-signed key at output {} ({} bytes, {} extra clue(s))",
+                            "UnifOMR v4 clue attached at output {} ({} bytes, {} extra clue(s))",
                             planned.0,
                             planned.1.len(),
                             planned.2.len()
@@ -784,7 +807,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     planned
                 } else {
                     println!(
-                        "Broadcasting raw transaction without UnifOMR clue (pass --to <addr> to attach clue)."
+                        "Broadcasting raw transaction without UnifOMR v4 clue (pass --to <addr> to attach clues)."
                     );
                     (0u32, Vec::new(), Vec::new())
                 };
@@ -811,7 +834,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         },
         Command::Sync {
             force_trial,
-            unifomr,
+            unifomr_v4,
             rebuild_merkle,
         } => {
             let w = wallet::Wallet::open(&args.wallet_name)?;
@@ -819,141 +842,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let secret_keys = w.db.get_all_trial_decrypt_secrets()?;
             let network_byte = wallet::Wallet::network_byte(&config.network);
 
-            let strict_omr = (unifomr || config.experimental_unifomr) && !force_trial;
-            if !strict_omr {
+            let use_v4 = (unifomr_v4 || config.unifomr_v4) && !force_trial;
+            if !use_v4 {
                 println!("Syncing with padded trial decryption...");
             } else {
                 println!(
-                    "Experimental UnifOMR. Funds are visible only when both wallets \
-                     are registered on this lightwalletd."
+                    "UnifOMR v4 (opt-in, busy chains). Uploads ~31.1 MiB/day of session keys \
+                     when a window needs detection; halts visibly if >20 payments land in one \
+                     window. DarkFi payments are not post-quantum."
                 );
             }
             println!("Syncing with lightwalletd at {}...", config.server_url);
-
-            // Always verify the server proto and network before publishing
-            // UnifOMR clue public keys.
-            let mut preflight_client = crate::client::LightwalletClient::new(
-                &config.server_url,
-                config.tls_pin_sha256.clone(),
-            )
-            .with_tor(config.use_tor);
-            sync::preflight_server(&mut preflight_client, &config.network)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Lightwalletd preflight failed: {}",
-                        sync::redact_sync_error(&e.to_string())
-                    )
-                })?;
-
-            if strict_omr {
-                // Publish a per-address UnifOMR clue PK for every payment address
-                // (one wallet clue secret, unlinkable public keys).
-                // Each address is registered on its own client. With Tor, every
-                // dial uses `isolated_client()`, so the sub-addresses do not
-                // share a circuit. Fail closed if any registration fails.
-                let mut pay_pks = w.recipient_pubkeys_for_omr().map_err(|e| {
-                    format!("payment pubkeys required for RegisterCluePublicKey: {e}")
-                })?;
-                // Map each payment pubkey → owning SecretKey for ownership proofs.
-                let addr_keys = w.db.get_all_address_keys()?;
-                let mut sk_by_pk: std::collections::HashMap<
-                    [u8; 32],
-                    darkfi_sdk::crypto::SecretKey,
-                > = std::collections::HashMap::new();
-                for (_addr, secret_bytes, _default) in addr_keys {
-                    if secret_bytes.len() < 32 {
-                        continue;
-                    }
-                    let mut sk_arr = [0u8; 32];
-                    sk_arr.copy_from_slice(&secret_bytes[..32]);
-                    let Ok(sk) = darkfi_sdk::crypto::SecretKey::from_bytes(sk_arr) else {
-                        continue;
-                    };
-                    let pk = darkfi_sdk::crypto::PublicKey::from_secret(sk).to_bytes();
-                    sk_by_pk.insert(pk, sk);
-                }
-                let mut ok = 0usize;
-                let mut last_err: Option<String> = None;
-                let key_version = wallet::CLUE_KEY_VERSION;
-                // Fixed order and back-to-back RPCs let lightwalletd group
-                // sub-addresses from one wallet. Shuffle, then wait between
-                // the isolated-circuit registrations that actually hit the wire.
-                shuffle_payment_pubkeys(&mut pay_pks, &mut rand::rng());
-                let mut paced = false;
-                for pk_pay in pay_pks {
-                    let clue_pk = w
-                        .unifomr_clue_public_key(&config.network, &pk_pay)
-                        .map_err(|e| format!("UnifOMR clue keypair required before sync: {e}"))?;
-                    if wallet::clue_already_registered_db(
-                        &w.db,
-                        &config.server_url,
-                        network_byte,
-                        &pk_pay,
-                        &clue_pk,
-                    ) {
-                        ok += 1;
-                        continue;
-                    }
-                    let Some(sk) = sk_by_pk.get(&pk_pay) else {
-                        last_err = Some("missing payment SecretKey for ownership proof".into());
-                        continue;
-                    };
-                    let ownership_proof = wallet::sign_clue_pk_ownership(
-                        sk,
-                        network_byte,
-                        key_version,
-                        &pk_pay,
-                        &clue_pk,
-                    );
-                    if paced {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            clue_registration_gap_ms(&mut rand::rng()),
-                        ))
-                        .await;
-                    }
-                    paced = true;
-                    // Fresh client → fresh Tor dial (`tor::connect` isolates the circuit).
-                    let mut reg = client::LightwalletClient::new(
-                        &config.server_url,
-                        config.tls_pin_sha256.clone(),
-                    )
-                    .with_tor(config.use_tor);
-                    match reg
-                        .register_clue_public_key(
-                            pk_pay.to_vec(),
-                            clue_pk.clone(),
-                            ownership_proof,
-                            key_version,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            wallet::mark_clue_registered_db(
-                                &w.db,
-                                &config.server_url,
-                                network_byte,
-                                &pk_pay,
-                                &clue_pk,
-                            );
-                            ok += 1;
-                        }
-                        Err(e) => {
-                            last_err = Some(sync::redact_sync_error(&e.to_string()));
-                        }
-                    }
-                }
-                if ok == 0 || last_err.is_some() {
-                    return Err(format!(
-                        "RegisterCluePublicKey failed for payment address ({}). \
-                     Ensure darkfi-lightwalletd with UnifOMR is reachable at {}.",
-                        last_err.unwrap_or_else(|| "unknown".into()),
-                        config.server_url
-                    )
-                    .into());
-                }
-                println!("Registered UnifOMR clue public key for {ok} payment address(es).");
-            }
 
             let engine = sync::SyncEngine::new(
                 w.db,
@@ -962,10 +861,26 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 config.tls_pin_sha256.clone(),
                 network_byte,
                 force_trial,
-                strict_omr,
+                use_v4,
                 config.use_tor,
             )
             .with_network(&config.network);
+
+            if !use_v4 {
+                let mut preflight_client = crate::client::LightwalletClient::new(
+                    &config.server_url,
+                    config.tls_pin_sha256.clone(),
+                )
+                .with_tor(config.use_tor);
+                sync::preflight_server(&mut preflight_client, &config.network)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Lightwalletd preflight failed: {}",
+                            sync::redact_sync_error(&e.to_string())
+                        )
+                    })?;
+            }
 
             if rebuild_merkle {
                 println!("Rebuilding Money Merkle tree from LWD GetNoteCommitments (0..=tip)...");
@@ -985,9 +900,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
 
-            // Multi-pass: each cycle covers ≤4096 blocks (padded OMR window);
-            // loop until the wallet reaches the chain tip so a wallet far
-            // behind (or freshly restored) catches up in one `sync` command.
             let mut total_scanned = 0u64;
             let mut total_found = 0u32;
             let mut total_spent = 0u32;
@@ -1021,8 +933,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }
                         let (last_synced, _) =
                             engine.db.get_sync_state().unwrap_or((result.tip_height, 0));
-                        // force-trial backfill keeps last_synced at the tip on purpose.
-                        // Stop only when a cycle finds nothing left to decrypt.
                         let caught_up = if force_trial {
                             result.blocks_scanned == 0
                         } else {
@@ -1042,6 +952,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         );
                     }
                     Err(e) => {
+                        if use_v4 {
+                            return Err(format!(
+                                "Sync failed: {}",
+                                sync::redact_sync_error(&e.to_string())
+                            )
+                            .into());
+                        }
                         let msg = e.to_string();
                         let limited =
                             msg.contains("rate limit") || msg.contains("ResourceExhausted");
@@ -1274,12 +1191,30 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
 
-            let sync_scheme = if config.experimental_unifomr {
-                "UnifOMR (0x05) [experimental feature flag active]"
+            let sync_scheme = if config.unifomr_v4 {
+                "UnifOMR v4 (0x06) [opt-in active]"
             } else {
-                "Padded trial decryption (default; UnifOMR available via --unifomr)"
+                "Padded trial decryption (default; UnifOMR v4 available via --unifomr-v4)"
             };
             println!("  Sync Scheme:     {sync_scheme}");
+            if let Ok(w) = wallet::Wallet::open(&args.wallet_name) {
+                let net = wallet::Wallet::network_byte(&config.network);
+                if let Ok(overflows) = w.db.list_v4_overflows()
+                    && !overflows.is_empty()
+                {
+                    println!(
+                        "  UnifOMR v4 halt: overflow at block(s) {:?} — run `moonshine sync --force-trial`",
+                        overflows
+                    );
+                }
+                if let Ok(keys) = w.db.list_known_clue_keys(net) {
+                    println!("  Known clue keys: {}", keys.len());
+                }
+                if let Ok(notices) = w.db.list_payment_notices() {
+                    let pending = notices.iter().filter(|(_, _, _, _, c)| !*c).count();
+                    println!("  Payment notices: {} ({} pending)", notices.len(), pending);
+                }
+            }
         }
         Command::Prune => {
             let w = wallet::Wallet::open(&args.wallet_name)?;
@@ -1291,13 +1226,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             network,
             use_tor,
             tls_pin,
-            experimental_unifomr,
+            unifomr_v4,
         } => {
             if server_url.is_none()
                 && network.is_none()
                 && use_tor.is_none()
                 && tls_pin.is_none()
-                && experimental_unifomr.is_none()
+                && unifomr_v4.is_none()
             {
                 println!("Configuration:");
                 println!("  Server URL:           {}", config.server_url);
@@ -1308,8 +1243,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     config.tls_pin_sha256.as_deref().unwrap_or("(none)")
                 );
                 println!(
-                    "  Experimental UnifOMR: {} (default: false, trial decrypt)",
-                    config.experimental_unifomr
+                    "  UnifOMR v4:           {} (default: false, trial decrypt; opt-in for busy chains)",
+                    config.unifomr_v4
                 );
                 println!(
                     "  Config Path:          {}",
@@ -1351,17 +1286,179 @@ async fn run() -> Result<(), Box<dyn Error>> {
                          different certificate, also pass --tls-pin."
                     );
                 }
-                if let Some(u) = experimental_unifomr {
-                    config.experimental_unifomr = u;
+                if let Some(u) = unifomr_v4 {
+                    config.unifomr_v4 = u;
                 }
                 config.save()?;
                 println!("Configuration updated successfully.");
             }
         }
+        Command::ClueKey { sub } => {
+            let w = wallet::Wallet::open(&args.wallet_name)?;
+            w.ensure_network_matches(&config.network)?;
+            match sub {
+                ClueKeySubcommand::Export { address, out } => {
+                    if let Some(ref addr) = address {
+                        chat_interop::validate_address_network(addr, &config.network)?;
+                    }
+                    let (addr_str, key_version, frames) = chat_interop::export_clue_key_frames(
+                        &w,
+                        &config.network,
+                        address.as_deref(),
+                    )?;
+                    eprintln!(
+                        "Note: sharing this clue key lets the recipient send UnifOMR v4 payments \
+                         to {addr_str} (v{key_version}) without a directory lookup, and links \
+                         that payment address to your chat identity. DarkFi payments are not \
+                         post-quantum."
+                    );
+                    let content = format!("{}\n", frames.join("\n"));
+                    if let Some(path) = out {
+                        crate::secret_wrap::write_mode_0600_overwrite(&path, content.as_bytes())?;
+                        println!("{}", path.display());
+                    } else {
+                        print!("{content}");
+                    }
+                }
+                ClueKeySubcommand::Import { file } => {
+                    let input = match file {
+                        Some(path) => std::fs::read_to_string(&path)
+                            .map_err(|e| format!("read {}: {e}", path.display()))?,
+                        None => {
+                            use std::io::Read;
+                            let mut buf = String::new();
+                            std::io::stdin().read_to_string(&mut buf)?;
+                            buf
+                        }
+                    };
+                    let (addr, ver, update) =
+                        chat_interop::import_clue_key_frames(&w, &config.network, &input)?;
+                    println!("Imported clue key for {addr} (version {ver}, {update:?}).");
+                }
+                ClueKeySubcommand::List => {
+                    let net = wallet::Wallet::network_byte(&config.network);
+                    let rows = w.db.list_known_clue_keys(net)?;
+                    if rows.is_empty() {
+                        println!("No known clue keys stored for {}.", config.network);
+                    } else {
+                        for (entry, source, _updated_at) in rows {
+                            let pk =
+                                darkfi_sdk::crypto::PublicKey::from_bytes(entry.payment_pubkey)?;
+                            let addr = darkfi_sdk::crypto::keypair::Address::Standard(
+                                darkfi_sdk::crypto::keypair::StandardAddress::from_public(
+                                    wallet::Wallet::sdk_network(&config.network),
+                                    pk,
+                                ),
+                            );
+                            println!("{addr}  v{}  source={source}", entry.key_version);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Notice { sub } => {
+            let w = wallet::Wallet::open(&args.wallet_name)?;
+            w.ensure_network_matches(&config.network)?;
+            match sub {
+                NoticeSubcommand::Export { tx_hash, out } => {
+                    let normalized = chat_interop::parse_tx_hash_hex(&tx_hash)?;
+                    let frames = chat_interop::export_sent_notice_frames(&w.db, &normalized)?;
+                    eprintln!(
+                        "Note: tx_hash and hint_height inside NHPAY1: are unverified sender claims. \
+                         DarkFi payments are not post-quantum."
+                    );
+                    let content = format!("{}\n", frames.join("\n"));
+                    if let Some(path) = out {
+                        crate::secret_wrap::write_mode_0600_overwrite(&path, content.as_bytes())?;
+                        println!("{}", path.display());
+                    } else {
+                        print!("{content}");
+                    }
+                }
+                NoticeSubcommand::Import { frame, file } => {
+                    let input = match (frame, file) {
+                        (Some(_), Some(_)) => {
+                            return Err("pass either <FRAME> or --file <PATH>, not both".into());
+                        }
+                        (Some(f), None) => f,
+                        (None, Some(path)) => std::fs::read_to_string(&path)
+                            .map_err(|e| format!("read {}: {e}", path.display()))?,
+                        (None, None) => {
+                            use std::io::Read;
+                            let mut buf = String::new();
+                            std::io::stdin().read_to_string(&mut buf)?;
+                            buf
+                        }
+                    };
+                    let summary = chat_interop::import_payment_notice(
+                        &w,
+                        &config.network,
+                        input.trim(),
+                        sync::unix_now(),
+                    )?;
+                    let amount = if summary.is_drk {
+                        format!(
+                            "{} DRK",
+                            crate::amount::format_drk_atomic(summary.value_atomic)
+                        )
+                    } else {
+                        format!(
+                            "{} atomic (token {})",
+                            summary.value_atomic, summary.token_id_hex
+                        )
+                    };
+                    println!(
+                        "Payment notice ({}):",
+                        if summary.duplicate {
+                            "duplicate"
+                        } else {
+                            "stored"
+                        }
+                    );
+                    println!("  Coin:          {}", summary.coin_hex);
+                    println!("  Recipient:     {}", summary.recipient_address);
+                    println!("  Amount:        {amount}");
+                    println!("  Status:        {}", summary.status.label());
+                    println!(
+                        "  Claimed tx:    {} (unverified sender claim)",
+                        summary.claimed_tx_hash
+                    );
+                    println!(
+                        "  Hint height:   {} (unverified sender claim)",
+                        summary.hint_height
+                    );
+                }
+                NoticeSubcommand::List => {
+                    let rows =
+                        chat_interop::list_notice_summaries(&w, &config.network, sync::unix_now())?;
+                    if rows.is_empty() {
+                        println!("No payment notices stored.");
+                    } else {
+                        for row in rows {
+                            let amount = if row.is_drk {
+                                format!(
+                                    "{} DRK",
+                                    crate::amount::format_drk_atomic(row.value_atomic)
+                                )
+                            } else {
+                                format!("{} atomic", row.value_atomic)
+                            };
+                            println!(
+                                "{}  {}  {}  claimed_tx={}(unverified)",
+                                &row.coin_hex[..12],
+                                amount,
+                                row.status.label(),
+                                &row.claimed_tx_hash[..12],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Command::Version => {
             println!("Moonshine CLI version {}", env!("CARGO_PKG_VERSION"));
             println!(
-                "  Sync Scheme:  Padded trial decryption (default) / UnifOMR (0x05, experimental)"
+                "  Sync Scheme:  Padded trial decryption (default) / UnifOMR v4 (0x06, opt-in)"
             );
             println!("  Privacy:      Block range padding, jitter, error redaction");
             let backend = match blackhawk_scan::backend() {
@@ -1434,58 +1531,8 @@ fn display_kind<'a>(kind: &'a str, direction: &'a str) -> &'a str {
     }
 }
 
-/// Where `wallet export` may place the UnifOMR detection key.
-#[derive(Debug, PartialEq, Eq)]
-enum DetectionKeyExport {
-    /// Print the hex on a terminal. Never chosen for a pipe or file redirect.
-    PrintToTty,
-    /// Write the hex to a new file. The key itself is not printed.
-    WriteFile(std::path::PathBuf),
-}
-
-/// Refuse to print the detection key unless `--show-secret` is set on a TTY.
-/// `--out` writes a new file and does not print the key, even if `--show-secret`
-/// is also set.
-fn plan_detection_key_export(
-    show_secret: bool,
-    stdout_is_tty: bool,
-    out: Option<std::path::PathBuf>,
-) -> Result<DetectionKeyExport, String> {
-    if let Some(path) = out {
-        if path.as_os_str().is_empty() {
-            return Err("detection key output path is empty".into());
-        }
-        return Ok(DetectionKeyExport::WriteFile(path));
-    }
-    if show_secret && stdout_is_tty {
-        return Ok(DetectionKeyExport::PrintToTty);
-    }
-    if show_secret {
-        return Err(
-            "Refusing to print the UnifOMR detection key: stdout is not a TTY. \
-             Re-run in a terminal with --show-secret, or pass --out <path>."
-                .into(),
-        );
-    }
-    Err(
-        "Refusing to print the UnifOMR detection key. \
-         Pass --show-secret to print it on a TTY, or --out <path> to write it to a new mode-0600 file."
-            .into(),
-    )
-}
-
-/// Plan primary `(omr_clue_output_index, omr_clue)` and `extra_omr_clues` for
-/// `tx broadcast --to` from decoded visible Money outputs.
-///
-/// - When a local wallet is open, decrypts outputs to identify self vs recipient
-///   output indices (handling shuffled change and `--half-split` outputs), and
-///   attaches fresh recipient clue(s) plus `extra_omr_clues` for self outputs.
-/// - When the open wallet owns none of several outputs, it did not build this
-///   transaction and cannot tell payment from change. That needs an explicit
-///   `--clue-output-index`, and only that output gets a clue.
-/// - An explicit index must not name an output this wallet owns.
-/// - When walletless and `--to` is set, requires explicit `--clue-output-index`
-///   within bounds of the transaction's visible Money outputs.
+/// Plan primary `(omr_clue_output_index, omr_clue)` and sorted
+/// `extra_omr_clues` for `tx broadcast --to` from decoded visible Money outputs.
 fn plan_broadcast_omr_clues(
     outputs: &[(
         u32,
@@ -1493,8 +1540,8 @@ fn plan_broadcast_omr_clues(
         darkfi_sdk::crypto::note::AeadEncryptedNote,
     )],
     wallet_secrets: Option<&[darkfi_sdk::crypto::SecretKey]>,
-    own_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
-    recipient_clue_pk: Option<&darkfi_lightwalletd::unifomr::RlwePublicKey>,
+    own_clue_pk: Option<&blackhawk_unifomr::RlwePublicKey>,
+    recipient_clue_pk: Option<&blackhawk_unifomr::RlwePublicKey>,
     to_requested: bool,
     explicit_clue_output_index: Option<u32>,
 ) -> Result<(u32, Vec<u8>, Vec<client::proto::OutputOmrClue>), String> {
@@ -1518,8 +1565,8 @@ fn plan_broadcast_omr_clues(
             })
             .map(|(idx, _, _)| *idx)
             .collect();
-        if recipient_clue_pk.is_some() && total_outputs == 0 {
-            return Err("transaction has no visible Money outputs for UnifOMR clue".into());
+        if total_outputs == 0 {
+            return Err("transaction has no visible Money outputs for UnifOMR v4 clue".into());
         }
         if let Some(explicit_idx) = explicit_clue_output_index {
             if explicit_idx >= total_outputs {
@@ -1533,46 +1580,36 @@ fn plan_broadcast_omr_clues(
                      Omit the option to pick the payment output automatically."
                 ));
             }
-            let primary_clue = recipient_clue_pk
-                .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
-                .unwrap_or_default();
+            let primary_clue = clue_keys::clue_for(recipient_clue_pk)?;
             if self_indices.is_empty() {
                 return Ok((explicit_idx, primary_clue, Vec::new()));
             }
             let payment_indices = send::payment_indices_from_self(&self_indices, total_outputs);
             let mut extra = Vec::new();
-            if let Some(rpk) = recipient_clue_pk {
-                for &idx in &payment_indices {
-                    if idx != explicit_idx {
-                        extra.push(client::proto::OutputOmrClue {
-                            output_index: idx,
-                            omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(rpk),
-                        });
-                    }
-                }
-            }
-            if let Some(opk) = own_clue_pk {
-                for &idx in &self_indices {
+            for &idx in &payment_indices {
+                if idx != explicit_idx {
                     extra.push(client::proto::OutputOmrClue {
                         output_index: idx,
-                        omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(opk),
+                        omr_clue: clue_keys::clue_for(recipient_clue_pk)?,
                     });
                 }
             }
+            for &idx in &self_indices {
+                extra.push(client::proto::OutputOmrClue {
+                    output_index: idx,
+                    omr_clue: clue_keys::clue_for(own_clue_pk)?,
+                });
+            }
+            extra.sort_by_key(|c| c.output_index);
             return Ok((explicit_idx, primary_clue, extra));
         }
-        if self_indices.is_empty() && total_outputs > 1 && recipient_clue_pk.is_some() {
+        if self_indices.is_empty() && total_outputs > 1 {
             return Err(format!(
                 "None of the {total_outputs} outputs belong to this wallet, so it cannot tell the \
                  payment from the change. Pass `--clue-output-index <index>` for the payment output."
             ));
         }
-        return Ok(send::build_omr_clues(
-            recipient_clue_pk,
-            own_clue_pk,
-            &self_indices,
-            total_outputs,
-        ));
+        return send::build_omr_clues(recipient_clue_pk, own_clue_pk, &self_indices, total_outputs);
     }
 
     let Some(idx) = explicit_clue_output_index else {
@@ -1587,102 +1624,15 @@ fn plan_broadcast_omr_clues(
             "--clue-output-index {idx} is out of bounds for transaction with {total_outputs} visible Money output(s)"
         ));
     }
-    let primary_clue = recipient_clue_pk
-        .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
-        .unwrap_or_default();
+    let primary_clue = clue_keys::clue_for(recipient_clue_pk)?;
     Ok((idx, primary_clue, Vec::new()))
-}
-
-/// Random pause between isolated-circuit clue registrations.
-///
-/// 150–600 ms, so lightwalletd cannot group sub-addresses by a fixed gap
-/// or by back-to-back bursts. The address list is shuffled separately.
-fn clue_registration_gap_ms(rng: &mut impl rand::Rng) -> u64 {
-    use rand::RngExt;
-    rng.random_range(150..=600)
-}
-
-fn shuffle_payment_pubkeys(keys: &mut [[u8; 32]], rng: &mut impl rand::Rng) {
-    use rand::seq::SliceRandom;
-    keys.shuffle(rng);
-}
-
-#[cfg(test)]
-mod detection_key_export_tests {
-    use super::{DetectionKeyExport, plan_detection_key_export};
-
-    #[test]
-    fn export_refuses_to_print_without_show_secret() {
-        let err = plan_detection_key_export(false, true, None).unwrap_err();
-        assert!(err.contains("--show-secret"));
-        assert!(plan_detection_key_export(false, false, None).is_err());
-    }
-
-    #[test]
-    fn export_prints_only_on_a_tty_with_show_secret() {
-        assert_eq!(
-            plan_detection_key_export(true, true, None).unwrap(),
-            DetectionKeyExport::PrintToTty
-        );
-        let err = plan_detection_key_export(true, false, None).unwrap_err();
-        assert!(err.contains("not a TTY"));
-        assert!(err.contains("--out"));
-    }
-
-    #[test]
-    fn export_out_writes_a_file_and_does_not_print_the_key() {
-        let path = std::path::PathBuf::from("/tmp/moonshine-detection-key.hex");
-        assert_eq!(
-            plan_detection_key_export(false, true, Some(path.clone())).unwrap(),
-            DetectionKeyExport::WriteFile(path.clone())
-        );
-        assert_eq!(
-            plan_detection_key_export(true, true, Some(path.clone())).unwrap(),
-            DetectionKeyExport::WriteFile(path)
-        );
-        assert!(plan_detection_key_export(false, false, Some(std::path::PathBuf::new())).is_err());
-    }
-}
-
-#[cfg(test)]
-mod clue_registration_order_tests {
-    use super::{clue_registration_gap_ms, shuffle_payment_pubkeys};
-    use rand::SeedableRng;
-    use rand::rngs::StdRng;
-
-    #[test]
-    fn registration_gap_stays_inside_150_to_600_ms() {
-        let mut rng = StdRng::seed_from_u64(7);
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..40 {
-            let ms = clue_registration_gap_ms(&mut rng);
-            assert!((150..=600).contains(&ms), "{ms}");
-            seen.insert(ms);
-        }
-        assert!(seen.len() > 1, "the gap must not be a fixed delay");
-    }
-
-    #[test]
-    fn shuffle_keeps_every_payment_key_and_can_reorder() {
-        let original: Vec<[u8; 32]> = (0..8u8).map(|i| [i; 32]).collect();
-        let mut keys = original.clone();
-        shuffle_payment_pubkeys(&mut keys, &mut StdRng::seed_from_u64(1));
-        let mut sorted = keys.clone();
-        sorted.sort_unstable();
-        let mut expect = original.clone();
-        expect.sort_unstable();
-        assert_eq!(sorted, expect);
-        assert_ne!(keys, original);
-    }
 }
 
 #[cfg(test)]
 mod broadcast_clue_plan_tests {
     use super::plan_broadcast_omr_clues;
+    use blackhawk_unifomr::{CLUE_ERROR_BOUND, clue_keypair_for_address, parse_and_validate_clue};
     use darkfi::tx::{ContractCallLeaf, TransactionBuilder};
-    use darkfi_lightwalletd::unifomr::{
-        CLUE_ERROR_BOUND, clue_keypair_for_address, parse_and_validate_clue,
-    };
     use darkfi_money_contract::MoneyFunction;
     use darkfi_money_contract::client::MoneyNote;
     use darkfi_money_contract::model::{Coin, DARK_TOKEN_ID, MoneyTransferParamsV1, Output};
@@ -1788,7 +1738,7 @@ mod broadcast_clue_plan_tests {
         );
         assert_ne!(primary, extra[0].omr_clue);
 
-        let is_pertinent = |sk: &darkfi_lightwalletd::unifomr::RlweSecretKey, bytes: &[u8]| {
+        let is_pertinent = |sk: &blackhawk_unifomr::RlweSecretKey, bytes: &[u8]| {
             let ct = parse_and_validate_clue(bytes).unwrap();
             sk.decrypt_error(&ct)
                 .into_iter()

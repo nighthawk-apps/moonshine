@@ -726,7 +726,7 @@ pub async fn build_exec_builder(
     early_flag: Option<bool>,
     dao_zkas: &[(String, Vec<u8>)],
     money_zkas: &[(String, Vec<u8>)],
-) -> Result<(TransactionBuilder, Vec<Vec<u8>>), Box<dyn Error>> {
+) -> Result<(TransactionBuilder, Vec<Vec<u8>>, PublicKey), Box<dyn Error>> {
     let Some(toml) = db.get_dao_toml(dao_name)? else {
         return Err(format!("DAO '{dao_name}' not found — create or import first").into());
     };
@@ -748,6 +748,7 @@ pub async fn build_exec_builder(
     let proposal_coinattrs = coin_attrs_opt.ok_or(
         "Proposal plaintext CoinAttributes missing (only the proposing wallet stores recipient/value/blind locally)",
     )?;
+    let recipient_pk = proposal_coinattrs.public_key;
 
     let info = client.get_light_info().await?;
     let current_blockwindow = blockwindow(
@@ -954,7 +955,7 @@ pub async fn build_exec_builder(
         ],
     )?;
 
-    Ok((tx_builder, spent_nullifiers))
+    Ok((tx_builder, spent_nullifiers, recipient_pk))
 }
 
 /// The payload of `Dao::Vote` in `CompactDaoCall`: the note, the nullifiers, and
@@ -1044,7 +1045,7 @@ fn check_proposal(
 }
 
 #[allow(clippy::type_complexity)]
-fn resolve_proposal(
+pub(crate) fn resolve_proposal(
     db: &WalletDb,
     parsed: &ParsedDao,
     dao_bulla: &DaoBulla,

@@ -21,6 +21,8 @@ impl TreeOrigin {
     }
 }
 
+pub type StoredPaymentNotice = (Vec<u8>, u64, u32, bool);
+
 impl WalletDb {
     /// Rows changed by the last statement. `INSERT OR IGNORE` that skipped is 0.
     pub fn changed(&self) -> bool {
@@ -91,77 +93,425 @@ impl WalletDb {
     // Wallet Metadata
     // =========================================================================
 
-    /// A cached UnifOMR detection key (~30 MiB), by cache id.
-    /// The buffer is zeroized on drop.
-    pub fn get_detection_key(&self, key_id: &[u8]) -> SqlResult<Option<Secret>> {
-        self.conn
-            .query_row(
-                "SELECT det_key FROM detection_keys WHERE key_id = ?1",
-                params![key_id],
-                |r| r.get::<_, Vec<u8>>(0).map(zeroize::Zeroizing::new),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })
+    fn v4_session_meta_key(owner: &[u8; 32]) -> String {
+        format!("unifomr_v4_session:{}", hex::encode(owner))
     }
 
-    /// Cache a built detection key (BFV ciphertexts; it is uploaded to the
-    /// server anyway, so it is not wrapped).
-    pub fn put_detection_key(&self, key_id: &[u8], det_key: &[u8]) -> SqlResult<()> {
+    fn v4_overflow_meta_key(owner: &[u8; 32]) -> String {
+        format!("unifomr_v4_overflow:{}", hex::encode(owner))
+    }
+
+    /// Persist a UnifOMR v4 session handle and Round-2 salt, wrapped in `MSK2`
+    /// and bound to `owner` (endpoint, network, wallet secret).
+    pub fn save_v4_session(
+        &self,
+        owner: &[u8; 32],
+        handle: &[u8; 32],
+        salt: &[u8; 32],
+        expires_unix: u64,
+    ) -> SqlResult<()> {
+        let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(104));
+        raw.extend_from_slice(owner);
+        raw.extend_from_slice(handle);
+        raw.extend_from_slice(salt);
+        raw.extend_from_slice(&expires_unix.to_le_bytes());
+        self.set_wrapped_meta(&Self::v4_session_meta_key(owner), &raw)
+    }
+
+    /// Load a stored UnifOMR v4 session for `owner`.
+    /// Fails closed on corrupted `MSK2`; returns `Ok(None)` when absent or
+    /// bound to another owner.
+    #[allow(clippy::type_complexity)]
+    pub fn load_v4_session(
+        &self,
+        owner: &[u8; 32],
+    ) -> SqlResult<Option<([u8; 32], zeroize::Zeroizing<[u8; 32]>, u64)>> {
+        let Some(raw) = self.get_wrapped_meta(&Self::v4_session_meta_key(owner))? else {
+            return Ok(None);
+        };
+        let Ok(raw): Result<&[u8; 104], _> = raw.as_slice().try_into() else {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "saved UnifOMR v4 session has invalid length".into(),
+            ));
+        };
+        if raw[..32] != *owner {
+            return Ok(None);
+        }
+        let mut handle = [0u8; 32];
+        handle.copy_from_slice(&raw[32..64]);
+        let mut salt = zeroize::Zeroizing::new([0u8; 32]);
+        salt.copy_from_slice(&raw[64..96]);
+        let expires_unix = u64::from_le_bytes(raw[96..104].try_into().expect("8 bytes"));
+        Ok(Some((handle, salt, expires_unix)))
+    }
+
+    pub fn clear_v4_session(&self, owner: &[u8; 32]) -> SqlResult<()> {
+        self.delete_meta(&Self::v4_session_meta_key(owner))
+    }
+
+    /// Persist the height where a UnifOMR v4 window overflowed, wrapped in
+    /// `MSK2` and bound to `(owner, scanned_at_stop)`.
+    pub fn save_v4_overflow(
+        &self,
+        owner: &[u8; 32],
+        scanned_at_stop: u32,
+        overflow_height: u32,
+    ) -> SqlResult<()> {
+        let mut raw = Vec::with_capacity(40);
+        raw.extend_from_slice(owner);
+        raw.extend_from_slice(&scanned_at_stop.to_le_bytes());
+        raw.extend_from_slice(&overflow_height.to_le_bytes());
+        self.set_wrapped_meta(&Self::v4_overflow_meta_key(owner), &raw)
+    }
+
+    /// Return the saved overflow height if it belongs to `owner` and the scan
+    /// cursor is still at `scanned_at_stop` (including `0 == 0` for block 0).
+    /// Clears the stored entry and returns `Ok(None)` when the owner differs or
+    /// the cursor moved. Fails closed on corrupted `MSK2`.
+    pub fn load_v4_overflow(
+        &self,
+        owner: &[u8; 32],
+        current_scanned: u32,
+    ) -> SqlResult<Option<u32>> {
+        let key = Self::v4_overflow_meta_key(owner);
+        let Some(raw) = self.get_wrapped_meta(&key)? else {
+            return Ok(None);
+        };
+        let Ok(raw): Result<&[u8; 40], _> = raw.as_slice().try_into() else {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "saved UnifOMR v4 overflow height is malformed".into(),
+            ));
+        };
+        let saved_scanned = u32::from_le_bytes(raw[32..36].try_into().expect("4 bytes"));
+        if raw[..32] != *owner || saved_scanned != current_scanned {
+            self.delete_meta(&key)?;
+            return Ok(None);
+        }
+        Ok(Some(u32::from_le_bytes(
+            raw[36..40].try_into().expect("4 bytes"),
+        )))
+    }
+
+    pub fn clear_all_v4_overflows(&self) -> SqlResult<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO detection_keys (key_id, det_key) VALUES (?1, ?2)",
-            params![key_id, det_key],
+            "DELETE FROM wallet_meta WHERE instr(key, 'unifomr_v4_overflow:') = 1",
+            [],
         )?;
         Ok(())
     }
 
-    fn omr_pool_meta_key(server_url: &str, network: u8) -> String {
-        format!(
-            "omr_pool_handle:{network}:{}",
-            server_url.trim().trim_end_matches('/')
-        )
-    }
-
-    /// The stored detection-key pool handle and its expiry for a server.
-    /// The handle is a bearer credential: it stays wrapped at rest (`MSK2`)
-    /// and the unwrapped copy is zeroized on drop. A row that is not valid
-    /// `MSK2` is an error, not an empty handle.
-    pub fn omr_pool_handle(
-        &self,
-        server_url: &str,
-        network: u8,
-    ) -> SqlResult<Option<(Secret, u64)>> {
-        let Some(stored) = self.get_wrapped_meta(&Self::omr_pool_meta_key(server_url, network))?
-        else {
-            return Ok(None);
-        };
-        if stored.len() <= 8 {
-            return Ok(None);
+    /// Overflow heights currently recorded across servers (for `moonshine doctor`).
+    pub fn list_v4_overflows(&self) -> SqlResult<Vec<u32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT value FROM wallet_meta WHERE instr(key, 'unifomr_v4_overflow:') = 1",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let stored = row?;
+            let plain = crate::secret_wrap::unwrap_secret(&stored, &self.wrap_key)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            if plain.len() == 40 {
+                out.push(u32::from_le_bytes(
+                    plain[36..40].try_into().expect("4 bytes"),
+                ));
+            }
         }
-        let expires = u64::from_le_bytes(stored[..8].try_into().expect("8 bytes"));
-        Ok(Some((
-            zeroize::Zeroizing::new(stored[8..].to_vec()),
-            expires,
-        )))
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 
-    /// Store a pool handle (a bearer credential, so wrapped at rest).
-    pub fn set_omr_pool_handle(
+    // =========================================================================
+    // Clue Keys & Chat Interop Notices
+    // =========================================================================
+
+    pub fn get_known_clue_key(
         &self,
-        server_url: &str,
         network: u8,
-        handle: &[u8],
-        expires_unix: u64,
-    ) -> SqlResult<()> {
-        let mut value = expires_unix.to_le_bytes().to_vec();
-        value.extend_from_slice(handle);
-        self.set_wrapped_meta(&Self::omr_pool_meta_key(server_url, network), &value)
+        payment_pubkey: &[u8; 32],
+    ) -> SqlResult<Option<(blackhawk_unifomr::DirectoryEntry, String)>> {
+        use rusqlite::OptionalExtension;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT key_version, clue_public_key, ownership_proof, source \
+                 FROM clue_keys WHERE network = ?1 AND payment_pubkey = ?2",
+                params![i64::from(network), payment_pubkey.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((version, clue_public_key, ownership_proof, source)) => {
+                let key_version = u64::try_from(version).map_err(|_| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        "stored clue key_version is negative".into(),
+                    )
+                })?;
+                Ok(Some((
+                    blackhawk_unifomr::DirectoryEntry {
+                        payment_pubkey: *payment_pubkey,
+                        key_version,
+                        clue_public_key,
+                        ownership_proof,
+                    },
+                    source,
+                )))
+            }
+        }
     }
 
-    pub fn clear_omr_pool_handle(&self, server_url: &str, network: u8) -> SqlResult<()> {
-        self.delete_meta(&Self::omr_pool_meta_key(server_url, network))
+    pub fn upsert_known_clue_key(
+        &self,
+        network: u8,
+        entry: &blackhawk_unifomr::DirectoryEntry,
+        source: &str,
+        updated_at: u64,
+    ) -> SqlResult<()> {
+        let key_version = i64::try_from(entry.key_version).map_err(|_| {
+            rusqlite::Error::ToSqlConversionFailure("clue key_version exceeds i64::MAX".into())
+        })?;
+        let updated_at = i64::try_from(updated_at).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO clue_keys \
+             (network, payment_pubkey, key_version, clue_public_key, ownership_proof, source, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(network, payment_pubkey) DO UPDATE SET \
+               key_version = excluded.key_version, \
+               clue_public_key = excluded.clue_public_key, \
+               ownership_proof = excluded.ownership_proof, \
+               source = excluded.source, \
+               updated_at = excluded.updated_at",
+            params![
+                i64::from(network),
+                entry.payment_pubkey.as_slice(),
+                key_version,
+                entry.clue_public_key.as_slice(),
+                entry.ownership_proof.as_slice(),
+                source,
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_known_clue_keys(
+        &self,
+        network: u8,
+    ) -> SqlResult<Vec<(blackhawk_unifomr::DirectoryEntry, String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payment_pubkey, key_version, clue_public_key, ownership_proof, source, updated_at \
+             FROM clue_keys WHERE network = ?1 ORDER BY payment_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([i64::from(network)], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pk, version, clue_public_key, ownership_proof, source, updated_at) = row?;
+            let payment_pubkey: [u8; 32] = pk.try_into().map_err(|_| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "stored clue payment_pubkey is not 32 bytes".into(),
+                )
+            })?;
+            let key_version = u64::try_from(version).map_err(|_| {
+                rusqlite::Error::ToSqlConversionFailure(
+                    "stored clue key_version is negative".into(),
+                )
+            })?;
+            let updated_at = u64::try_from(updated_at).unwrap_or(0);
+            out.push((
+                blackhawk_unifomr::DirectoryEntry {
+                    payment_pubkey,
+                    key_version,
+                    clue_public_key,
+                    ownership_proof,
+                },
+                source,
+                updated_at,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn save_payment_notice(
+        &self,
+        coin: &[u8; 32],
+        notice_bytes: &[u8; 142],
+        received_at: u64,
+        scanned_at_import: u32,
+        confirmed: bool,
+    ) -> SqlResult<()> {
+        let wrapped = crate::secret_wrap::wrap_secret(notice_bytes, &self.wrap_key);
+        let received_at = i64::try_from(received_at).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO payment_notices \
+             (coin, notice_wrapped, received_at, scanned_at_import, confirmed) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(coin) DO UPDATE SET \
+               confirmed = MAX(payment_notices.confirmed, excluded.confirmed)",
+            params![
+                coin.as_slice(),
+                wrapped,
+                received_at,
+                scanned_at_import,
+                i64::from(confirmed),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_payment_notice(&self, coin: &[u8; 32]) -> SqlResult<Option<StoredPaymentNotice>> {
+        use rusqlite::OptionalExtension;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT notice_wrapped, received_at, scanned_at_import, confirmed \
+                 FROM payment_notices WHERE coin = ?1",
+                params![coin.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((wrapped, received_at, scanned_at_import, confirmed)) => {
+                let plain = crate::secret_wrap::unwrap_secret(&wrapped, &self.wrap_key)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                Ok(Some((
+                    plain.to_vec(),
+                    u64::try_from(received_at).unwrap_or(0),
+                    scanned_at_import,
+                    confirmed,
+                )))
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn list_payment_notices(&self) -> SqlResult<Vec<([u8; 32], Vec<u8>, u64, u32, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT coin, notice_wrapped, received_at, scanned_at_import, confirmed \
+             FROM payment_notices ORDER BY received_at DESC, coin ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, i64>(4)? != 0,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (coin_bytes, wrapped, received_at, scanned_at_import, confirmed) = row?;
+            let coin: [u8; 32] = coin_bytes.try_into().map_err(|_| {
+                rusqlite::Error::ToSqlConversionFailure("stored notice coin is not 32 bytes".into())
+            })?;
+            let plain = crate::secret_wrap::unwrap_secret(&wrapped, &self.wrap_key)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            out.push((
+                coin,
+                plain.to_vec(),
+                u64::try_from(received_at).unwrap_or(0),
+                scanned_at_import,
+                confirmed,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn mark_payment_notice_confirmed(&self, coin: &[u8; 32]) -> SqlResult<()> {
+        self.conn.execute(
+            "UPDATE payment_notices SET confirmed = 1 WHERE coin = ?1",
+            params![coin.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_payment_notice(&self, coin: &[u8; 32]) -> SqlResult<()> {
+        self.conn.execute(
+            "DELETE FROM payment_notices WHERE coin = ?1",
+            params![coin.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_sent_notice(
+        &self,
+        tx_hash: &str,
+        output_index: u32,
+        notice_bytes: &[u8; 142],
+        created_at: u64,
+    ) -> SqlResult<()> {
+        let wrapped = crate::secret_wrap::wrap_secret(notice_bytes, &self.wrap_key);
+        let created_at = i64::try_from(created_at).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sent_notices \
+             (tx_hash, output_index, notice_wrapped, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![tx_hash, output_index, wrapped, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sent_notices(&self, tx_hash: &str) -> SqlResult<Vec<(u32, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT output_index, notice_wrapped FROM sent_notices \
+             WHERE tx_hash = ?1 ORDER BY output_index ASC",
+        )?;
+        let rows = stmt.query_map([tx_hash], |r| {
+            Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (output_index, wrapped) = row?;
+            let plain = crate::secret_wrap::unwrap_secret(&wrapped, &self.wrap_key)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            out.push((output_index, plain.to_vec()));
+        }
+        Ok(out)
+    }
+
+    pub fn note_exists_by_any_commitment(&self, commitment: &[u8]) -> SqlResult<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM notes WHERE commitment = ?1 LIMIT 1")?;
+        let mut rows = stmt.query(params![commitment])?;
+        Ok(rows.next()?.is_some())
+    }
+
+    pub fn note_height_by_commitment(&self, commitment: &[u8]) -> SqlResult<Option<u32>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT block_height FROM notes WHERE commitment = ?1 LIMIT 1",
+                params![commitment],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     /// Atomically persist `tree_state`, `tree_applied_height`, the tree's `origin`, and
@@ -1160,8 +1510,8 @@ impl WalletDb {
         anchors.sort_by_key(|(h, _)| *h);
         if anchors.len() > Self::MAX_BLOCK_ANCHORS {
             // Preserve snapshot-aligned anchors (multiples of MERKLE_SNAPSHOT_INTERVAL)
-            // over ordinary tip/window anchors so strict UnifOMR keeps checkable anchors.
-            let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
+            // over ordinary tip/window anchors so UnifOMR v4 keeps checkable anchors.
+            let interval = crate::db::MERKLE_SNAPSHOT_INTERVAL;
             let mut drop_n = anchors.len() - Self::MAX_BLOCK_ANCHORS;
             let mut kept = Vec::with_capacity(anchors.len() - drop_n);
             for entry in &anchors {
@@ -1245,7 +1595,8 @@ impl WalletDb {
         )?;
         tx.execute(
             "DELETE FROM wallet_meta WHERE key IN \
-             ('tree_state', 'tree_applied_height', ?1, 'trial_synced_height', ?2, ?3)",
+             ('tree_state', 'tree_applied_height', ?1, 'trial_synced_height', ?2, ?3) \
+             OR instr(key, 'unifomr_v4_overflow:') = 1",
             params![
                 Self::META_MERKLE_FROM_GENESIS,
                 Self::META_LAST_SYNCED_HASH,
@@ -1318,7 +1669,8 @@ impl WalletDb {
         // tree_applied_height, and merkle_from_genesis together so ensure_genesis_merkle
         // rebuilds cleanly from genesis instead of appending onto an empty/stale tree.
         tx.execute(
-            "DELETE FROM wallet_meta WHERE key IN ('tree_state', 'tree_applied_height', ?1)",
+            "DELETE FROM wallet_meta WHERE key IN ('tree_state', 'tree_applied_height', ?1) \
+             OR instr(key, 'unifomr_v4_overflow:') = 1",
             params![Self::META_MERKLE_FROM_GENESIS],
         )?;
         if anchors.is_empty() {
@@ -1450,6 +1802,7 @@ impl WalletDb {
     }
 
     /// True if a note with `(tx_hash, commitment)` is already stored in `notes`.
+    #[cfg(test)]
     pub fn note_exists_by_commitment(&self, tx_hash: &str, commitment: &[u8]) -> SqlResult<bool> {
         let mut stmt = self
             .conn

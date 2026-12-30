@@ -1239,47 +1239,202 @@ fn reservation_height_falls_back_to_last_seen_tip() {
 }
 
 #[test]
-fn detection_key_roundtrip_is_zeroizing_buffer() {
+fn v4_session_and_overflow_are_msk2_and_fail_closed() {
     let db = WalletDb::in_memory().unwrap();
-    assert!(db.get_detection_key(b"cache-id").unwrap().is_none());
-    db.put_detection_key(b"cache-id", &[9, 8, 7, 6]).unwrap();
-    let got = db.get_detection_key(b"cache-id").unwrap().unwrap();
-    assert_eq!(got.as_slice(), &[9, 8, 7, 6]);
-}
+    let owner = [0x11u8; 32];
+    let other_owner = [0x22u8; 32];
+    let handle = [0xABu8; 32];
+    let salt = [0xCDu8; 32];
 
-#[test]
-fn omr_pool_handle_is_msk2_and_fails_closed() {
-    let db = WalletDb::in_memory().unwrap();
-    db.set_omr_pool_handle("https://lwd.example/", 1, &[0xAB; 16], 42)
-        .unwrap();
-    let key: String = db
-        .conn
-        .query_row(
-            "SELECT key FROM wallet_meta WHERE key LIKE 'omr_pool_handle:%'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    db.save_v4_session(&owner, &handle, &salt, 42).unwrap();
+    let skey = format!("unifomr_v4_session:{}", hex::encode(owner));
     let raw: Vec<u8> = db
         .conn
         .query_row(
             "SELECT value FROM wallet_meta WHERE key = ?1",
-            [&key],
+            [&skey],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(raw.starts_with(b"MSK2"), "pool handle must be wrapped");
-    let (handle, expires) = db
-        .omr_pool_handle("https://lwd.example", 1)
-        .unwrap()
-        .unwrap();
-    assert_eq!(handle.as_slice(), &[0xAB; 16]);
-    assert_eq!(expires, 42);
-    db.set_meta(&key, b"not-msk2").unwrap();
+    assert!(raw.starts_with(b"MSK2"), "v4 session must be MSK2-wrapped");
+    let (got_h, got_s, got_exp) = db.load_v4_session(&owner).unwrap().unwrap();
+    assert_eq!(got_h, handle);
+    assert_eq!(*got_s, salt);
+    assert_eq!(got_exp, 42);
+    assert!(db.load_v4_session(&other_owner).unwrap().is_none());
+    db.set_meta(&skey, b"not-msk2").unwrap();
     assert!(
-        db.omr_pool_handle("https://lwd.example", 1).is_err(),
-        "a forged pool-handle blob must not unwrap"
+        db.load_v4_session(&owner).is_err(),
+        "a tampered session blob must fail closed"
     );
+    db.clear_v4_session(&owner).unwrap();
+    assert!(db.load_v4_session(&owner).unwrap().is_none());
+
+    // Block-0 overflow persists while scanned == 0 and clears once cursor moves.
+    db.save_v4_overflow(&owner, 0, 0).unwrap();
+    let okey = format!("unifomr_v4_overflow:{}", hex::encode(owner));
+    let raw: Vec<u8> = db
+        .conn
+        .query_row(
+            "SELECT value FROM wallet_meta WHERE key = ?1",
+            [&okey],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(raw.starts_with(b"MSK2"), "v4 overflow must be MSK2-wrapped");
+    assert_eq!(db.load_v4_overflow(&owner, 0).unwrap(), Some(0));
+    assert_eq!(db.list_v4_overflows().unwrap(), vec![0]);
+    assert_eq!(db.load_v4_overflow(&owner, 1).unwrap(), None);
+    assert_eq!(db.load_v4_overflow(&owner, 0).unwrap(), None);
+
+    // Rescan and reorg rewind clear saved overflows.
+    db.save_v4_overflow(&owner, 50, 51).unwrap();
+    db.reset_for_rescan(0).unwrap();
+    assert_eq!(db.load_v4_overflow(&owner, 50).unwrap(), None);
+    db.save_v4_overflow(&owner, 50, 51).unwrap();
+    db.invalidate_above_height(40).unwrap();
+    assert_eq!(db.load_v4_overflow(&owner, 50).unwrap(), None);
+
+    // Tampered overflow blob fails closed.
+    db.set_meta(&okey, b"corrupt").unwrap();
+    assert!(db.load_v4_overflow(&owner, 40).is_err());
+}
+
+#[test]
+fn schema_v1_upgrades_to_v2_purging_legacy_omr_state_and_keeping_funds() {
+    let dir = std::env::temp_dir().join(format!(
+        "moonshine-v1-v2-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wallet.db").to_string_lossy().into_owned();
+    let pass = crate::secret_wrap::test_passphrase();
+    let wrap_before = {
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        db.insert_address("addr0", &[0x33u8; 32]).unwrap();
+        db.insert_note(
+            "fund1",
+            0,
+            500,
+            "DRK",
+            &[1],
+            10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[1; 32]),
+            Some(&[1]),
+            Some(&[0x33; 32]),
+        )
+        .unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE detection_keys (key_id BLOB PRIMARY KEY, det_key BLOB NOT NULL);
+                 INSERT INTO detection_keys VALUES (x'01', x'02');
+                 INSERT INTO wallet_meta VALUES ('omr_pool_handle:1:https://lwd.example', x'03');
+                 INSERT INTO wallet_meta VALUES ('clue_reg_v3:abc', x'04');
+                 DROP TABLE clue_keys;
+                 DROP TABLE payment_notices;
+                 DROP TABLE sent_notices;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        db.get_meta(crate::secret_wrap::META_WRAP_KEY).unwrap()
+    };
+
+    let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+    let version: i32 = db
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(
+        db.get_meta(crate::secret_wrap::META_WRAP_KEY).unwrap(),
+        wrap_before
+    );
+    let det_table: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'detection_keys'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(det_table, 0);
+    let legacy_meta: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM wallet_meta \
+             WHERE instr(key, 'omr_pool_handle:') = 1 OR instr(key, 'clue_reg_v3:') = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_meta, 0);
+    assert_eq!(db.confirmed_balance("DRK").unwrap(), 500);
+    assert_eq!(
+        db.get_all_address_keys().unwrap()[0].1.as_slice(),
+        &[0x33u8; 32]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_v1_without_wrap_key_fails_closed_without_upgrading() {
+    let dir = std::env::temp_dir().join(format!(
+        "moonshine-v1-nowrap-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wallet.db").to_string_lossy().into_owned();
+    let pass = crate::secret_wrap::test_passphrase();
+    {
+        let db = WalletDb::open_with_passphrase(&path, pass).unwrap();
+        db.insert_address("addr0", &[0x44u8; 32]).unwrap();
+        db.conn
+            .execute_batch(
+                "DELETE FROM wallet_meta WHERE key IN ('wrap_key', 'pass_salt');
+                 CREATE TABLE detection_keys (key_id BLOB PRIMARY KEY, det_key BLOB NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+    }
+    let err = match WalletDb::open_with_passphrase(&path, pass) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("v1 DB missing wrap_key must fail closed"),
+    };
+    assert!(err.contains("wrap_key"), "{err}");
+    let conn = super::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "key", pass).unwrap();
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1, "refused v1 DB must not be stamped v2");
+    let det_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'detection_keys'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(det_table, 1, "refused v1 DB must not be mutated");
+    let wraps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM wallet_meta WHERE key = 'wrap_key'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(wraps, 0);
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 3.2.10 made the same tables but never stamped `user_version`. Its wallets must
@@ -1566,14 +1721,54 @@ fn missing_wrap_key_rejects_deploy_auth_and_wrapped_meta() {
         )
         .unwrap();
     });
+    reopen_without_wrap_key_fails("v4-session", |conn| {
+        conn.execute(
+            "INSERT INTO wallet_meta (key, value) VALUES ('unifomr_v4_session:aa', ?1)",
+            params![b"MSK2-session".to_vec()],
+        )
+        .unwrap();
+    });
+    reopen_without_wrap_key_fails("v4-overflow", |conn| {
+        conn.execute(
+            "INSERT INTO wallet_meta (key, value) VALUES ('unifomr_v4_overflow:bb', ?1)",
+            params![b"MSK2-overflow".to_vec()],
+        )
+        .unwrap();
+    });
+    reopen_without_wrap_key_fails("payment-notices", |conn| {
+        conn.execute(
+            "INSERT INTO payment_notices (coin, notice_wrapped, received_at, scanned_at_import, confirmed) \
+             VALUES (?1, ?2, 1, 1, 0)",
+            params![vec![0x11u8; 32], b"MSK2-notice".to_vec()],
+        )
+        .unwrap();
+    });
+    reopen_without_wrap_key_fails("sent-notices", |conn| {
+        conn.execute(
+            "INSERT INTO sent_notices (tx_hash, output_index, notice_wrapped, created_at) \
+             VALUES ('tx1', 0, ?1, 1)",
+            params![b"MSK2-sent".to_vec()],
+        )
+        .unwrap();
+    });
 }
 
-/// Strict UnifOMR can check only snapshot anchors, so pruning the anchor list
+/// Snapshot interval matches the server cache constant and core range blocks.
+#[test]
+fn merkle_snapshot_interval_matches_server_and_core() {
+    assert_eq!(
+        MERKLE_SNAPSHOT_INTERVAL,
+        darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL
+    );
+    assert_eq!(MERKLE_SNAPSHOT_INTERVAL, blackhawk_unifomr::RANGE_BLOCKS);
+}
+
+/// UnifOMR v4 can check only snapshot anchors, so pruning the anchor list
 /// drops ordinary heights first and keeps the snapshot ones.
 #[test]
 fn anchor_pruning_keeps_snapshot_anchors() {
     let db = WalletDb::in_memory().unwrap();
-    let interval = darkfi_lightwalletd::cache::MERKLE_SNAPSHOT_INTERVAL;
+    let interval = MERKLE_SNAPSHOT_INTERVAL;
     db.record_synced_block_hash(interval, &[0xaa; 32]).unwrap();
     db.record_synced_block_hash(2 * interval, &[0xbb; 32])
         .unwrap();

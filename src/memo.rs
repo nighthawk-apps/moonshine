@@ -23,8 +23,8 @@
 /// Magic byte identifying an OMR-aware memo.
 pub const OMR_MEMO_MAGIC: u8 = 0x4F;
 
-/// UnifOMR scheme identifier.
-pub const SCHEME_UNIFOMR: u8 = 0x05;
+/// UnifOMR v4 scheme identifier (`0x06`).
+pub const SCHEME_UNIFOMR: u8 = blackhawk_unifomr::SCHEME_UNIFOMR_V4;
 
 const FLAG_HAS_USER_MEMO: u8 = 0x01;
 const FLAG_UNIFOMR_VALIDATED: u8 = 0x02;

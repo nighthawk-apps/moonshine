@@ -729,7 +729,7 @@ pub async fn run_dao(
                     .lookup_zkas(&darkfi_sdk::crypto::contract_id::MONEY_CONTRACT_ID.to_string())
                     .await?,
             );
-            let (builder, spent_treasury_nfs) = dao_ops::build_exec_builder(
+            let (builder, spent_treasury_nfs, recipient_pk) = dao_ops::build_exec_builder(
                 &w.db,
                 &mut client,
                 &name,
@@ -749,7 +749,7 @@ pub async fn run_dao(
                 "",
                 0,
                 &format!("dao={name}"),
-                None,
+                Some(recipient_pk),
                 &spent_treasury_nfs,
             )
             .await?;
@@ -881,6 +881,24 @@ pub async fn run_contract(
         }
     }
     Ok(())
+}
+
+/// Address secrets plus DAO treasury notes_secret keys, so an output this
+/// wallet can trial-decrypt is treated as own when clues are attached.
+pub(crate) fn collect_clue_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> {
+    let mut secrets = collect_wallet_secrets(w)?;
+    for raw in w.db.get_all_dao_notes_secrets()? {
+        let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) else {
+            continue;
+        };
+        let Ok(sk) = SecretKey::from_bytes(arr) else {
+            continue;
+        };
+        if !secrets.iter().any(|known| known.inner() == sk.inner()) {
+            secrets.push(sk);
+        }
+    }
+    Ok(secrets)
 }
 
 pub(crate) fn collect_wallet_secrets(w: &Wallet) -> Result<Vec<SecretKey>, Box<dyn Error>> {
@@ -1092,73 +1110,27 @@ async fn broadcast_builder(
     let mut client = LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
         .with_tor(config.use_tor);
 
-    // Attach UnifOMR clues for FeeV1 change / TokenMintV1 / DAO treasury change when enabled.
-    let (primary_clue, extra_clues, payment_index) = if config.experimental_unifomr {
+    // Attach uniform UnifOMR v4 clues in `extra_omr_clues` (ascending index,
+    // empty `omr_clue`) with directory lookup performed before the own-output
+    // check so RPC sequence and wire shape do not distinguish own vs external.
+    let mut lookup_client =
+        LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
+            .with_tor(config.use_tor);
+    let (primary_clue, extra_clues, payment_index) = if config.unifomr_v4 {
         let outputs = visible_money_output_notes(&tx).await?;
-        let total_outputs = outputs.len() as u32;
-        let own_indexes: Vec<u32> = outputs
-            .iter()
-            .filter(|(_idx, coin, note)| {
-                wallet_secrets
-                    .iter()
-                    .any(|s| decrypt_verified_money_note(coin, note, s).is_some())
-            })
-            .map(|(idx, _, _)| *idx)
-            .collect();
-        let p_idx = (0..total_outputs)
-            .find(|idx| !own_indexes.contains(idx))
-            .unwrap_or(0);
         let own_clue_pk = w.own_clue_public_key(&config.network).ok();
-        let primary = if let (Some(rpk), false) = (recipient_pk, own_indexes.contains(&p_idx)) {
-            let net_byte = Wallet::network_byte(&config.network);
-            let rpk_bytes = rpk.to_bytes();
-            let mut lookup_client =
-                LightwalletClient::new(&config.server_url, config.tls_pin_sha256.clone())
-                    .with_tor(config.use_tor);
-            match lookup_client.lookup_clue_key(&rpk_bytes).await {
-                Ok(Some(entry)) => {
-                    match crate::send::verified_unifomr_clue(net_byte, &rpk_bytes, &entry) {
-                        Ok(clue) => clue,
-                        Err(e) => {
-                            return Err(format!(
-                                "UnifOMR clue key rejected ({e}). \
-                                 The recipient receives it through trial decryption \
-                                 only when UnifOMR is turned off for this send."
-                            )
-                            .into());
-                        }
-                    }
-                }
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    return Err(format!(
-                        "UnifOMR clue PK lookup failed: {}",
-                        crate::sync::redact_sync_error(&e.to_string())
-                    )
-                    .into());
-                }
-            }
-        } else if own_indexes.contains(&p_idx) {
-            own_clue_pk
-                .as_ref()
-                .map(darkfi_lightwalletd::unifomr::build_omr_clue_from_pk)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let extra = match &own_clue_pk {
-            Some(pk) => own_indexes
-                .iter()
-                .copied()
-                .filter(|idx| *idx != p_idx)
-                .map(|output_index| crate::client::proto::OutputOmrClue {
-                    output_index,
-                    omr_clue: darkfi_lightwalletd::unifomr::build_omr_clue_from_pk(pk),
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        (primary, extra, p_idx)
+        let clue_secrets = collect_clue_secrets(w)?;
+        build_v4_ops_clues(
+            &w.db,
+            &config.network,
+            &clue_secrets,
+            own_clue_pk.as_ref(),
+            &outputs,
+            recipient_pk,
+            &mut lookup_client,
+            true,
+        )
+        .await?
     } else {
         (Vec::new(), Vec::new(), 0)
     };
@@ -1368,6 +1340,58 @@ pub fn parse_user_data(s: &str) -> Result<pallas::Base, Box<dyn Error>> {
         }
     }
     Err("user_data must be u64 integer, 32-byte base58 bulla, or 32-byte hex".into())
+}
+
+/// Build UnifOMR v4 clues for token/DAO operations.
+///
+/// With UnifOMR v4 enabled, `omr_clue` stays empty (`output_index = 0`), every
+/// visible output carries a valid v4 clue in `extra_omr_clues` in ascending
+/// `output_index` order, and when `recipient_pk` is present the directory
+/// lookup runs before checking whether outputs belong to this wallet so RPC
+/// traffic and wire shape do not reveal own vs external payouts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_v4_ops_clues(
+    db: &crate::db::WalletDb,
+    network: &str,
+    wallet_secrets: &[SecretKey],
+    own_clue_pk: Option<&blackhawk_unifomr::RlwePublicKey>,
+    outputs: &[(
+        u32,
+        darkfi_money_contract::model::Coin,
+        darkfi_sdk::crypto::note::AeadEncryptedNote,
+    )],
+    recipient_pk: Option<PublicKey>,
+    lookup_client: &mut LightwalletClient,
+    unifomr_v4: bool,
+) -> Result<(Vec<u8>, Vec<crate::client::proto::OutputOmrClue>, u32), String> {
+    if !unifomr_v4 {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+    let net_byte = Wallet::network_byte(network);
+    let recipient_key = match recipient_pk {
+        Some(rpk) => {
+            crate::clue_keys::resolve_clue_key(Some(db), net_byte, &rpk.to_bytes(), lookup_client)
+                .await?
+        }
+        None => None,
+    };
+    let mut extra = Vec::with_capacity(outputs.len());
+    for (output_index, coin, note) in outputs {
+        let is_own = wallet_secrets
+            .iter()
+            .any(|s| decrypt_verified_money_note(coin, note, s).is_some());
+        let clue = if is_own {
+            crate::clue_keys::clue_for(own_clue_pk)?
+        } else {
+            crate::clue_keys::clue_for(recipient_key.as_ref())?
+        };
+        extra.push(crate::client::proto::OutputOmrClue {
+            output_index: *output_index,
+            omr_clue: clue,
+        });
+    }
+    extra.sort_by_key(|c| c.output_index);
+    Ok((Vec::new(), extra, 0))
 }
 
 #[cfg(test)]

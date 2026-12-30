@@ -2,15 +2,18 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.4.1** · `darkfi-lightwalletd` `0.3.27` (proto `3.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · `blackhawk-scan` `0.4.13` · `blackhawk-pq` `0.1.1` · DarkFi pin `5d4ee050f` (Arti 0.49) · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, and Desktop `3.4.1`. Default server: `https://testnet.lightwalletd.com`.
+**3.4.1** · `darkfi-lightwalletd` `0.3.27` (proto `4.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.13` · `blackhawk-scan` `0.4.13` · `blackhawk-chat-frames` `0.1.0` · `blackhawk-pq` `0.1.1` · DarkFi pin `5d4ee050f` (Arti 0.49) · Aligns with Nighthawk Android `3.4.01`, iOS `3.4.01`, and Desktop `3.4.1`. Default server: `https://testnet.lightwalletd.com`.
 
 **Current status (2026-12-29):** GitHub release [`v3.4.1`](https://github.com/nighthawk-apps/moonshine/releases/tag/v3.4.1) is the current CLI. Use it with lightwalletd `0.3.27`. DarkFi is still testnet.
+
+**Security review (2026-12-29):** a local review checked git-history secrets, `cargo deny` advisories, and TLS pin / cleartext refusal. This is not an OWASP certification.
 
 ## Highlights
 
 - **Shielded-only DarkFi transactions:** Transfers, custom token mint/freeze/send, DAOs from creation to proposal, vote and execution, and WASM contract deploys, all inside Halo2 ZK proofs.
 - **Tor on by default:** Routes remote gRPC traffic through embedded Arti (`use_tor = true`) with fail-closed leaf TLS pinning and refusal of remote cleartext HTTP. The lightwalletd TLS handshake offers post-quantum `X25519MLKEM768` first ([`blackhawk-pq`](https://github.com/nighthawk-apps/blackhawk)).
-- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Notes are opened with `blackhawk-scan` from [`blackhawk`](https://github.com/nighthawk-apps/blackhawk#faster-trial-decryption), which includes Zakura's [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) curve library for batched trial decryption, with a self-checked fallback to upstream `pasta_curves`. Experimental **UnifOMR v3** is opt-in (`--unifomr`).
+- **Trial decryption default:** Padded compact-block sync (`omit_omr_clues = true`) finds payments from `drk`, Nighthawk, and Moonshine automatically. Notes are opened with `blackhawk-scan` from [`blackhawk`](https://github.com/nighthawk-apps/blackhawk#faster-trial-decryption), which includes Zakura's [`zakura-pasta-curves`](https://crates.io/crates/zakura-pasta-curves) curve library for batched trial decryption, with a self-checked fallback to upstream `pasta_curves`.
+- **Opt-in UnifOMR v4 (`--unifomr-v4`):** Uses shared `blackhawk-unifomr` selection and wire encodings (`unifomr-v4`, scheme `0x06`, proto `4.0.0`) for **busy chains**. Session keys cost ~31.1 MiB/day (reused across windows; quiet chains cost more total traffic than trial decryption). Each window carries a 20-match cap and halts visibly on overflow (recover with `moonshine sync --force-trial`). The temporary clue-key directory holds up to 512 entries; offline `clue-key` and `notice` commands exchange `NHCLUE1:`/`NHPAY1:` frames without server RPCs. DarkFi payments are **not** post-quantum (only the lightwalletd TLS handshake offers `X25519MLKEM768`).
 - **Hardened pruned wallet:** SQLCipher DB keyed by `MOONSHINE_WALLET_PASS`, spend secrets additionally wrapped with `XChaCha20-Poly1305` under an Argon2id key and zeroized in memory, and mempool-verified broadcasts (`GetTransaction`).
 
 ## Prerequisites & build
@@ -51,7 +54,7 @@ moonshine --server http://127.0.0.1:9067 sync
 - [Extended README](docs/readme-extended.md) — workspace setup, remote TLS pinning, full CLI command tree, sync/OMR/encryption matrices, and known issues
 - [Create a token & deploy a DAO](docs/deploy-a-dao.md)
 - [Threat model](docs/security-threat-model.md) · [DarkFi pin](docs/darkfi-pin.md) · [Contributing](CONTRIBUTING.md) · [Reporting a vulnerability](SECURITY.md)
-- [UnifOMR: parameters, limits and guarantees](https://github.com/nighthawk-apps/darkfi-lightwalletd/blob/main/docs/unifomr_mvp_limits.md), in the lightwalletd repository
+- [UnifOMR v4: parameters, limits and guarantees](https://github.com/nighthawk-apps/darkfi-lightwalletd/blob/main/docs/unifomr-v4.md), in the lightwalletd repository
 
 ## Related projects
 

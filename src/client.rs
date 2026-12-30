@@ -29,9 +29,9 @@ use proto::dark_fi_light_wallet_client::DarkFiLightWalletClient;
 
 type LwdService = Channel;
 
-/// Moonshine's lightwallet proto. Major mismatches are fatal: 3.x has the
-/// bucketed clue-key directory and fixed-shape message PIR.
-pub const CLIENT_PROTO_VERSION: &str = "3.0.0";
+/// Moonshine's lightwallet proto. Major mismatches are fatal: 4.x has UnifOMR v4
+/// (range counts, sessions, CompactPir, and the snapshot clue-key directory).
+pub const CLIENT_PROTO_VERSION: &str = "4.0.0";
 
 /// True when the server version is missing or its major differs from this wallet.
 pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
@@ -43,15 +43,228 @@ pub fn proto_major_mismatch(server: &str, client: &str) -> bool {
     server_major != client_major
 }
 
-/// UnifOMR detection keys are ~30.03 MiB on the wire (D=4096, n=1024,
-/// single 60-bit Q_0). Keep headroom for digest responses.
-const MAX_GRPC_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
+/// UnifOMR v4 session keys are 32,606,986 bytes on the wire (detection key +
+/// CompactPir evaluation key). Keep headroom for gRPC responses.
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
-/// gRPC request timeout. Param2 v2 det-key upload (~30 MiB) + server-side FHE
-/// detection + fixed-shape message PIR over Tor easily exceed tonic's default.
+/// gRPC request timeout. UnifOMR v4 session upload (~31.1 MiB) and FHE rounds
+/// over Tor can exceed tonic's short defaults.
 const GRPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const GRPC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const GRPC_TOR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Fast RPC timeout for capability, range-count, and directory-info calls.
+const FAST_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Server closes an upload after 300 seconds.
+const SESSION_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(330);
+/// Workers can keep a Round-1/Round-2 request waiting for 30 seconds before starting.
+const ROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Bytes a session upload holds: detection key followed by evaluation key.
+pub const SESSION_KEYS_LEN: usize =
+    blackhawk_unifomr::DETECTION_KEY_WIRE_LEN + blackhawk_unifomr::PIR_EVAL_KEY_WIRE_LEN;
+/// Recommended size of one upload chunk.
+const SESSION_CHUNK_BYTES: usize = 1024 * 1024;
+/// Digest of 32,768 messages is 327,685 bytes; slot heights add 8,196 bytes.
+const MAX_DIGEST_RESPONSE_BYTES: usize = 1024 * 1024;
+/// 24 ciphertexts of 36,896 bytes plus framing.
+const MAX_PIR_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Most closed ranges returned in one `GetOmrRangeCounts` answer.
+pub(crate) const MAX_RANGE_COUNTS: usize = 512;
+/// 512 ranges listing 1,024 blocks each at 5 bytes per varint.
+const MAX_RANGE_COUNTS_BYTES: usize = 4 * 1024 * 1024;
+/// Each clue-key entry takes ~2,750 bytes.
+const MAX_DIRECTORY_BYTES: usize = blackhawk_unifomr::MAX_DIRECTORY_ENTRIES * 4 * 1024;
+/// Delays before retrying an identical unary UnifOMR request on busy/unavailable servers.
+const OMR_RETRY_DELAYS_SECS: [u64; 4] = if cfg!(test) { [0; 4] } else { [1, 5, 20, 40] };
+
+/// What went wrong with a UnifOMR v4 request, grouped by client recovery action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OmrErrorKind {
+    /// `NOT_FOUND`: the session is unknown or expired. Register again.
+    SessionLost,
+    /// `ABORTED`: the window's blocks changed. Restart the window at Round 1.
+    WindowChanged,
+    /// `FAILED_PRECONDITION`: not a published window, pruned range, or directory full.
+    Refused,
+    /// `ALREADY_EXISTS`: another clue key, or a newer version, is already listed.
+    KeyConflict,
+    /// The server is busy, rate-limiting, or unreachable. Try again later.
+    Unavailable,
+    /// Any other failure, including malformed responses.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmrRpcError {
+    pub kind: OmrErrorKind,
+    pub message: String,
+}
+
+impl OmrRpcError {
+    pub(crate) fn new(kind: OmrErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn from_status(label: &str, status: &tonic::Status) -> Self {
+        use tonic::Code;
+        let kind = match status.code() {
+            Code::NotFound => OmrErrorKind::SessionLost,
+            Code::Aborted => OmrErrorKind::WindowChanged,
+            Code::FailedPrecondition => OmrErrorKind::Refused,
+            Code::AlreadyExists => OmrErrorKind::KeyConflict,
+            Code::ResourceExhausted
+            | Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::Cancelled => OmrErrorKind::Unavailable,
+            _ => OmrErrorKind::Failed,
+        };
+        Self::new(kind, format!("{label}: {status}"))
+    }
+}
+
+impl std::fmt::Display for OmrRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for OmrRpcError {}
+
+impl From<blackhawk_unifomr::OmrError> for OmrRpcError {
+    fn from(error: blackhawk_unifomr::OmrError) -> Self {
+        Self::new(OmrErrorKind::Failed, error.to_string())
+    }
+}
+
+impl From<String> for OmrRpcError {
+    fn from(message: String) -> Self {
+        Self::new(OmrErrorKind::Failed, message)
+    }
+}
+
+/// Registered UnifOMR v4 session handle on the server.
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct OmrSessionHandle {
+    pub handle: [u8; 32],
+    /// Unix seconds when the server drops the session.
+    pub expires_unix: u64,
+}
+
+/// Round 1 output for one published window.
+#[derive(Debug, Clone)]
+pub struct OmrDigest {
+    pub encrypted_digest: Vec<u8>,
+    /// Encoded [`blackhawk_unifomr::SlotHeights`].
+    pub slot_heights: Vec<u8>,
+    pub window_end_hash: [u8; 32],
+}
+
+/// `GetOmrCapabilities`.
+#[derive(Debug, Clone)]
+pub struct OmrServerCapabilities {
+    pub enabled: bool,
+    pub scheme: String,
+}
+
+/// `GetClueDirectoryInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClueDirectoryInfo {
+    pub mode: u32,
+    pub epoch_id: [u8; 32],
+}
+
+/// Downloaded clue-key directory snapshot (validated by the caller).
+#[derive(Debug, Clone)]
+pub struct ClueDirectory {
+    pub epoch_id: [u8; 32],
+    pub entries: Vec<blackhawk_unifomr::DirectoryEntry>,
+}
+
+fn bytes32(what: &str, bytes: &[u8]) -> Result<[u8; 32], OmrRpcError> {
+    bytes
+        .try_into()
+        .map_err(|_| format!("{what} is {} bytes (expected 32)", bytes.len()).into())
+}
+
+/// Decode `GetOmrRangeCounts` entries with strict bounds.
+pub(crate) fn range_counts_from_wire(
+    ranges: Vec<proto::OmrRangeCount>,
+) -> Result<Vec<blackhawk_unifomr::RangeCount>, OmrRpcError> {
+    if ranges.len() > MAX_RANGE_COUNTS {
+        return Err(format!(
+            "GetOmrRangeCounts returned {} ranges (max {MAX_RANGE_COUNTS})",
+            ranges.len()
+        )
+        .into());
+    }
+    ranges
+        .into_iter()
+        .map(|range| {
+            let blocks = match range.blocks.len() {
+                0 => None,
+                n if n == blackhawk_unifomr::RANGE_BLOCKS as usize => Some(range.blocks),
+                n => return Err(format!("GetOmrRangeCounts lists {n} blocks in a range").into()),
+            };
+            Ok(blackhawk_unifomr::RangeCount {
+                total: range.total,
+                blocks,
+            })
+        })
+        .collect()
+}
+
+/// Decode `GetClueDirectorySnapshot` entries with strict bounds.
+pub(crate) fn directory_entries_from_wire(
+    entries: Vec<proto::ClueKeyEntry>,
+) -> Result<Vec<blackhawk_unifomr::DirectoryEntry>, OmrRpcError> {
+    let max = blackhawk_unifomr::MAX_DIRECTORY_ENTRIES;
+    if entries.len() > max {
+        return Err(format!(
+            "GetClueDirectorySnapshot returned {} entries (max {max})",
+            entries.len()
+        )
+        .into());
+    }
+    let pk_wire = blackhawk_unifomr::CLUE_PK_WIRE_LEN;
+    let proof_wire = blackhawk_unifomr::OWNERSHIP_PROOF_LEN;
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let payment_pubkey = bytes32(
+                &format!("directory entry {i} payment_pubkey"),
+                &entry.payment_pubkey,
+            )?;
+            if entry.key_version == 0 {
+                return Err(format!("directory entry {i} has key_version 0").into());
+            }
+            if entry.clue_public_key.len() != pk_wire {
+                return Err(format!(
+                    "directory entry {i} clue_public_key is {} bytes (expected {pk_wire})",
+                    entry.clue_public_key.len()
+                )
+                .into());
+            }
+            if entry.ownership_proof.len() != proof_wire {
+                return Err(format!(
+                    "directory entry {i} ownership_proof is {} bytes (expected {proof_wire})",
+                    entry.ownership_proof.len()
+                )
+                .into());
+            }
+            Ok(blackhawk_unifomr::DirectoryEntry {
+                payment_pubkey,
+                key_version: entry.key_version,
+                clue_public_key: entry.clue_public_key,
+                ownership_proof: entry.ownership_proof,
+            })
+        })
+        .collect()
+}
 
 /// Connect timeout for lightwalletd gRPC dials.
 ///
@@ -121,54 +334,10 @@ pub fn host_is_loopback(server_url: &str) -> bool {
         || host.eq_ignore_ascii_case("localhost")
 }
 
-/// Chunk detection-key bytes the way `RegisterDetectionKey` expects. The
-/// scan range travels later on `PoolDigestRequest`.
-fn detection_key_chunks(
-    detection_keys: Vec<Vec<u8>>,
-) -> impl futures::Stream<Item = proto::DetectionKeyChunk> {
-    let chunk_size = 1024 * 1024;
-    let num_keys = detection_keys.len() as u32;
-    async_stream::stream! {
-        yield proto::DetectionKeyChunk {
-            num_keys,
-            data: vec![],
-            key_done: false,
-        };
-
-        for key in detection_keys {
-            let mut offset = 0;
-            while offset < key.len() {
-                let end_offset = std::cmp::min(offset + chunk_size, key.len());
-                let chunk_data = key[offset..end_offset].to_vec();
-                offset = end_offset;
-                let is_last = offset == key.len();
-                yield proto::DetectionKeyChunk {
-                    num_keys: 0,
-                    data: chunk_data,
-                    key_done: is_last,
-                };
-            }
-            if key.is_empty() {
-                yield proto::DetectionKeyChunk {
-                    num_keys: 0,
-                    data: vec![],
-                    key_done: true,
-                };
-            }
-        }
-    }
-}
-
-fn with_large_messages(
-    client: DarkFiLightWalletClient<LwdService>,
-) -> DarkFiLightWalletClient<LwdService> {
-    client
+fn new_lwd_client(channel: Channel) -> DarkFiLightWalletClient<LwdService> {
+    DarkFiLightWalletClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-}
-
-fn new_lwd_client(channel: Channel) -> DarkFiLightWalletClient<LwdService> {
-    with_large_messages(DarkFiLightWalletClient::new(channel))
 }
 
 /// Boxed async byte stream: either a direct TCP stream or a Tor `DataStream`.
@@ -664,80 +833,195 @@ impl LightwalletClient {
         Ok(response.into_inner())
     }
 
-    /// Fetch OMR capabilities from the server.
-    pub async fn get_omr_capabilities(&mut self) -> Result<proto::OmrCapabilities, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        let response = client.get_omr_capabilities(proto::Empty {}).await?;
-        Ok(response.into_inner())
-    }
-
-    /// Upload detection key(s) once per process. Height fields on the chunks
-    /// are zero; the scan range is sent later on `PoolDigestRequest`.
-    /// The handle is returned to the caller and must not be logged.
-    pub async fn register_detection_key(
+    /// Execute one unary UnifOMR v4 request, retrying identical bytes on
+    /// `Unavailable` or `ResourceExhausted`. Never changes request shape.
+    async fn omr_unary<Req, Resp>(
         &mut self,
-        detection_keys: Vec<Vec<u8>>,
-    ) -> Result<proto::DetectionKeyHandle, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        let stream = detection_key_chunks(detection_keys);
-        let response = client
-            .register_detection_key(tonic::Request::new(stream))
-            .await?;
-        Ok(response.into_inner())
-    }
-
-    /// Digest over a padded window using a previously registered handle.
-    pub async fn get_unif_omr_digest_from_pool(
-        &mut self,
-        handle: &[u8],
-        start: u32,
-        end: u32,
-    ) -> Result<proto::OmrDigestResponse, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        let response = client
-            .get_unif_omr_digest_from_pool(proto::PoolDigestRequest {
-                handle: handle.to_vec(),
-                start_height: start,
-                end_height: end,
-            })
-            .await?;
-        Ok(response.into_inner())
-    }
-
-    /// UnifOMR Round 2: fixed-shape PIR over the digest window's messages.
-    /// Returns every limb's stripe responses (`[limb][stripe]`), always
-    /// `PIR_MESSAGE_LIMBS` of them, in order, with one bounded ciphertext per
-    /// query stripe. `expected_end_hash` is the Round-1 `window_end_hash`:
-    /// lightwalletd answers ABORTED if the window's chain changed since.
-    pub async fn fetch_pir_messages(
-        &mut self,
-        query_ciphertexts: Vec<Vec<u8>>,
-        start: u32,
-        end: u32,
-        expected_end_hash: Option<[u8; 32]>,
-    ) -> Result<Vec<Vec<Vec<u8>>>, Box<dyn Error>> {
-        let stripes = query_ciphertexts.len();
-        check_pir_stripe_count(stripes)?;
-        let mut client = self.rpc().await?;
-        client = client.max_decoding_message_size(pir_chunk_max_bytes(stripes));
-        let mut stream = client
-            .fetch_pir_messages(proto::PirMessagesRequest {
-                start_height: start,
-                end_height: end,
-                query_ciphertexts,
-                expected_end_hash: expected_end_hash.map(|h| h.to_vec()).unwrap_or_default(),
-            })
-            .await?
-            .into_inner();
-        let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
-        let mut chunks = Vec::with_capacity(limbs);
-        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-            if chunks.len() >= limbs {
-                return Err(format!("FetchPirMessages sent more than {limbs} limbs").into());
+        label: &str,
+        timeout: std::time::Duration,
+        max_response: usize,
+        request: Req,
+        call: impl AsyncFn(
+            DarkFiLightWalletClient<LwdService>,
+            tonic::Request<Req>,
+        ) -> Result<tonic::Response<Resp>, tonic::Status>,
+    ) -> Result<Resp, OmrRpcError>
+    where
+        Req: Clone,
+    {
+        let mut delays = OMR_RETRY_DELAYS_SECS.iter();
+        loop {
+            let attempt = async {
+                let client = self
+                    .rpc()
+                    .await
+                    .map_err(|e| {
+                        (
+                            false,
+                            OmrRpcError::new(OmrErrorKind::Unavailable, e.to_string()),
+                        )
+                    })?
+                    .max_decoding_message_size(max_response);
+                let mut req = tonic::Request::new(request.clone());
+                req.set_timeout(timeout);
+                match call(client, req).await {
+                    Ok(response) => Ok(response.into_inner()),
+                    Err(status) => {
+                        if matches!(
+                            status.code(),
+                            tonic::Code::Unavailable
+                                | tonic::Code::DeadlineExceeded
+                                | tonic::Code::Cancelled
+                        ) {
+                            self.client = None;
+                        }
+                        let again = matches!(
+                            status.code(),
+                            tonic::Code::Unavailable | tonic::Code::ResourceExhausted
+                        );
+                        Err((again, OmrRpcError::from_status(label, &status)))
+                    }
+                }
             }
-            chunks.push(chunk?);
+            .await;
+            let error = match attempt {
+                Ok(response) => return Ok(response),
+                Err((true, error)) => error,
+                Err((false, error)) => return Err(error),
+            };
+            let Some(&secs) = delays.next() else {
+                return Err(error);
+            };
+            tracing::debug!("{label} is busy; retrying in {secs} s");
+            let jitter_ms = rand::random::<u64>() % 500;
+            tokio::time::sleep(std::time::Duration::from_millis(secs * 1000 + jitter_ms)).await;
         }
-        assemble_pir_responses(&chunks, stripes).map_err(Into::into)
+    }
+
+    /// Fetch UnifOMR capabilities from the server.
+    pub async fn get_omr_capabilities(&mut self) -> Result<OmrServerCapabilities, OmrRpcError> {
+        let caps = self
+            .omr_unary(
+                "GetOmrCapabilities",
+                FAST_RPC_TIMEOUT,
+                64 * 1024,
+                proto::Empty {},
+                async |mut client, req| client.get_omr_capabilities(req).await,
+            )
+            .await?;
+        Ok(OmrServerCapabilities {
+            enabled: caps.enabled,
+            scheme: caps.scheme,
+        })
+    }
+
+    /// Tip height the counts belong to, and up to [`MAX_RANGE_COUNTS`] closed
+    /// range counts starting at `first_range`.
+    pub async fn get_omr_range_counts(
+        &mut self,
+        first_range: u32,
+    ) -> Result<(u32, Vec<blackhawk_unifomr::RangeCount>), OmrRpcError> {
+        let counts = self
+            .omr_unary(
+                "GetOmrRangeCounts",
+                FAST_RPC_TIMEOUT,
+                MAX_RANGE_COUNTS_BYTES,
+                proto::OmrRangeCountsRequest { first_range },
+                async |mut client, req| client.get_omr_range_counts(req).await,
+            )
+            .await?;
+        Ok((counts.tip_height, range_counts_from_wire(counts.ranges)?))
+    }
+
+    /// Upload session keys (detection key || evaluation key). The handle is
+    /// never logged. Does not auto-retry on error.
+    pub async fn register_omr_session(
+        &mut self,
+        keys: Vec<u8>,
+    ) -> Result<OmrSessionHandle, OmrRpcError> {
+        if keys.len() != SESSION_KEYS_LEN {
+            return Err(format!(
+                "session keys are {} bytes (expected {SESSION_KEYS_LEN})",
+                keys.len()
+            )
+            .into());
+        }
+        let client = self
+            .rpc()
+            .await
+            .map_err(|e| OmrRpcError::new(OmrErrorKind::Unavailable, e.to_string()))?;
+        let stream = async_stream::stream! {
+            for chunk in keys.chunks(SESSION_CHUNK_BYTES) {
+                yield proto::OmrSessionKeyChunk { data: chunk.to_vec() };
+            }
+        };
+        let mut req = tonic::Request::new(stream);
+        req.set_timeout(SESSION_UPLOAD_TIMEOUT);
+        let session = client
+            .clone()
+            .register_omr_session(req)
+            .await
+            .map_err(|status| OmrRpcError::from_status("RegisterOmrSession", &status))?
+            .into_inner();
+        if session.expires_unix == 0 {
+            return Err(String::from("RegisterOmrSession returned no expiry time").into());
+        }
+        Ok(OmrSessionHandle {
+            handle: bytes32("session handle", &session.handle)?,
+            expires_unix: session.expires_unix,
+        })
+    }
+
+    /// Round 1 of one published window.
+    pub async fn get_omr_digest(
+        &mut self,
+        handle: &[u8; 32],
+        window: &blackhawk_unifomr::Segment,
+    ) -> Result<OmrDigest, OmrRpcError> {
+        let digest = self
+            .omr_unary(
+                "GetOmrDigest",
+                ROUND_TIMEOUT,
+                MAX_DIGEST_RESPONSE_BYTES,
+                proto::OmrDigestRequest {
+                    handle: handle.to_vec(),
+                    start_height: window.start_height,
+                    end_height: window.end_height,
+                },
+                async |mut client, req| client.get_omr_digest(req).await,
+            )
+            .await?;
+        Ok(OmrDigest {
+            window_end_hash: bytes32("window_end_hash", &digest.window_end_hash)?,
+            encrypted_digest: digest.encrypted_digest,
+            slot_heights: digest.slot_heights,
+        })
+    }
+
+    /// Round 2 of the same window. `end_hash` is the Round-1 `window_end_hash`.
+    pub async fn fetch_compact_pir(
+        &mut self,
+        handle: &[u8; 32],
+        window: &blackhawk_unifomr::Segment,
+        end_hash: &[u8; 32],
+        request: &blackhawk_unifomr::CompactPirRequest,
+    ) -> Result<Vec<Vec<u8>>, OmrRpcError> {
+        let response = self
+            .omr_unary(
+                "FetchCompactPir",
+                ROUND_TIMEOUT,
+                MAX_PIR_RESPONSE_BYTES,
+                proto::CompactPirRequest {
+                    handle: handle.to_vec(),
+                    start_height: window.start_height,
+                    end_height: window.end_height,
+                    expected_end_hash: end_hash.to_vec(),
+                    query_ciphertexts: request.ciphertexts().to_vec(),
+                },
+                async |mut client, req| client.fetch_compact_pir(req).await,
+            )
+            .await?;
+        Ok(response.bucket_ciphertexts)
     }
 
     /// Stream compact output bodies for a padded block range (trial decrypt / PIR fallback).
@@ -791,126 +1075,63 @@ impl LightwalletClient {
         Ok(response.into_inner())
     }
 
-    /// Publish this wallet's UnifOMR clue public key for senders.
+    /// Publish this wallet's UnifOMR v4 clue public key for senders.
     ///
-    /// `ownership_proof` is a Schnorr signature (darkfi-serial) over
-    /// `b"DarkFi-UnifOMR-CluePK" || network || key_version (u64 LE)`
-    ///  || payment_pubkey || clue_public_key` under the payment
-    /// [`darkfi_sdk::crypto::SecretKey`] (binds network + monotonic version
-    /// against replay).
+    /// `ownership_proof` is a 64-byte Schnorr signature over
+    /// `blackhawk_unifomr::clue_pk_ownership_message`.
     pub async fn register_clue_public_key(
         &mut self,
-        payment_pubkey: Vec<u8>,
-        clue_public_key: Vec<u8>,
-        ownership_proof: Vec<u8>,
-        key_version: u64,
-    ) -> Result<(), Box<dyn Error>> {
-        let mut client = self.rpc().await?;
+        entry: &blackhawk_unifomr::DirectoryEntry,
+    ) -> Result<(), OmrRpcError> {
+        let mut client = self
+            .rpc()
+            .await
+            .map_err(|e| OmrRpcError::new(OmrErrorKind::Unavailable, e.to_string()))?;
+        let mut req = tonic::Request::new(proto::CluePublicKeyRegistration {
+            payment_pubkey: entry.payment_pubkey.to_vec(),
+            clue_public_key: entry.clue_public_key.clone(),
+            ownership_proof: entry.ownership_proof.clone(),
+            key_version: entry.key_version,
+        });
+        req.set_timeout(FAST_RPC_TIMEOUT);
         client
-            .register_clue_public_key(proto::CluePublicKeyRegistration {
-                payment_pubkey,
-                clue_public_key,
-                ownership_proof,
-                key_version,
-            })
+            .register_clue_public_key(req)
+            .await
+            .map(|_| ())
+            .map_err(|status| OmrRpcError::from_status("RegisterCluePublicKey", &status))
+    }
+
+    pub async fn get_clue_directory_info(&mut self) -> Result<ClueDirectoryInfo, OmrRpcError> {
+        let info = self
+            .omr_unary(
+                "GetClueDirectoryInfo",
+                FAST_RPC_TIMEOUT,
+                64 * 1024,
+                proto::Empty {},
+                async |mut client, req| client.get_clue_directory_info(req).await,
+            )
             .await?;
-        Ok(())
+        Ok(ClueDirectoryInfo {
+            mode: info.mode,
+            epoch_id: bytes32("directory epoch_id", &info.epoch_id)?,
+        })
     }
 
-    /// A recipient's clue-key registration, fetched privately: the server
-    /// sees only the recipient's directory bucket. `None` when unregistered.
-    /// The caller verifies the entry's ownership proof.
-    pub async fn lookup_clue_key(
-        &mut self,
-        payment_pubkey: &[u8; 32],
-    ) -> Result<Option<proto::ClueKeyEntry>, Box<dyn Error>> {
-        let mut client = self.rpc().await?;
-        client = client.max_decoding_message_size(clue_bucket_max_bytes());
-        let bucket = darkfi_lightwalletd::unifomr::clue_key_bucket(payment_pubkey);
-        let response = client
-            .get_clue_key_bucket(proto::ClueKeyBucketRequest { bucket })
-            .await?
-            .into_inner();
-        select_clue_key_entry(bucket, response.entries, payment_pubkey).map_err(Into::into)
+    pub async fn get_clue_directory_snapshot(&mut self) -> Result<ClueDirectory, OmrRpcError> {
+        let snapshot = self
+            .omr_unary(
+                "GetClueDirectorySnapshot",
+                std::time::Duration::from_secs(60),
+                MAX_DIRECTORY_BYTES,
+                proto::Empty {},
+                async |mut client, req| client.get_clue_directory_snapshot(req).await,
+            )
+            .await?;
+        Ok(ClueDirectory {
+            epoch_id: bytes32("directory epoch_id", &snapshot.epoch_id)?,
+            entries: directory_entries_from_wire(snapshot.entries)?,
+        })
     }
-}
-
-/// `FetchPirMessages` sends one query per stripe, and at most
-/// [`darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES`].
-pub(crate) fn check_pir_stripe_count(stripes: usize) -> Result<(), String> {
-    let max = darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES;
-    if stripes == 0 || stripes > max {
-        return Err(format!(
-            "FetchPirMessages needs 1..={max} stripe queries, got {stripes}"
-        ));
-    }
-    Ok(())
-}
-
-/// gRPC decode cap for one `PirMessagesChunk` of `stripes` ciphertexts.
-pub(crate) fn pir_chunk_max_bytes(stripes: usize) -> usize {
-    let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
-    stripes.saturating_mul(max + 8) + 16
-}
-
-/// One streamed `FetchPirMessages` chunk: the next limb, exactly one
-/// ciphertext per query stripe, none empty and none over
-/// [`darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES`].
-pub(crate) fn validate_pir_chunk(
-    chunk: &proto::PirMessagesChunk,
-    have: usize,
-    stripes: usize,
-) -> Result<(), String> {
-    let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
-    if have >= limbs {
-        return Err(format!("FetchPirMessages sent more than {limbs} limbs"));
-    }
-    if chunk.limb_index as usize != have {
-        return Err(format!(
-            "FetchPirMessages sent limb {} out of order (expected {have})",
-            chunk.limb_index
-        ));
-    }
-    if chunk.payload_ciphertexts.len() != stripes {
-        return Err(format!(
-            "FetchPirMessages limb {have} has {} ciphertexts (expected {stripes})",
-            chunk.payload_ciphertexts.len()
-        ));
-    }
-    let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
-    if let Some(ct) = chunk
-        .payload_ciphertexts
-        .iter()
-        .find(|ct| ct.is_empty() || ct.len() > max)
-    {
-        return Err(format!(
-            "FetchPirMessages limb {have} ciphertext is {} bytes (1..={max})",
-            ct.len()
-        ));
-    }
-    Ok(())
-}
-
-/// Assemble a finished limb stream. Fewer or more than
-/// [`darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS`] chunks is an error.
-pub(crate) fn assemble_pir_responses(
-    chunks: &[proto::PirMessagesChunk],
-    stripes: usize,
-) -> Result<Vec<Vec<Vec<u8>>>, String> {
-    check_pir_stripe_count(stripes)?;
-    let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
-    let mut responses = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        validate_pir_chunk(chunk, responses.len(), stripes)?;
-        responses.push(chunk.payload_ciphertexts.clone());
-    }
-    if responses.len() != limbs {
-        return Err(format!(
-            "FetchPirMessages ended after {} of {limbs} limbs",
-            responses.len()
-        ));
-    }
-    Ok(responses)
 }
 
 /// A `SendTransaction` call without an answer from darkfid.
@@ -988,84 +1209,6 @@ pub(crate) fn check_send_clue_accepted(
     Ok(())
 }
 
-/// Most bytes one serialized clue-key entry may take on the wire, rounded up.
-const MAX_CLUE_KEY_ENTRY_WIRE_BYTES: usize = 4 * 1024;
-
-/// Maximum accepted byte length of a Schnorr `ownership_proof` in a clue-key entry.
-pub(crate) const MAX_CLUE_OWNERSHIP_PROOF_BYTES: usize = 4096;
-
-/// gRPC decode cap for `GetClueKeyBucket`.
-pub(crate) fn clue_bucket_max_bytes() -> usize {
-    darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES * MAX_CLUE_KEY_ENTRY_WIRE_BYTES
-}
-
-/// `GetClueKeyBucket` before a sender uses an entry: at most
-/// [`darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES`] rows, each a
-/// 32-byte payment key in `bucket`, a fixed-length clue key, `key_version >= 1`,
-/// and no payment key twice.
-pub(crate) fn validate_clue_key_bucket(
-    bucket: u32,
-    entries: &[proto::ClueKeyEntry],
-) -> Result<(), String> {
-    use std::collections::HashSet;
-
-    let max = darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES;
-    if entries.len() > max {
-        return Err(format!(
-            "GetClueKeyBucket returned {} entries (max {max})",
-            entries.len()
-        ));
-    }
-    let wire = darkfi_lightwalletd::unifomr::CLUE_PK_WIRE_LEN;
-    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(entries.len());
-    for (i, entry) in entries.iter().enumerate() {
-        let pk = <[u8; 32]>::try_from(entry.payment_pubkey.as_slice()).map_err(|_| {
-            format!(
-                "GetClueKeyBucket entry {i}: payment_pubkey is {} bytes (expected 32)",
-                entry.payment_pubkey.len()
-            )
-        })?;
-        if entry.key_version == 0 {
-            return Err(format!("GetClueKeyBucket entry {i}: key_version is 0"));
-        }
-        if entry.clue_public_key.len() != wire {
-            return Err(format!(
-                "GetClueKeyBucket entry {i}: clue_public_key is {} bytes (expected {wire})",
-                entry.clue_public_key.len()
-            ));
-        }
-        if entry.ownership_proof.len() > MAX_CLUE_OWNERSHIP_PROOF_BYTES {
-            return Err(format!(
-                "GetClueKeyBucket entry {i}: ownership_proof is {} bytes (max {MAX_CLUE_OWNERSHIP_PROOF_BYTES})",
-                entry.ownership_proof.len()
-            ));
-        }
-        if darkfi_lightwalletd::unifomr::clue_key_bucket(&pk) != bucket {
-            return Err(format!(
-                "GetClueKeyBucket entry {i} belongs to another bucket"
-            ));
-        }
-        if !seen.insert(pk) {
-            return Err(format!(
-                "GetClueKeyBucket entry {i} repeats a payment_pubkey"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The entry for `payment_pubkey` after [`validate_clue_key_bucket`].
-pub(crate) fn select_clue_key_entry(
-    bucket: u32,
-    entries: Vec<proto::ClueKeyEntry>,
-    payment_pubkey: &[u8; 32],
-) -> Result<Option<proto::ClueKeyEntry>, String> {
-    validate_clue_key_bucket(bucket, &entries)?;
-    Ok(entries
-        .into_iter()
-        .find(|e| e.payment_pubkey.as_slice() == payment_pubkey.as_slice()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,12 +1266,12 @@ mod tests {
 
     #[test]
     fn proto_version_major_lockstep() {
-        assert!(!proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
-        assert!(!proto_major_mismatch("3.1.4", CLIENT_PROTO_VERSION));
+        assert!(!proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
+        assert!(!proto_major_mismatch("4.1.4", CLIENT_PROTO_VERSION));
         assert!(proto_major_mismatch("", CLIENT_PROTO_VERSION));
-        assert!(proto_major_mismatch("2.2.0", CLIENT_PROTO_VERSION));
-        assert!(proto_major_mismatch("4.0.0", CLIENT_PROTO_VERSION));
-        assert_eq!(CLIENT_PROTO_VERSION, "3.0.0");
+        assert!(proto_major_mismatch("3.0.0", CLIENT_PROTO_VERSION));
+        assert!(proto_major_mismatch("5.0.0", CLIENT_PROTO_VERSION));
+        assert_eq!(CLIENT_PROTO_VERSION, "4.0.0");
     }
 
     #[test]
@@ -1184,141 +1327,50 @@ mod tests {
         );
     }
 
-    fn pir_chunk(limb_index: u32, stripes: usize, ct_len: usize) -> proto::PirMessagesChunk {
-        proto::PirMessagesChunk {
-            limb_index,
-            payload_ciphertexts: vec![vec![0x11; ct_len]; stripes],
-        }
+    #[test]
+    fn range_counts_wire_bounds_are_enforced() {
+        let one = |blocks| proto::OmrRangeCount { total: 1, blocks };
+        assert_eq!(
+            range_counts_from_wire(vec![one(vec![]), one(vec![0; 1024])])
+                .unwrap()
+                .len(),
+            2
+        );
+        let too_many = vec![one(vec![]); MAX_RANGE_COUNTS + 1];
+        assert!(range_counts_from_wire(too_many).is_err());
+        assert!(range_counts_from_wire(vec![one(vec![1; 10])]).is_err());
+        assert!(range_counts_from_wire(vec![one(vec![1; 1023])]).is_err());
+        assert!(range_counts_from_wire(vec![one(vec![1; 1025])]).is_err());
     }
 
     #[test]
-    fn pir_stream_rejects_bad_limb_truncation_and_oversize() {
-        let max = darkfi_lightwalletd::unifomr::MAX_PIR_RESPONSE_CIPHERTEXT_BYTES;
-        let limbs = darkfi_lightwalletd::unifomr::PIR_MESSAGE_LIMBS;
-        assert!(check_pir_stripe_count(0).is_err());
-        assert!(check_pir_stripe_count(darkfi_lightwalletd::unifomr::MAX_PIR_STRIPES + 1).is_err());
-        check_pir_stripe_count(1).unwrap();
-
-        let err = validate_pir_chunk(&pir_chunk(1, 1, 8), 0, 1).unwrap_err();
-        assert!(err.contains("out of order"), "{err}");
-        let err = validate_pir_chunk(&pir_chunk(0, 3, 8), 0, 1).unwrap_err();
-        assert!(err.contains("3 ciphertexts"), "{err}");
-        let err = validate_pir_chunk(&pir_chunk(0, 1, max + 1), 0, 1).unwrap_err();
-        assert!(err.contains("ciphertext is"), "{err}");
-        let err = validate_pir_chunk(&pir_chunk(0, 1, 0), 0, 1).unwrap_err();
-        assert!(err.contains("ciphertext is 0"), "{err}");
-
-        let err = assemble_pir_responses(&[pir_chunk(0, 1, 4)], 1).unwrap_err();
-        assert!(err.contains("ended after 1"), "{err}");
-
-        let full: Vec<_> = (0..limbs).map(|i| pir_chunk(i as u32, 1, 4)).collect();
-        assert_eq!(assemble_pir_responses(&full, 1).unwrap().len(), limbs);
-        let mut extra = full.clone();
-        extra.push(pir_chunk(limbs as u32, 1, 4));
-        assert!(assemble_pir_responses(&extra, 1).is_err());
-    }
-
-    fn payment_keys_in_bucket(bucket: u32, n: usize) -> Vec<[u8; 32]> {
-        let mut out = Vec::with_capacity(n);
-        let mut i = 0u32;
-        while out.len() < n {
-            let mut pk = [0u8; 32];
-            pk[..4].copy_from_slice(&i.to_le_bytes());
-            if darkfi_lightwalletd::unifomr::clue_key_bucket(&pk) == bucket {
-                out.push(pk);
-            }
-            i += 1;
-        }
-        out
-    }
-
-    fn clue_entry(payment_pubkey: [u8; 32]) -> proto::ClueKeyEntry {
-        proto::ClueKeyEntry {
-            payment_pubkey: payment_pubkey.to_vec(),
-            clue_public_key: vec![0x5A; darkfi_lightwalletd::unifomr::CLUE_PK_WIRE_LEN],
+    fn directory_entries_wire_bounds_are_enforced() {
+        let pk_wire = blackhawk_unifomr::CLUE_PK_WIRE_LEN;
+        let proof_wire = blackhawk_unifomr::OWNERSHIP_PROOF_LEN;
+        let good = |n: u8| proto::ClueKeyEntry {
+            payment_pubkey: vec![n; 32],
+            clue_public_key: vec![0x5A; pk_wire],
             key_version: 1,
-            ownership_proof: vec![0x01; 64],
-        }
-    }
-
-    #[test]
-    fn clue_bucket_rejects_over_cap_duplicate_and_version_zero() {
-        let bucket = 3u32;
-        let max = darkfi_lightwalletd::unifomr::MAX_CLUE_BUCKET_ENTRIES;
-        assert_eq!(max, 1024);
-        let keys = payment_keys_in_bucket(bucket, max + 1);
-        let mut entries: Vec<_> = keys.into_iter().map(clue_entry).collect();
-        let err = validate_clue_key_bucket(bucket, &entries).unwrap_err();
-        assert!(err.contains("1025 entries"), "{err}");
-        entries.pop();
-        validate_clue_key_bucket(bucket, &entries).unwrap();
-
-        let dup_keys = payment_keys_in_bucket(bucket, 2);
-        let mut substitute = clue_entry(dup_keys[0]);
-        substitute.key_version = 2;
-        let err = validate_clue_key_bucket(
-            bucket,
-            &[clue_entry(dup_keys[0]), clue_entry(dup_keys[1]), substitute],
-        )
-        .unwrap_err();
-        assert!(err.contains("repeats a payment_pubkey"), "{err}");
-
-        let mut zero = clue_entry(dup_keys[1]);
-        zero.key_version = 0;
-        let err = validate_clue_key_bucket(bucket, &[clue_entry(dup_keys[0]), zero]).unwrap_err();
-        assert!(err.contains("key_version is 0"), "{err}");
-
-        let found = select_clue_key_entry(
-            bucket,
-            vec![clue_entry(dup_keys[0]), clue_entry(dup_keys[1])],
-            &dup_keys[1],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(found.payment_pubkey, dup_keys[1]);
-    }
-
-    #[test]
-    fn clue_bucket_rejects_wrong_bucket_bad_clue_key_and_short_payment_key() {
-        let bucket = 3u32;
-        let keys = payment_keys_in_bucket(bucket, 1);
-        let other = payment_keys_in_bucket(bucket.wrapping_add(1), 1);
-        let err = validate_clue_key_bucket(bucket, &[clue_entry(other[0])]).unwrap_err();
-        assert!(err.contains("another bucket"), "{err}");
-
-        let mut bad_len = clue_entry(keys[0]);
-        bad_len.clue_public_key.pop();
-        let err = validate_clue_key_bucket(bucket, &[bad_len]).unwrap_err();
-        assert!(err.contains("clue_public_key"), "{err}");
-        assert!(err.contains("expected"), "{err}");
-
-        let mut short_pay = clue_entry(keys[0]);
-        short_pay.payment_pubkey.pop();
-        let err = validate_clue_key_bucket(bucket, &[short_pay]).unwrap_err();
-        assert!(err.contains("payment_pubkey"), "{err}");
-        assert!(err.contains("31 bytes"), "{err}");
-
-        let mut long_pay = clue_entry(keys[0]);
-        long_pay.payment_pubkey.push(0xFF);
-        let err = validate_clue_key_bucket(bucket, &[long_pay]).unwrap_err();
-        assert!(err.contains("payment_pubkey"), "{err}");
-        assert!(err.contains("33 bytes"), "{err}");
-    }
-
-    #[test]
-    fn clue_bucket_rejects_oversized_ownership_proof() {
-        let bucket = 3u32;
-        let keys = payment_keys_in_bucket(bucket, 1);
-
-        let mut at_cap = clue_entry(keys[0]);
-        at_cap.ownership_proof = vec![0x01; MAX_CLUE_OWNERSHIP_PROOF_BYTES];
-        validate_clue_key_bucket(bucket, &[at_cap]).unwrap();
-
-        let mut over_cap = clue_entry(keys[0]);
-        over_cap.ownership_proof = vec![0x01; MAX_CLUE_OWNERSHIP_PROOF_BYTES + 1];
-        let err = validate_clue_key_bucket(bucket, &[over_cap]).unwrap_err();
-        assert!(err.contains("ownership_proof"), "{err}");
-        assert!(err.contains("4097 bytes"), "{err}");
+            ownership_proof: vec![0x01; proof_wire],
+        };
+        assert_eq!(directory_entries_from_wire(vec![good(1)]).unwrap().len(), 1);
+        let max = blackhawk_unifomr::MAX_DIRECTORY_ENTRIES;
+        assert!(directory_entries_from_wire(vec![good(1); max + 1]).is_err());
+        let mut bad = good(1);
+        bad.key_version = 0;
+        assert!(directory_entries_from_wire(vec![bad]).is_err());
+        let mut bad = good(1);
+        bad.payment_pubkey.pop();
+        assert!(directory_entries_from_wire(vec![bad]).is_err());
+        let mut bad = good(1);
+        bad.clue_public_key.pop();
+        assert!(directory_entries_from_wire(vec![bad]).is_err());
+        let mut bad = good(1);
+        bad.ownership_proof.pop();
+        assert!(directory_entries_from_wire(vec![bad]).is_err());
+        let mut bad = good(1);
+        bad.ownership_proof.push(0);
+        assert!(directory_entries_from_wire(vec![bad]).is_err());
     }
 
     #[test]
