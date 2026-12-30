@@ -886,9 +886,7 @@ async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without
         .record_window_end_anchors_with(
             &mut snap0_probe,
             WindowEndAnchorParams {
-                last_synced: 0,
                 scan_end: 500,
-                padded_end: 500,
                 tip: &tip500,
                 window_anchors: &[],
             },
@@ -912,7 +910,7 @@ async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without
     assert_eq!(res, Some(0));
     assert_eq!(fork0_probe.tree_state_calls, vec![0]);
 
-    // Subcase 4b: Non-tip strict window with 0 matches records detection.window_end_hash
+    // Subcase 4b: Non-tip strict window records the window-end hash
     // and the window's snapshot boundary so the next cycle checks that snapshot.
     let nontip_engine = SyncEngine::new(
         WalletDb::in_memory().unwrap(),
@@ -932,14 +930,7 @@ async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without
         prev_hash: vec![0x87; 32],
         ..Default::default()
     };
-    let det = OmrDetection {
-        heights: vec![],
-        slots: vec![],
-        message_count: 0,
-        covered_end: None,
-        slot_heights: vec![],
-        window_end_hash: Some(h4095),
-    };
+    let window_end = [(4095, h4095)];
     let mut snap3072_probe = MockProbe {
         tree_states: std::collections::HashMap::from([(3072, ServedBlockHash::Hash(h3072))]),
         tree_state_calls: vec![],
@@ -948,12 +939,9 @@ async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without
         .record_window_end_anchors_with(
             &mut snap3072_probe,
             WindowEndAnchorParams {
-                last_synced: 0,
                 scan_end: 4095,
-                padded_end: 4095,
                 tip: &tip8000,
-                window_anchors: &[],
-                detection: Some(&det),
+                window_anchors: &window_end,
             },
         )
         .await;
@@ -2395,7 +2383,10 @@ async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes(
         }
 
         fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
-            self.paths.lock().unwrap().push(req.uri().path().to_string());
+            self.paths
+                .lock()
+                .unwrap()
+                .push(req.uri().path().to_string());
             self.inner.call(req)
         }
     }
@@ -2453,6 +2444,7 @@ async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes(
             })
             .unwrap();
     }
+    let genesis_hash = *blake3::hash(&0u32.to_le_bytes()).as_bytes();
     let (_tip_tx, tip_rx) = tokio::sync::watch::channel(20u32);
     let service = LightWalletService::new(
         Arc::new(cache),
@@ -2504,6 +2496,17 @@ async fn automatic_merkle_rebuild_never_calls_get_block_range_for_unspent_notes(
         )
         .unwrap();
         db.set_sync_height(20).unwrap();
+        // last_synced=20 is below the first snapshot interval, so the strict
+        // UnifOMR reorg check uses genesis snapshot 0. Seed the mock chain's
+        // block-0 hash so automatic Merkle rebuild runs under that invariant.
+        db.record_synced_block_hash(0, &genesis_hash).unwrap();
+        // Non-strict continuity at height 0 would fall back to GetBlockRange
+        // because genesis has no Money outputs. Keep the cursor hash so that
+        // subcase still asserts rebuilds never fetch unspent-note ranges.
+        if !strict_omr {
+            db.record_synced_block_hash(20, blake3::hash(&20u32.to_le_bytes()).as_bytes())
+                .unwrap();
+        }
         SyncEngine::new(db, &url, vec![], None, 0x01, false, strict_omr, false)
     };
 
@@ -2608,12 +2611,18 @@ fn verify_rebuilt_tree_state_rejects_root_mismatch_and_empty_tree() {
         ..Default::default()
     };
     let err = verify_rebuilt_tree_state(&local, 42, &mismatched).unwrap_err();
-    assert!(err.contains("does not match LWD GetTreeState at tip 42"), "{err}");
+    assert!(
+        err.contains("does not match LWD GetTreeState at tip 42"),
+        "{err}"
+    );
 
     // Empty tree (no dummy/coin leaves) must fail against a non-empty server tree.
     let empty_tree = MerkleTree::new(u32::MAX as usize);
     let err = verify_rebuilt_tree_state(&empty_tree, 42, &matching).unwrap_err();
-    assert!(err.contains("does not match LWD GetTreeState at tip 42"), "{err}");
+    assert!(
+        err.contains("does not match LWD GetTreeState at tip 42"),
+        "{err}"
+    );
 
     // Height mismatch must fail.
     let wrong_height = TreeState {
