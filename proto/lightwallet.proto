@@ -394,6 +394,10 @@ message LightInfo {
   // 0 means this server build did not report it, or the poll has not succeeded.
   // A large gap means the served tip may be frozen while gRPC is still up.
   uint64 tip_fetched_unix = 11;
+  // True when CompactDaoCall vote payloads include the yes and weight
+  // Pedersen commitments (4-part VotePayload, darkfi-lightwalletd >= 0.3.27).
+  // False from older servers that send 2-part vote payloads without commitments.
+  bool dao_vote_commitments = 12;
 }
 
 // === UnifOMR v4 messages ===

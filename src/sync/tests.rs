@@ -891,7 +891,6 @@ async fn strict_reorg_checks_fall_back_to_highest_anchor_and_fail_closed_without
                 padded_end: 500,
                 tip: &tip500,
                 window_anchors: &[],
-                detection: None,
             },
         )
         .await;

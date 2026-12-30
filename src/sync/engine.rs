@@ -286,7 +286,6 @@ impl SyncEngine {
                     padded_end: tip_height,
                     tip: &tip,
                     window_anchors: &[],
-                    detection: None,
                 },
             )
             .await;
@@ -538,7 +537,7 @@ impl SyncEngine {
             .or_else(|| anchors.iter().rev().find(|(h, _)| *h <= last_synced).copied())
             .or_else(|| last_hash.filter(|(h, _)| *h <= last_synced));
         let Some((check_height, expected_hash)) = stored else {
-            if self.strict_omr {
+            if self.unifomr_v4 {
                 return Err(format!(
                     "strict UnifOMR: no stored block anchor <= {last_synced}; \
                      refusing to skip reorg detection"
@@ -724,7 +723,6 @@ impl SyncEngine {
             padded_end,
             tip,
             window_anchors,
-            detection,
         } = params;
         let tip_height = tip.height;
         for (h, bh) in window_anchors.iter().rev().take(16).rev() {
@@ -740,19 +738,12 @@ impl SyncEngine {
                 let _ = self.db.record_synced_block_hash(tip_height, &tip.hash);
             }
         }
-        if let Some(det) = detection
-            && det.covered_end.is_none()
-            && padded_end == scan_end
-            && let Some(end_hash) = det.window_end_hash
-        {
-            let _ = self.db.record_synced_block_hash(scan_end, &end_hash);
-        }
         // Strict UnifOMR can only check a hash at a snapshot boundary later
         // (GetTreeState serves no other height below the tip). Anchor the
         // boundary this window just scanned (including genesis snapshot 0 when
         // scan_end < interval); one scanned by an earlier window may already be
         // on another chain, so it is not recorded now.
-        if self.strict_omr {
+        if self.unifomr_v4 {
             let interval = snapshot_interval();
             if interval > 0 {
                 let snap_h = scan_end - scan_end % interval;
@@ -787,7 +778,6 @@ pub(super) struct WindowEndAnchorParams<'a> {
     pub(super) padded_end: u32,
     pub(super) tip: &'a crate::client::proto::ChainTip,
     pub(super) window_anchors: &'a [(u32, [u8; 32])],
-    pub(super) detection: Option<&'a OmrDetection>,
 }
 
 /// RPC abstraction for [`SyncEngine::detect_hash_reorg_ancestor_with`].
@@ -1785,7 +1775,7 @@ impl SyncEngine {
         &self,
         client: &mut LightwalletClient,
     ) -> Result<(u32, u32), Box<dyn std::error::Error>> {
-        if self.strict_omr {
+        if self.unifomr_v4 {
             return Err(
                 "strict UnifOMR refuses GetBlockRange commitment restore around unspent notes"
                     .into(),
@@ -1981,7 +1971,7 @@ impl SyncEngine {
     pub async fn rebuild_money_tree_from_genesis_and_restore(
         &self,
     ) -> Result<(u64, u32, u32), Box<dyn std::error::Error>> {
-        self.rebuild_money_tree_from_genesis_inner(!self.strict_omr)
+        self.rebuild_money_tree_from_genesis_inner(!self.unifomr_v4)
             .await
     }
 
@@ -2000,7 +1990,7 @@ impl SyncEngine {
         }
 
         let tip = client.get_chain_tip().await?.height;
-        if restore_from_compact && !self.strict_omr {
+        if restore_from_compact && !self.unifomr_v4 {
             match self.restore_commitments_from_compact(&mut client).await {
                 Ok((n, u)) => {
                     eprintln!("  restored on-chain coin commitments: {u}/{n} unspent notes");
