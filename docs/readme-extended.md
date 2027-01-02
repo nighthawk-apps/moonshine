@@ -41,7 +41,7 @@ ln -sfn blackhawk/third_party/darkfi darkfi-nighthawk-testnet
 ```toml
 server_url = "https://testnet.lightwalletd.com"
 network = "testnet"
-tls_pin_sha256 = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
+tls_pin_sha256 = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2"
 use_tor = true
 ```
 

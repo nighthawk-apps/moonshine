@@ -362,10 +362,12 @@ pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
 static SIGNATURE_ALGORITHMS: std::sync::LazyLock<rustls::crypto::WebPkiSupportedAlgorithms> =
     std::sync::LazyLock::new(|| ring_provider().signature_verification_algorithms);
 
-/// SHA-256 of leaf certificate DER — rejects non-matching certs (S8).
+/// SHA-256 of leaf certificate DER — rejects certs that match none of the
+/// 1 to 4 configured pins (S8). More than one pin lets a client carry the
+/// current pin plus a backup pin during rotation.
 #[derive(Debug)]
 struct PinnedVerifier {
-    pinned_sha256: [u8; 32],
+    pinned_sha256: Vec<[u8; 32]>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
@@ -379,7 +381,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         use sha2::{Digest, Sha256};
         let hash = Sha256::digest(end_entity.as_ref());
-        if hash.as_slice() == self.pinned_sha256 {
+        if self
+            .pinned_sha256
+            .iter()
+            .any(|pin| hash.as_slice() == pin.as_slice())
+        {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -411,10 +417,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     }
 }
 
-/// Parse a hex SHA-256 pin (64 hex chars) into 32 bytes. `:` separators and
-/// whitespace (as printed by `openssl` and `print_tls_pin.sh`) are allowed;
-/// any other character is an error rather than being silently dropped.
-pub fn parse_tls_pin_hex(hex_str: &str) -> Result<[u8; 32], Box<dyn Error>> {
+/// Parse 1 to 4 concatenated hex SHA-256 pins (64 hex chars each, 64 to 256
+/// hex chars in total) into 32-byte pins. ':' separators and whitespace (as
+/// printed by openssl and print_tls_pin.sh) are allowed; any other
+/// character is an error rather than being silently dropped. Duplicate pins
+/// are kept once.
+pub fn parse_tls_pin_hex(hex_str: &str) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
     if let Some(bad) = hex_str
         .chars()
         .find(|c| !c.is_ascii_hexdigit() && *c != ':' && !c.is_whitespace())
@@ -422,17 +430,23 @@ pub fn parse_tls_pin_hex(hex_str: &str) -> Result<[u8; 32], Box<dyn Error>> {
         return Err(format!("tls_pin_sha256 contains a non-hex character '{bad}'").into());
     }
     let cleaned: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if cleaned.len() != 64 {
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(64) || cleaned.len() > 256 {
         return Err(format!(
-            "tls_pin_sha256 must be 64 hex chars (SHA-256), got {}",
+            "tls_pin_sha256 must be 1 to 4 concatenated 64-hex-char SHA-256 pins, got {} hex chars",
             cleaned.len()
         )
         .into());
     }
     let bytes = hex::decode(&cleaned)?;
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
+    let mut pins: Vec<[u8; 32]> = Vec::new();
+    for chunk in bytes.as_chunks::<32>().0 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(chunk);
+        if !pins.contains(&arr) {
+            pins.push(arr);
+        }
+    }
+    Ok(pins)
 }
 
 /// Client to manage interaction with `lightwalletd` gRPC server.
@@ -514,8 +528,8 @@ impl LightwalletClient {
                     self.server_url
                 )
             })?;
-            let pin_hash = parse_tls_pin_hex(pin_hex)?;
-            self.connect_with_pin(pin_hash).await?
+            let pin_hashes = parse_tls_pin_hex(pin_hex)?;
+            self.connect_with_pin(pin_hashes).await?
         } else {
             let endpoint = tonic::transport::Endpoint::from_shared(self.server_url.clone())?
                 .connect_timeout(GRPC_CONNECT_TIMEOUT)
@@ -539,7 +553,7 @@ impl LightwalletClient {
 
     async fn connect_with_pin(
         &self,
-        pin_hash: [u8; 32],
+        pin_hashes: Vec<[u8; 32]>,
     ) -> Result<DarkFiLightWalletClient<LwdService>, Box<dyn Error>> {
         let uri = self.server_url.clone();
         let use_tor = self.use_tor && !self.is_localhost();
@@ -550,7 +564,7 @@ impl LightwalletClient {
             crate::tor::tor_client().await?;
         }
         let connector = tower::service_fn(move |dst: tonic::transport::Uri| {
-            let pin_hash = pin_hash;
+            let pin_hashes = pin_hashes.clone();
             async move {
                 let raw_host = dst.host().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing host")
@@ -574,7 +588,7 @@ impl LightwalletClient {
                 };
 
                 let verifier = Arc::new(PinnedVerifier {
-                    pinned_sha256: pin_hash,
+                    pinned_sha256: pin_hashes,
                 });
                 // Post-quantum X25519MLKEM768 first, falling back to X25519
                 // (same provider as the Nighthawk apps).
@@ -1302,13 +1316,65 @@ mod tests {
     }
 
     #[test]
+    fn parse_tls_pin_hex_accepts_one_to_four_concatenated_pins() {
+        let p1 = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1";
+        let p2 = "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+        let pins = parse_tls_pin_hex(&format!("{p1}{p2}")).unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0], parse_tls_pin_hex(p1).unwrap()[0]);
+        assert_eq!(pins[1], parse_tls_pin_hex(p2).unwrap()[0]);
+        // Duplicates are kept once.
+        assert_eq!(parse_tls_pin_hex(&format!("{p1}{p1}")).unwrap().len(), 1);
+        // Four pins are the limit.
+        let four: String = (1..=4).map(|i| format!("{i:064x}")).collect();
+        assert_eq!(parse_tls_pin_hex(&four).unwrap().len(), 4);
+        let five: String = (1..=5).map(|i| format!("{i:064x}")).collect();
+        assert!(parse_tls_pin_hex(&five).is_err());
+        assert!(parse_tls_pin_hex("").is_err());
+    }
+
+    #[test]
+    fn pinned_verifier_accepts_current_or_backup_and_rejects_wrong_pin() {
+        use rustls::client::danger::ServerCertVerifier;
+        use sha2::{Digest, Sha256};
+        let cert_bytes = b"synthetic-leaf-der-bytes-for-moonshine-pin-test".to_vec();
+        let live_pin: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let backup_pin = [0x11u8; 32];
+        let wrong_pin = [0x22u8; 32];
+        let cert_der = rustls::pki_types::CertificateDer::from(cert_bytes);
+        let server = rustls::pki_types::ServerName::try_from("testnet.lightwalletd.com").unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        for pins in [vec![live_pin, backup_pin], vec![backup_pin, live_pin]] {
+            let v = PinnedVerifier {
+                pinned_sha256: pins,
+            };
+            assert!(
+                v.verify_server_cert(&cert_der, &[], &server, &[], now)
+                    .is_ok()
+            );
+        }
+        let v_wrong = PinnedVerifier {
+            pinned_sha256: vec![wrong_pin, backup_pin],
+        };
+        let err = v_wrong
+            .verify_server_cert(&cert_der, &[], &server, &[], now)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+        );
+    }
+
+    #[test]
     fn parse_tls_pin_hex_validates_length_and_chars() {
         let valid = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
-        let bytes = parse_tls_pin_hex(valid).unwrap();
+        let pins = parse_tls_pin_hex(valid).unwrap();
+        assert_eq!(pins.len(), 1);
+        let bytes = pins[0];
         assert_eq!(bytes[0], 0xaa);
         assert_eq!(bytes[31], 0x99);
         let colon_fmt = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
-        assert_eq!(parse_tls_pin_hex(colon_fmt).unwrap(), bytes);
+        assert_eq!(parse_tls_pin_hex(colon_fmt).unwrap(), vec![bytes]);
         assert!(parse_tls_pin_hex("short").is_err());
         assert!(parse_tls_pin_hex(&format!("{valid}00")).is_err());
         // A stray character is an error, not silently dropped.

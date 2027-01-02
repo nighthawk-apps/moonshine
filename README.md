@@ -32,7 +32,7 @@ python3 scripts/check-docs.py
 
 ## Quick start
 
-Default testnet config (`~/.config/moonshine/config.toml`) targets `https://testnet.lightwalletd.com` over Tor with pinned leaf SHA-256 `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2`:
+Default testnet config (`~/.config/moonshine/config.toml`) targets `https://testnet.lightwalletd.com` over Tor with pinned leaf SHA-256 `83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1` plus the backup pin `929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2` (the retired leaf, kept so a rollback still connects):
 
 ```bash
 export MOONSHINE_WALLET_PASS='your-strong-passphrase'

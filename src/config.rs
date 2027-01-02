@@ -58,9 +58,17 @@ fn default_use_tor() -> bool {
 
 /// Public testnet lightwalletd (Cloudflare Tunnel in front of Mac Studio).
 pub const DEFAULT_TESTNET_LWD: &str = "https://testnet.lightwalletd.com";
-/// SHA-256 of the Cloudflare edge leaf certificate DER.
-pub const DEFAULT_TESTNET_TLS_PIN: &str =
-    "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+/// SHA-256 of the Cloudflare edge leaf certificate DER (current pin), followed
+/// by the retired leaf pin as a backup, so a rollback to the previous
+/// certificate still connects. Moonshine accepts 1 to 4 concatenated pins.
+pub const DEFAULT_TESTNET_TLS_PIN: &str = "83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2";
+
+/// Retired single testnet pins. A saved config that still pins exactly one of
+/// them for the default public testnet server is moved to the current default.
+pub const RETIRED_TESTNET_TLS_PINS: [&str; 2] = [
+    "929013608829dd48731021e49e08c09dfe8dbfed1d9022a14d4548799b6b2ff2",
+    "d8163009e3bb0bac39adbbfeb227827a91a590b96ec33f72576278c492be628e",
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -85,6 +93,32 @@ impl Config {
     /// Get the path of the config file.
     pub fn config_path() -> PathBuf {
         Self::data_dir().join("config.toml")
+    }
+
+    /// Move a saved single retired testnet pin to the current default pin list.
+    /// Only the default public testnet server is touched; a custom server keeps its pin.
+    /// Returns true when the pin was changed.
+    pub fn migrate_retired_testnet_pin(&mut self) -> bool {
+        let Some(pin) = self.tls_pin_sha256.as_deref() else {
+            return false;
+        };
+        let pin = pin.trim();
+        if !RETIRED_TESTNET_TLS_PINS
+            .iter()
+            .any(|retired| pin.eq_ignore_ascii_case(retired))
+        {
+            return false;
+        }
+        let url = self
+            .server_url
+            .trim()
+            .trim_end_matches('/')
+            .trim_end_matches(":443");
+        if !url.eq_ignore_ascii_case(DEFAULT_TESTNET_LWD) {
+            return false;
+        }
+        self.tls_pin_sha256 = Some(DEFAULT_TESTNET_TLS_PIN.to_string());
+        true
     }
 
     /// Load the configuration file, creating a default one if it doesn't exist.
@@ -115,8 +149,16 @@ impl Config {
         if !path.exists() {
             return Ok(Self::default());
         }
-        Self::read_existing(path)
-            .map_err(|e| format!("{e}. Fix or remove {}.", path.display()).into())
+        let mut config = Self::read_existing(path).map_err(|e| -> Box<dyn Error> {
+            format!("{e}. Fix or remove {}.", path.display()).into()
+        })?;
+        if config.migrate_retired_testnet_pin() {
+            // Save the migrated pin; if the file cannot be written, still use it for this run.
+            if let Err(e) = config.save_to(path) {
+                eprintln!("Warning: could not save the migrated tls_pin_sha256: {e}");
+            }
+        }
+        Ok(config)
     }
 
     /// Parse an existing config file.
@@ -147,9 +189,12 @@ impl Config {
 
     /// Save the configuration to the config path atomically with mode 0600.
     pub fn save(&self) -> Result<(), Box<dyn Error>> {
-        let path = Self::config_path();
+        self.save_to(&Self::config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), Box<dyn Error>> {
         let serialized = toml::to_string_pretty(self)?;
-        crate::secret_wrap::write_mode_0600_overwrite(&path, serialized.as_bytes())?;
+        crate::secret_wrap::write_mode_0600_overwrite(path, serialized.as_bytes())?;
         Ok(())
     }
 }
@@ -173,6 +218,65 @@ mod tests {
         let error = Config::load_from(&path).unwrap_err().to_string();
         assert!(error.contains("config.toml"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migrates_retired_single_testnet_pin_only_for_default_server() {
+        let dir =
+            std::env::temp_dir().join(format!("moonshine-pin-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for retired in RETIRED_TESTNET_TLS_PINS {
+            fs::write(
+                &path,
+                format!(
+                    "server_url = \"https://testnet.lightwalletd.com:443\"\nnetwork = \"testnet\"\ntls_pin_sha256 = \"{retired}\"\n"
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load_from(&path).unwrap();
+            assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(DEFAULT_TESTNET_TLS_PIN));
+            // The migrated pin list is saved.
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(saved.contains(DEFAULT_TESTNET_TLS_PIN), "{saved}");
+        }
+        // A custom server that happens to carry a retired pin is left alone.
+        fs::write(
+            &path,
+            format!(
+                "server_url = \"https://own.example:9067\"\nnetwork = \"testnet\"\ntls_pin_sha256 = \"{}\"\n",
+                RETIRED_TESTNET_TLS_PINS[0]
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(
+            cfg.tls_pin_sha256.as_deref(),
+            Some(RETIRED_TESTNET_TLS_PINS[0])
+        );
+        // A custom pin on the default server is left alone.
+        let custom = "ab".repeat(32);
+        fs::write(
+            &path,
+            format!(
+                "server_url = \"https://testnet.lightwalletd.com\"\nnetwork = \"testnet\"\ntls_pin_sha256 = \"{custom}\"\n"
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.tls_pin_sha256.as_deref(), Some(custom.as_str()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_testnet_pin_lists_current_then_backup() {
+        assert_eq!(DEFAULT_TESTNET_TLS_PIN.len(), 128);
+        assert!(
+            DEFAULT_TESTNET_TLS_PIN
+                .starts_with("83d425ec954124cfc9e52e4d81068f63a696c817e591cae7361ef8d07f3513b1")
+        );
+        assert!(DEFAULT_TESTNET_TLS_PIN.ends_with(RETIRED_TESTNET_TLS_PINS[0]));
     }
 
     #[test]

@@ -1278,7 +1278,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         None
                     } else {
                         // Reject a malformed pin now, not at the next TLS handshake.
-                        Some(hex::encode(client::parse_tls_pin_hex(&pin)?))
+                        Some(
+                            client::parse_tls_pin_hex(&pin)?
+                                .iter()
+                                .map(hex::encode)
+                                .collect::<String>(),
+                        )
                     };
                 } else if server_changed && config.tls_pin_sha256.is_some() {
                     eprintln!(
