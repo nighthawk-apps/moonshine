@@ -17,7 +17,7 @@ env:
   # Sibling path deps. DARKFI_PIN must match docs/darkfi-pin.md.
   DARKFI_PIN: 5d4ee050f62d6f4c36c4e0c87b09f7371fe04abd
   LIGHTWALLETD_PIN: 94a1e509a4b4e44950c820e634aa82ba7b252c21
-  BLACKHAWK_PIN: 7526604833ba00121e96383a47e912535b28e3c4
+  BLACKHAWK_PIN: 00a00f48b314ebb62a0932354ffe0bbec81f0adb
 
 # Path deps expect siblings:
 #   darkfi-nighthawk-testnet/  ← nighthawk24 pin (not git.dark.fi master)

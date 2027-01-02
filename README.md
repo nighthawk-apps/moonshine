@@ -2,9 +2,9 @@
 
 Lightweight, privacy-preserving CLI light wallet for the **DarkFi** network — transfers, custom tokens, DAO governance, and WASM contract deployment over `darkfi-lightwalletd`.
 
-**3.5.1** · `darkfi-lightwalletd` `0.3.29` (proto `4.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.15` · `blackhawk-scan` `0.4.15` · `blackhawk-chat-frames` `0.1.0` · `blackhawk-pq` `0.1.1` · DarkFi pin `5d4ee050f` (Arti 0.49) · Aligns with Nighthawk Android `3.5.10`, iOS `3.5.10`, and Desktop `3.5.1`. Default server: `https://testnet.lightwalletd.com`.
+**3.5.2** · `darkfi-lightwalletd` `0.3.29` (proto `4.0.0`) · [`blackhawk-unifomr`](https://github.com/nighthawk-apps/blackhawk) `0.4.16` · `blackhawk-scan` `0.4.16` · `blackhawk-chat-frames` `0.1.0` · `blackhawk-pq` `0.1.1` · DarkFi pin `5d4ee050f` (Arti 0.49) · Aligns with Nighthawk Android `3.5.02`, iOS `3.5.02`, and Desktop `3.5.2`. Default server: `https://testnet.lightwalletd.com`.
 
-**Current status (2026-12-30):** GitHub release [`v3.5.1`](https://github.com/nighthawk-apps/moonshine/releases/tag/v3.5.1) is the current CLI. Use it with lightwalletd `0.3.29`. DarkFi is still testnet.
+**Current status (2027-01-02):** GitHub release [`v3.5.2`](https://github.com/nighthawk-apps/moonshine/releases/tag/v3.5.2) is the current CLI. Use it with lightwalletd `0.3.29`. DarkFi is still testnet.
 
 **Security review (2026-12-29):** a local review checked git-history secrets, `cargo deny` advisories, and TLS pin / cleartext refusal. This is not an OWASP certification.
 
